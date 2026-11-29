@@ -10,6 +10,7 @@ import { resolveStoreDb, withTransaction } from '../db/database.mjs'
 import { RequestLimitsRepo, requestLimit } from '../db/repos/request-limits-repo.mjs'
 import { ImagePermissionsRepo } from '../db/repos/image-permissions-repo.mjs'
 import { UsersRepo } from '../db/repos/users-repo.mjs'
+import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
 import { clampVmCreateQuota } from './resource-owner.mjs'
 import { reclaimAssignedVms } from '../vm/vm-registry.mjs'
 
@@ -144,6 +145,10 @@ export class PanelUserStore {
   rebind(db) {
     this.db = db
     this.repo = new UsersRepo(db)
+    getCacheRuntime()
+      .entity.invalidateUsers()
+      .catch(() => {})
+    notifyDbTablesMutated(['users'])
   }
 
   list() {
@@ -164,8 +169,16 @@ export class PanelUserStore {
     return this.withLimits(this.repo.getById(id))
   }
 
+  getByIdAsync(id) {
+    return this.repo.getByIdAsync(id)
+  }
+
   getByUsername(username) {
     return this.withLimits(this.repo.getByUsername(username))
+  }
+
+  getByUsernameAsync(username) {
+    return this.repo.getByUsernameAsync(username)
   }
 
   countEnabledAdmins() {
