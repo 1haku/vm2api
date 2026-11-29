@@ -51,6 +51,7 @@ import {
 } from '../db/repos/scheduler-pools-repo.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { indexAccountModelCatalog, resolveUpstreamModel, stripAntigravityPrefix } from '../gemini/model-catalog.mjs'
+import { evaluateGeminiQuota, quotaRetryAfter } from '../gemini/quota-admission.mjs'
 import { isGeminiSeriesId, resolveGeminiDefaultEffort } from '../protocol/gemini-model-policy.mjs'
 import { OFFICIAL_303_PRESET, normalizePersonaPreset } from '../identity/persona-template.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
@@ -58,6 +59,7 @@ import { endpointMatchesModel, stripPrefix } from '../pool/api-scheduler.mjs'
 import { isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
 import { isCodexSlotParked } from '../pool/codex-slot-pool.mjs'
 import { normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
+import { listQuotaFromHeaders } from '../pool/quota-window.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
 import { stickyTenantPrefix } from '../pool/sticky-seat-scope.mjs'
 import { fableRequiresMaxEnabled, modelMatchesAllowlist, slotAllowsModel } from '../pool/slot-model-gate.mjs'
@@ -87,7 +89,7 @@ import {
   quotaGuardConfigOf,
   quotaGuardLevel,
 } from '../pool/pool-scheduler.mjs'
-import { claudeNodeGate, claudeModelWaitGate } from './node-gates.mjs'
+import { claudeNodeGate, claudeModelWaitGate, claudeQuotaGate } from './node-gates.mjs'
 
 export { SchedulerApiError, SchedulerUnavailableError }
 
@@ -334,8 +336,18 @@ function normalizeQuotaPercentField(val) {
   return Math.max(0, Math.min(100, Math.round(n * 10) / 10))
 }
 
-function extractQuotaPctsForVm(vm, acct) {
+function extractQuotaPctsForVm(vm, acct, now) {
   const unified = acct?.unified || vm?.unified || null
+  if (!isCodexVm(vm)) {
+    // Flat /usage observations can outlive their windows. Claude admission
+    // follows effective passive windows, as AccountQuota does. Send explicit
+    // zero for missing/elapsed readings so Rust cannot retain an old percentage.
+    const listed = listQuotaFromHeaders(unified || {}, { now })
+    return {
+      u5: normalizeQuotaRatioToPct(listed.utilization_5h) ?? 0,
+      u7: normalizeQuotaRatioToPct(listed.utilization_7d) ?? 0,
+    }
+  }
   let u5 = normalizeQuotaRatioToPct(unified?.['5h']?.utilization)
   let u7 = normalizeQuotaRatioToPct(unified?.['7d']?.utilization)
   if (u5 == null) u5 = normalizeQuotaRatioToPct(vm?.utilization_5h)
@@ -2191,7 +2203,7 @@ export class SchedulerRuntime {
       const node_type = codex ? 'codex_vm' : 'claude_vm'
       const node_key = formatNodeKey(node_type, vm.id)
       const acct = findAccountForVm(vm, acctLookup)
-      const { u5, u7 } = extractQuotaPctsForVm(vm, acct)
+      const { u5, u7 } = extractQuotaPctsForVm(vm, acct, now)
 
       const statusLower = String(vm.status || '').toLowerCase()
       const hardDown =
@@ -2245,6 +2257,14 @@ export class SchedulerRuntime {
           } else if (guard === 'continuing') {
             newSessionsBlocked = true
           }
+        }
+      }
+
+      if (schedulable && !codex) {
+        const reason = claudeQuotaGate({ vm, account: acct, routing, now })
+        if (reason) {
+          schedulable = false
+          unschedReason = reason
         }
       }
 
@@ -2843,6 +2863,58 @@ export class SchedulerRuntime {
     return matched
   }
 
+  #geminiQuotaState(nodeKey, model, requestedEffort, currentEnvs = null) {
+    const node = this.#nodesByKey.get(nodeKey)
+    if (!model || node?.node_type !== 'gemini_env') return { exhausted: false, resetAt: null }
+    const current =
+      currentEnvs || new Map(this.#loadGeminiEnvs().map((env) => [String(env.id ?? env.env_id ?? env.name ?? ''), env]))
+    const env = current.get(node.node_id) || this.#inventoryByKey.get(nodeKey)?.item
+    if (!env) return { exhausted: false, resetAt: null }
+    const rawModels = Array.isArray(env.models)
+      ? env.models
+          .map((entry) => (typeof entry === 'string' ? entry : String(entry?.id ?? entry?.name ?? '')))
+          .filter(Boolean)
+      : []
+    const resolved = resolveUpstreamModel(model, rawModels, {
+      allowUnprefixedNonGemini: true,
+      catalogIndex: indexAccountModelCatalog(env.account),
+      requestedEffort,
+      defaultEffort: isGeminiSeriesId(model) ? resolveGeminiDefaultEffort(model) : null,
+    }) || { publicId: model, upstreamModel: model }
+    return evaluateGeminiQuota(env.account, resolved)
+  }
+
+  // Apply quota admission even to prebuilt API scopes and switch/fallback requests.
+  #applyGeminiQuotaScope(scope, model, requestedEffort) {
+    if (!model) return scope
+    const current = new Map(this.#loadGeminiEnvs().map((env) => [String(env.id ?? env.env_id ?? env.name ?? ''), env]))
+    const existing = scope.allowed_node_keys
+    const keys = Array.isArray(existing) && existing.length ? existing : [...this.#nodesByKey.keys()]
+    const eligible = keys.filter((key) => !this.#geminiQuotaState(key, model, requestedEffort, current).exhausted)
+    if (eligible.length === keys.length) return scope
+    return { ...scope, allowed_node_keys: eligible.length ? eligible : ['__no_eligible_node__'] }
+  }
+
+  async #validateGeminiLeaseQuota(res, req, requestedEffort) {
+    const key = res.selected_node?.node_key || formatNodeKey(res.selected_node?.node_type, res.selected_node?.node_id)
+    const quota = this.#geminiQuotaState(key, req.model, requestedEffort)
+    if (!quota.exhausted) return
+    // Quota may change while Rust is waiting for capacity. Never expose the stale
+    // lease to a caller, and release without a node-wide fault/cooldown penalty.
+    await this.releaseLease(res.lease_id, 'aborted')
+    const retryAfter = quotaRetryAfter([quota])
+    const error = new SchedulerApiError({
+      status: 429,
+      code: 'gemini_quota_exhausted',
+      message: 'The selected account quota was exhausted while waiting for dispatch.',
+      retryAfterSec: retryAfter,
+      explain: { reason: 'quota_exhausted', excluded: [{ node_key: key, reason: 'quota_exhausted' }] },
+    })
+    error.retryAfter = retryAfter
+    error.upstreamReason = 'quota_exhausted'
+    throw error
+  }
+
   #buildAcquireRequest(params = {}, { snapshot = null } = {}) {
     const model = String(params.model || '').trim()
     const protocol = String(params.protocol || '').trim()
@@ -2901,6 +2973,8 @@ export class SchedulerRuntime {
         allowPoolFallbackChain: fallbackChain,
       })
     }
+
+    api_key_scope = this.#applyGeminiQuotaScope(api_key_scope, model, params.requestedEffort ?? params.requested_effort)
 
     const rawRequestId = String(params.requestId ?? params.request_id ?? '').trim() || crypto.randomUUID()
     const resolvedProtocol =
@@ -3006,6 +3080,7 @@ export class SchedulerRuntime {
     } catch (err) {
       this.#rethrowGated(err, req)
     }
+    await this.#validateGeminiLeaseQuota(res, req, params.requestedEffort ?? params.requested_effort)
     return { ...res, _request: req }
   }
 
@@ -3052,6 +3127,7 @@ export class SchedulerRuntime {
     } catch (err) {
       this.#rethrowGated(err, next_attempt)
     }
+    await this.#validateGeminiLeaseQuota(res, next_attempt, rawNext.requestedEffort ?? rawNext.requested_effort)
     return { ...res, _request: next_attempt }
   }
 

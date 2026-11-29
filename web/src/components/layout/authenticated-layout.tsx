@@ -8,6 +8,7 @@ import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar'
 import { AppHeader } from '@/components/layout/app-header'
 import { AppSidebar } from '@/components/layout/app-sidebar'
 import { SkipToMain } from '@/components/skip-to-main'
+import { BackendModeBanner } from '@/features/afo/backend-mode-banner'
 
 type AuthenticatedLayoutProps = {
   children?: ReactNode
@@ -40,6 +41,7 @@ export function AuthenticatedLayout({
             )}
           >
             <AppHeader actions={headerActions} />
+            <BackendModeBanner />
             {children ?? <Outlet />}
           </SidebarInset>
         </SidebarProvider>
