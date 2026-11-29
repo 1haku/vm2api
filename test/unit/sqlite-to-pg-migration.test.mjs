@@ -33,16 +33,16 @@ function copyUpstreamMigrations(tmpDir) {
 
 test('MIGRATION_TABLES and seedMockSqlite cover every upstream SQLite table including gemini_environment_owners', () => {
   assert.ok(MIGRATION_TABLES.includes('gemini_environment_owners'))
+  assert.ok(MIGRATION_TABLES.includes('codex_slot_runtime'))
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-seed-check-'))
   try {
     const outPath = path.join(tmpDir, 'mock.db')
     const seeded = seedMockSqlite({ outPath, usageCount: 20 })
     const upstreamTables = Object.entries(seeded.tableCounts).filter(([name]) => !name.startsWith('custom_'))
-    const empty = upstreamTables
-      .filter(([, count]) => count === 0)
-      .map(([name]) => name)
+    const empty = upstreamTables.filter(([, count]) => count === 0).map(([name]) => name)
     assert.deepEqual(empty, [])
     assert.ok(seeded.tableCounts.gemini_environment_owners >= 1)
+    assert.ok(seeded.tableCounts.codex_slot_runtime >= 2)
     for (const [table] of upstreamTables) {
       if (table === 'schema_migrations') continue
       assert.ok(MIGRATION_TABLES.includes(table), `MIGRATION_TABLES missing active table: ${table}`)
