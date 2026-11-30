@@ -383,18 +383,28 @@ export function createNativeHandoffState({ nativeHandoff = true, strictPassthrou
         // Keep this distinct from a transport truncation even before a stream commits.
         throw protocolError(ErrorCode.NATIVE_HANDOFF_TOOL_UNCONFIRMED, 'Native tool callback reconciliation is incomplete')
       }
-      if (
-        providerResult.stop_reason === 'tool_use' &&
-        content.some(
+      if (providerResult.stop_reason === 'tool_use') {
+        // Name the first offending tool_use block and which check failed, never its content,
+        // so an operator can tell a bad id/name from an unfinished or non-object input.
+        const tools = content.filter(toolBlock)
+        const at = tools.findIndex(
           (block) =>
-            toolBlock(block) &&
-            (!identity(block.id) ||
-              !identity(block.name) ||
-              !object(block.input) ||
-              Object.hasOwn(block, '_inputJson')),
+            !identity(block.id) || !identity(block.name) || !object(block.input) || Object.hasOwn(block, '_inputJson'),
         )
-      ) {
-        throw protocolError('native_handoff_invalid', 'Native tool batch has invalid identity or arguments')
+        if (at >= 0) {
+          const block = tools[at]
+          const reason = !identity(block.id)
+            ? 'id'
+            : !identity(block.name)
+              ? 'name'
+              : Object.hasOwn(block, '_inputJson')
+                ? 'input_unfinished'
+                : 'input_not_object'
+          throw protocolError(
+            'native_handoff_invalid',
+            `Native tool batch has invalid identity or arguments (tool_use #${at} of ${tools.length}: ${reason})`,
+          )
+        }
       }
       if (
         committed &&
