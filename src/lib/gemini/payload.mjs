@@ -6,6 +6,10 @@ import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 
 export const AGY_SHA256 = '39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43'
+const CRAG_AGY_SHA256 = new Set([
+  AGY_SHA256,
+  'f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48',
+])
 export const CRAG_GEMINI_PRODUCT = 'craggemini'
 const PAYLOAD_DOMAIN = Buffer.from('CRAG-PAYLOAD-V1\0')
 const GEMINI_PAYLOAD_VERSIONS = new Set(['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0'])
@@ -151,7 +155,7 @@ function parseCragGeminiManifest(manifest, expectedPublicKey) {
     if (!Object.hasOwn(shaMap, requiredName)) reject('gemini_payload_invalid_manifest')
     const digest = shaMap[requiredName]
     if (!HEX64.test(digest || '')) reject('gemini_payload_invalid_manifest')
-    if (requiredName === 'agy' && digest !== AGY_SHA256) reject('gemini_payload_invalid_manifest')
+    if (requiredName === 'agy' && !CRAG_AGY_SHA256.has(digest)) reject('gemini_payload_invalid_manifest')
     if (requiredName === 'craggemini.payload.enc' && digest !== payload.ciphertext_sha256) {
       reject('gemini_payload_invalid_manifest')
     }

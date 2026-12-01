@@ -244,7 +244,14 @@ def test_prepare_pinned_reuses_verified_agy_and_skips_gcs_download():
         "craggemini.payload.enc": b"encrypted-payload",
         "libagy_bridge.so": b"bridge-so",
         "crag-license-public.pem": b"pubkey-pem",
-        "manifest.json": b'{"family":"crag","encrypted":true,"software_version":"0.4.13"}',
+        "manifest.json": json.dumps(
+            {
+                "family": "crag",
+                "encrypted": True,
+                "software_version": "0.4.13",
+                "sha256": {"agy": _sha256_hex(agy_bytes)},
+            }
+        ).encode(),
     }
     pins = {
         "tag": tag,

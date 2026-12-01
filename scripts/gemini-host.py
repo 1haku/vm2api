@@ -254,6 +254,7 @@ LICENSE_ERROR_CODES = frozenset(
         "license_binding_mismatch",
         "license_payload_key_mismatch",
         "license_unconfigured",
+        "license_format_superseded",
         "gemini_subscription_sync_pending",
     }
 )
@@ -351,6 +352,8 @@ def classify_craggemini_license_cli_error(stdout, stderr, *, sync_pending=False)
         return 403, "license_not_yet_valid"
     if "unconfigured" in text:
         return 403, "license_unconfigured"
+    if "superseded" in text:
+        return 403, "license_format_superseded"
     if (
         "registration code is required" in text
         or "permit or registration code is required" in text
@@ -3826,7 +3829,7 @@ class NativeAgy(Agy):
             "internal_token": self.native_token,
             "session_id": self.attempt,
             "model": self.model,
-            "agy_sha256": AGY_SHA256,
+            "agy_sha256": getattr(self.host, "payload_cli_sha256", AGY_SHA256),
             "timeout_ms": pol["timeout_ms"],
             "first_byte_timeout_ms": pol["first_byte_timeout_ms"],
             "idle_timeout_ms": pol["idle_timeout_ms"],
@@ -4725,7 +4728,7 @@ class CragDaemonShard:
             "internal_token": self.native_token,
             "session_id": self.attempt,
             "model": default_model,
-            "agy_sha256": AGY_SHA256,
+            "agy_sha256": getattr(self.host, "payload_cli_sha256", AGY_SHA256),
             "timeout_ms": pol["timeout_ms"],
             "first_byte_timeout_ms": pol["first_byte_timeout_ms"],
             "idle_timeout_ms": pol["idle_timeout_ms"],
@@ -6452,6 +6455,13 @@ class Host:
                     ):
                         raise RuntimeError("Gemini payload changed during verification")
                     self.verified_payload = (identity, version)
+                if mode == "crag_subscription":
+                    manifest_raw = read_root_file(self.payload / "manifest.json", 65536)
+                    if hashlib.sha256(manifest_raw).hexdigest() != digest:
+                        raise RuntimeError("Gemini manifest changed after verification")
+                    self.payload_cli_sha256 = json.loads(manifest_raw)["sha256"]["agy"]
+                else:
+                    self.payload_cli_sha256 = AGY_SHA256
                 self.payload_state = (
                     "installed"
                     if verifier is None or self.release_activated(verifier)

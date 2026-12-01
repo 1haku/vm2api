@@ -48,6 +48,13 @@ AGY_URL = (
 AGY_SIZE = 99166075
 AGY_SHA256 = "8b1f5e56779f2434a0af36f1b715a8392a084de550f8c68bc79821f95fabf3fa"
 AGY_BINARY_SHA256 = "39816d49d5ab92229952987225c23ea3fed7580699dcb4a444e0388e0ac1ce43"
+AGY_1_5_20_BINARY_SHA256 = "f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48"
+AGY_1_5_20_ARCHIVE = (
+    "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
+    "1.5.20-6722198040346624/linux-x64/cli_linux_x64.tar.gz",
+    103733851,
+    "7a29d559fed896471a846e067023eee84e4bed60654f1dd0c9e00f70671565eb",
+)
 ALLOWED_DOWNLOAD_HOSTS = frozenset(
     {
         "github.com",
@@ -214,7 +221,7 @@ def download_bounded(opener, url, dest, max_size, expected_sha256=None):
             raise RuntimeError(f"download {dest.name} from {url}: {error}") from error
 
 
-def reuse_verified_agy(source_path, dest):
+def reuse_verified_agy(source_path, dest, expected_sha256):
     if source_path is None:
         return False
     try:
@@ -239,7 +246,7 @@ def reuse_verified_agy(source_path, dest):
                     raise ValueError("agy exceeds size limit")
                 digest.update(chunk)
                 output.write(chunk)
-        if digest.hexdigest() != AGY_BINARY_SHA256:
+        if digest.hexdigest() != expected_sha256:
             dest.unlink(missing_ok=True)
             return False
         return True
@@ -320,6 +327,19 @@ def verify_signed_payload(dest, version):
         raise RuntimeError(f"signed Gemini payload verification failed: {detail}")
 
 
+def stage_pinned_agy(opener, stage, source, digest):
+    if digest == AGY_BINARY_SHA256:
+        url, size, archive_sha = AGY_URL, AGY_SIZE, AGY_SHA256
+    elif digest == AGY_1_5_20_BINARY_SHA256:
+        url, size, archive_sha = AGY_1_5_20_ARCHIVE
+    else:
+        raise RuntimeError("Gemini package requires an unrecognized official CLI digest")
+    if not reuse_verified_agy(source, stage / "agy", digest):
+        archive = stage / "cli_linux_x64.tar.gz"
+        download(opener, url, archive, size, archive_sha)
+        extract_agy(archive, stage / "agy")
+
+
 def prepare(dest, pins, *, reuse_agy=None, opener=None, verify=verify_signed_payload):
     assets = pins["assets"]
     version = pins["version"]
@@ -356,10 +376,8 @@ def prepare(dest, pins, *, reuse_agy=None, opener=None, verify=verify_signed_pay
                     stage / name,
                     **assets[name],
                 )
-            if not reuse_verified_agy(reuse_agy, stage / "agy"):
-                archive = stage / "cli_linux_x64.tar.gz"
-                download(active_opener, AGY_URL, archive, AGY_SIZE, AGY_SHA256)
-                extract_agy(archive, stage / "agy")
+            manifest = json.loads((stage / "manifest.json").read_text(encoding="utf-8"))
+            stage_pinned_agy(active_opener, stage, reuse_agy, manifest["sha256"]["agy"])
             verify(stage, version)
             stage.rename(dest)
     finally:
@@ -407,7 +425,7 @@ def prepare_remote_tag(dest, tag, pubkey_pin, *, reuse_agy=None, opener=None, ve
                 or manifest.get("software_version") != version
                 or not isinstance(sha_map, dict)
                 or sha_map.get("crag-license-public.pem") != pubkey_pin["sha256"]
-                or sha_map.get("agy") != AGY_BINARY_SHA256
+                or sha_map.get("agy") not in (AGY_BINARY_SHA256, AGY_1_5_20_BINARY_SHA256)
                 or not all(
                     isinstance(sha_map.get(name), str)
                     and re.fullmatch(r"[a-f0-9]{64}", sha_map[name])
@@ -423,10 +441,7 @@ def prepare_remote_tag(dest, tag, pubkey_pin, *, reuse_agy=None, opener=None, ve
                     MAX_MEMBER_SIZE,
                     expected_sha256=sha_map[name],
                 )
-            if not reuse_verified_agy(reuse_agy, stage / "agy"):
-                archive = stage / "cli_linux_x64.tar.gz"
-                download(active_opener, AGY_URL, archive, AGY_SIZE, AGY_SHA256)
-                extract_agy(archive, stage / "agy")
+            stage_pinned_agy(active_opener, stage, reuse_agy, sha_map["agy"])
             verify(stage, version)
             stage.rename(dest)
     finally:
