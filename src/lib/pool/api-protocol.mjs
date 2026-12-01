@@ -237,6 +237,19 @@ async function readLines(stream, onLine) {
   if (buf) await onLine(buf, receivedAt)
 }
 
+const ABORT_READ_CODES = new Set(['ECONNRESET', 'ABORT_ERR', 'ERR_STREAM_PREMATURE_CLOSE'])
+
+// A downstream close aborts the request signal and destroys the upstream response. That read failure
+// is a cancellation, not an upstream error: stop reading and let the caller report what was observed
+// (a complete stream stays verified; an incomplete one stays incomplete).
+async function readLinesUntilAbort(signal, stream, onLine) {
+  try {
+    await readLines(stream, onLine)
+  } catch (error) {
+    if (!signal?.aborted || !(error?.name === 'AbortError' || ABORT_READ_CODES.has(error?.code))) throw error
+  }
+}
+
 function openAIResponsesSseEvent(line) {
   const raw = String(line || '').trim()
   if (!raw.startsWith('data:')) return null
@@ -583,6 +596,7 @@ export async function runApiInference({
   if (isOpenAI) {
     return await runOpenAIResponsesUpstream({
       upstream,
+      signal,
       resultBase,
       protocol,
       inbound,
@@ -603,7 +617,7 @@ export async function runApiInference({
   let streamedUsage = null
   const readUpstreamLines = async (onLine) => {
     try {
-      await readLines(upstream, async (line, receivedAt) => {
+      await readLinesUntilAbort(signal, upstream, async (line, receivedAt) => {
         const event = consumeClaudeSSEData(line, classifierSseState)
         timing.observe(event, receivedAt)
         streamedUsage = mergeUsage(streamedUsage, event?.message?.usage || event?.usage)
@@ -794,6 +808,7 @@ export async function runApiInference({
 
 async function runOpenAIResponsesUpstream({
   upstream,
+  signal,
   resultBase,
   protocol,
   inbound,
@@ -843,7 +858,7 @@ async function runOpenAIResponsesUpstream({
     }
   }
 
-  await readLines(upstream, async (line, receivedAt) => {
+  await readLinesUntilAbort(signal, upstream, async (line, receivedAt) => {
     if (conversionError) return
     const raw = String(line || '')
     const event = openAIResponsesSseEvent(raw)
