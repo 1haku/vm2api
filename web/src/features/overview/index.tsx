@@ -35,10 +35,7 @@ import { HostColumn } from '@/features/overview/host-column'
 import { KpiCard } from '@/features/overview/kpi-card'
 import { OverviewSkeleton } from '@/features/overview/overview-skeleton'
 import { PoolQuota } from '@/features/overview/pool-quota'
-import {
-  dashboardQueryOptions,
-  usageQueryOptions,
-} from '@/features/overview/queries'
+import { dashboardQueryOptions } from '@/features/overview/queries'
 import { TrafficOps } from '@/features/overview/traffic-ops'
 import { WorkspaceSummary } from './workspace-summary'
 
@@ -73,13 +70,11 @@ function AlertChip({
 export function OverviewPage() {
   const admin = useAuthStore((s) => s.me?.role === 'admin')
   const dash = useQuery(dashboardQueryOptions())
-  const usage = useQuery(usageQueryOptions())
   const since = opsSince('1h')
   const stats = useQuery(logStatsQueryOptions(since))
   const d = dash.data || {}
   const vms: Vm[] = d.vms || []
   const summary = (d.summary || {}) as Record<string, unknown>
-  const totals = (usage.data?.totals || {}) as Record<string, unknown>
   const gstat = (d.gateway_stats || {}) as Record<string, unknown>
   const running = vms.filter(vmRunning).length
   const withToken = vms.filter((v) => v.has_token).length
@@ -95,10 +90,10 @@ export function OverviewPage() {
     ['warn', 'quota'].includes(accountStatus(v).key)
   ).length
   const noToken = vms.filter((v) => !v.has_token).length
-  const tokensIn = Number(totals.tokens_in ?? summary.tokens_in ?? 0)
-  const tokensOut = Number(totals.tokens_out ?? summary.tokens_out ?? 0)
-  const reqs = Number(totals.requests ?? summary.requests ?? 0)
-  const peak5 = pct(summary.peak_5h ?? totals.peak_5h)
+  const tokensIn = Number(summary.tokens_in ?? 0)
+  const tokensOut = Number(summary.tokens_out ?? 0)
+  const reqs = Number(summary.requests ?? 0)
+  const peak5 = pct(summary.peak_5h)
   const errs = Number(gstat.errors || 0)
   const buckets = vmBuckets(vms)
   const score = healthScore(vms)

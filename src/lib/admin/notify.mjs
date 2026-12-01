@@ -11,6 +11,7 @@ import tls from 'node:tls'
 import https from 'node:https'
 import nodeFetch from 'node-fetch'
 import { CREDENTIAL_REFRESH_FAIL } from '../pool/availability.mjs'
+import { publicCaptchaSolverConfig } from '../oauth/profile-policy.mjs'
 
 // Intercontinental connections can exceed Node's 250ms address-attempt window.
 // Give each address time to connect while retaining IPv4/IPv6 fallback.
@@ -274,9 +275,12 @@ export function publicNotifyConfig(raw = {}) {
   }
 }
 
-export function publicRoutingNotify(routing = {}) {
+export function publicRoutingConfig(routing = {}) {
   return {
     ...routing,
+    oauth: {
+      captcha_solver: publicCaptchaSolverConfig(routing?.oauth?.captcha_solver),
+    },
     notify: publicNotifyConfig(routing?.notify),
   }
 }

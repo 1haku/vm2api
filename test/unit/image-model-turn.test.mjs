@@ -11,7 +11,6 @@ import { openDatabase, closeDatabase, getDb } from '../../src/lib/db/database.mj
 import { SubscriptionsRepo } from '../../src/lib/db/repos/subscriptions-repo.mjs'
 import { imageCostFromUsage } from '../../src/lib/admin/pricing.mjs'
 import { loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
 const USAGE = {
@@ -25,7 +24,6 @@ const IMAGE = { created: 1700000000, output_format: 'png', data: [{ b64_json: 'a
 let root
 
 beforeEach(() => {
-  resetOpenAIAccountRuntime()
   openDatabase({ dbPath: ':memory:' })
   loadGptModelPolicy({ force: true })
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-image-model-'))

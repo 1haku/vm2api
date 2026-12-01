@@ -55,16 +55,7 @@ function collectBody(req, maxBytes) {
       state.finished = true
       metrics.read_ms = performance.now() - startedAt
     }
-    const fail = (error) => {
-      if (settled) return
-      settled = true
-      finishRead()
-      metrics.error_code = error.body.error.code
-      chunks.length = 0
-      req.resume()
-      reject(error)
-    }
-    req.on('data', (c) => {
+    const onData = (c) => {
       if (settled) return
       metrics.received_bytes += c.length
       if (metrics.received_bytes > maxBytes) {
@@ -80,37 +71,61 @@ function collectBody(req, maxBytes) {
         return
       }
       chunks.push(c)
-    })
-    req.once('end', () => {
+    }
+    const onEnd = () => {
       if (settled) return
       metrics.complete = true
       settled = true
       finishRead()
+      cleanup()
       resolve(Buffer.concat(chunks))
       chunks.length = 0
-    })
-    // IncomingMessage can emit error after aborted. Keep this listener even once
-    // rejected, both to consume that error and to preserve the first failure.
-    req.on('error', (e) =>
+    }
+    const onError = (e) =>
       fail(
         makeError({
           type: ErrorType.API,
           code: 'request_stream_error',
-          message: String(e.message || e),
+          message: String(e?.message || e),
           status: 400,
         }),
-      ),
-    )
-    req.once('aborted', () =>
+      )
+    const onAborted = () =>
       fail(
         makeError({
           type: ErrorType.API,
           code: 'request_aborted',
-          message: 'Request body stream was aborted',
+          message: 'Request stream aborted before completion',
           status: 400,
         }),
-      ),
-    )
+      )
+    const onClose = () => {
+      if (!settled && req.complete === false) onAborted()
+    }
+    const cleanup = (keepErrorListener = false) => {
+      req.off?.('data', onData)
+      req.off?.('end', onEnd)
+      if (!keepErrorListener) req.off?.('error', onError)
+      req.off?.('aborted', onAborted)
+      req.off?.('close', onClose)
+    }
+    const fail = (error) => {
+      if (settled) return
+      settled = true
+      finishRead()
+      metrics.error_code = error.body.error.code
+      chunks.length = 0
+      // Draining a failed message can still deliver an error. Keep the guarded
+      // listener attached to this request so it cannot replace the first failure.
+      cleanup(true)
+      req.resume?.()
+      reject(error)
+    }
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('error', onError)
+    req.on('aborted', onAborted)
+    req.on('close', onClose)
   })
 }
 
