@@ -143,8 +143,7 @@ export function defaultImportKind(): ImportKind {
 }
 
 export function defaultImportMethod(kind: ImportKind): ImportMethod {
-  if (kind === 'oauth') return 'cc'
-  return 'link'
+  return kind === 'oauth' ? 'cc' : 'link'
 }
 
 export function resolveImportMethod(

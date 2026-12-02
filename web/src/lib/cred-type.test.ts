@@ -36,6 +36,7 @@ describe('credential import defaults', () => {
     ])
     expect(resolveImportMethod('setup-token', 'cc')).toBe('link')
     expect(resolveImportMethod('setup-token', 'link')).toBe('link')
+    expect(resolveImportMethod('setup-token', 'session')).toBe('session')
   })
 
   it('keeps authorization link and access token import as OAuth alternatives', () => {

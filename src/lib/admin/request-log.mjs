@@ -34,6 +34,8 @@ import { getPgLogWriter, runRetentionCleanupAsync } from '../db/pg/pg-log-writer
 import { getCacheRuntime } from '../cache/index.mjs'
 import { normalizeRequestBodyMetrics, UsageLogsRepo } from '../db/repos/usage-logs-repo.mjs'
 import { SubscriptionsRepo } from '../db/repos/subscriptions-repo.mjs'
+import { enrichExportRows } from '../db/repos/usage-logs-view.mjs'
+import { listSlotIdentitiesByIdsPgAsync } from '../db/repos/slot-identities-repo.mjs'
 import {
   ERROR_PRED,
   PROMPT_TOKENS_SQL,
@@ -674,6 +676,8 @@ export class RequestLogStore {
     pgLogWriter = null,
     pgPool = null,
     forceSyncWrite = false,
+    lifecycleTracker = null,
+    slotRegistry = null,
   } = {}) {
     this.dataDir = dataDir || path.join(process.cwd(), 'data')
     this.db = resolveStoreDb({ db, dataDir: this.dataDir })
@@ -693,6 +697,8 @@ export class RequestLogStore {
     this._pgLogWriter = pgLogWriter
     this._pgPool = pgPool
     this._forceSyncWrite = !!forceSyncWrite
+    this._lifecycleTracker = lifecycleTracker || null
+    this._slotRegistry = slotRegistry || null
     this._recentNormalCount = 0
     this._memMax = 200
     this._totalRowsCache = { value: null, at: 0 }
@@ -710,6 +716,14 @@ export class RequestLogStore {
 
   get _jsonlWriteChain() {
     return this._jsonlDrainPromise || Promise.resolve()
+  }
+
+  setLifecycleTracker(tracker) {
+    this._lifecycleTracker = tracker || null
+  }
+
+  setSlotRegistry(registry) {
+    this._slotRegistry = registry || null
   }
 
   _getCache() {
@@ -1252,17 +1266,12 @@ export class RequestLogStore {
       this._finishLive(ctx.request_id, null)
       const parentId = String(extra.merge_into_request_id).trim()
       if (parentId) {
-        const continuation =
-          ctx.mode === 'debug'
-            ? {
-                request_id: ctx.request_id,
-                ts: new Date().toISOString(),
-                duration_ms,
-                ...(extra.tool_continuation && typeof extra.tool_continuation === 'object'
-                  ? extra.tool_continuation
-                  : {}),
-              }
-            : null
+        const continuation = {
+          request_id: ctx.request_id,
+          ts: new Date().toISOString(),
+          duration_ms,
+          ...(extra.tool_continuation && typeof extra.tool_continuation === 'object' ? extra.tool_continuation : {}),
+        }
         const persistMerge = () => {
           try {
             withSavepoint(this.repo.db, 'reqlog_merge', () => {
@@ -1425,6 +1434,24 @@ export class RequestLogStore {
       })
     }
 
+    if (this._lifecycleTracker && typeof this._lifecycleTracker.recordRequest === 'function' && summary.vm_id) {
+      try {
+        const failedFinal = Boolean(summary.final_state && summary.final_state !== 'verified')
+        const httpStatus = Number(summary.status) || 0
+        const ok =
+          httpStatus >= 200 && httpStatus < 300 && !summary.error_code && !classified?.error_class && !failedFinal
+        this._lifecycleTracker.recordRequest({
+          ...summary,
+          created_at: summary.ts,
+          ok,
+          email: extra.email || null,
+          auth_method: extra.auth_method || null,
+          provider: extra.provider || null,
+          credential_key: extra.credential_key || summary.usage_account_id || null,
+        })
+      } catch {}
+    }
+
     this._finishLive(ctx.request_id, {
       ...summary,
       created_at: summary.ts,
@@ -1572,7 +1599,11 @@ export class RequestLogStore {
 
   exportRows(opts = {}) {
     const limit = Math.max(1, Math.min(5000, Number(opts.limit) || 2000))
-    return this.queryNormal({ ...opts, limit, offset: 0, maxLimit: 5000 })
+    const result = this.queryNormal({ ...opts, limit, offset: 0, maxLimit: 5000 })
+    if (Array.isArray(result?.items) && result.items.length) {
+      result.items = enrichExportRows(this.db, result.items, { cache: this._cache })
+    }
+    return result
   }
 
   /** Aggregated stats for charts. */
@@ -1899,6 +1930,15 @@ export class RequestLogStore {
       error_code: row.error_code || null,
     }))
 
+    const errorRows = errorRowsRes?.rows || []
+    let errorSlotMap = null
+    if (errorRows.length) {
+      const vmIds = [...new Set(errorRows.map((r) => r?.vm_id).filter(Boolean))]
+      if (vmIds.length) {
+        errorSlotMap = await listSlotIdentitiesByIdsPgAsync(pool, vmIds).catch(() => null)
+      }
+    }
+
     return {
       since: sinceIso,
       until: untilIso || new Date().toISOString(),
@@ -1951,7 +1991,7 @@ export class RequestLogStore {
         avg_duration_ms: r.avg_duration_ms == null ? null : Number(r.avg_duration_ms),
       })),
       error_collection: {
-        ...collectErrors(errorRowsRes?.rows || []),
+        ...collectErrors(errorRows, { slotMap: errorSlotMap }),
         ingress_hits: ingressHits,
       },
     }
@@ -2157,6 +2197,9 @@ const EXPORT_COLUMNS = [
   'path',
   'protocol',
   'status',
+  'final_state',
+  'via',
+  'attempt_count',
   'error_class',
   'error_code',
   'error_message',
@@ -2165,6 +2208,8 @@ const EXPORT_COLUMNS = [
   'error_details',
   'model',
   'vm_id',
+  'vm_code',
+  'account_email',
   'ip',
   'api_key_presented',
   'duration_ms',
@@ -2173,7 +2218,10 @@ const EXPORT_COLUMNS = [
   'generation_ms',
   'input_tokens',
   'output_tokens',
+  'cache_read_tokens',
+  'cache_creation_tokens',
   'total_cost',
+  'actual_cost',
   'api_key_id',
   'api_key_kind',
 ]
@@ -2200,6 +2248,116 @@ export function logsToJsonl(items = []) {
       })
       .join('\n') + (items.length ? '\n' : '')
   )
+}
+
+/**
+ * Single-fire response log persister shared across HTTP handlers.
+ *
+ * Persists via `fn` on `res` `'finish'`, and on normal handler exit (`!threw`)
+ * closes the post-`res.end()` close-before-`finish` race (e.g. a relay tearing
+ * down the socket right after reading the terminal SSE frame):
+ * - if `res` is already destroyed/closed/finished (or lacks event hooks after
+ *   `res.end()`), persists immediately;
+ * - if `res.writableEnded` is true while flushing, detaches `requestLog`'s
+ *   close-abort lifecycle hook and prepends a once `'close'` fallback so
+ *   `requestLog.finish()` wins over `abort()` without transiently wiping live state;
+ * - otherwise (handler threw or exited without ending an open response), aborts
+ *   live tracking via `requestLog.abort(logCtx)`.
+ */
+export function bindResponseLogPersistence(res, fn, { requestLog = null, logCtx = null } = {}) {
+  let settled = false
+  let finishBound = false
+  let closeBound = false
+  const hasFinishHook = typeof res?.once === 'function' || typeof res?.on === 'function'
+
+  const detachListener = (event, listener) => {
+    try {
+      if (typeof res?.off === 'function') res.off(event, listener)
+      else if (typeof res?.removeListener === 'function') res.removeListener(event, listener)
+    } catch {}
+  }
+
+  const onFinish = () => {
+    persist()
+  }
+
+  const onClose = () => {
+    persist()
+  }
+
+  const detachListeners = () => {
+    if (finishBound) {
+      finishBound = false
+      detachListener('finish', onFinish)
+    }
+    if (closeBound) {
+      closeBound = false
+      detachListener('close', onClose)
+    }
+  }
+
+  const persist = (...args) => {
+    if (settled) return false
+    settled = true
+    detachListeners()
+    fn(...args)
+    return true
+  }
+
+  if (typeof res?.on === 'function') {
+    finishBound = true
+    res.on('finish', onFinish)
+  } else if (typeof res?.once === 'function') {
+    finishBound = true
+    res.once('finish', onFinish)
+  }
+
+  const armCloseFallback = () => {
+    if (settled || closeBound) return
+    requestLog?._detachLifecycle?.(logCtx)
+    if (typeof res?.prependOnceListener === 'function') {
+      closeBound = true
+      res.prependOnceListener('close', onClose)
+    } else if (typeof res?.once === 'function') {
+      closeBound = true
+      res.once('close', onClose)
+    } else if (typeof res?.on === 'function') {
+      closeBound = true
+      res.on('close', onClose)
+    }
+  }
+
+  const settleOnExit = ({ threw = false } = {}) => {
+    if (settled) return 'settled'
+    if (threw) {
+      detachListeners()
+      if (logCtx && !logCtx._liveSettled) requestLog?.abort?.(logCtx)
+      return 'aborted'
+    }
+    if (res?.destroyed || res?.closed || res?.writableFinished) {
+      persist()
+      return 'persisted'
+    }
+    if (res?.writableEnded) {
+      if (!hasFinishHook) {
+        persist()
+        return 'persisted'
+      }
+      armCloseFallback()
+      return 'armed'
+    }
+    if (logCtx && !logCtx._liveSettled) requestLog?.abort?.(logCtx)
+    return 'aborted'
+  }
+
+  return {
+    persist,
+    settleOnExit,
+    hasFinishHook,
+    get settled() {
+      return settled
+    },
+  }
 }
 
 export { summarizeBody, redactHeaders, clampBody, DEFAULT_RETAIN_DAYS, DEFAULT_DEBUG_RETAIN_DAYS, DEFAULT_MAX_MB }

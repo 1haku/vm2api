@@ -9,6 +9,7 @@ import { useNow } from '@/hooks/use-now'
 import { StatusMark } from '@/components/status-mark'
 import { SlotSubscription } from '@/features/subscriptions/slot-subscription'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
+import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import { VmBlade, type RackSize } from '@/features/vm/vm-rack-blade'
 import {
   buildRacks,
@@ -142,6 +143,8 @@ export function VmRack({
   accounts,
   filter,
   size,
+  showSlotCode = true,
+  theme = 'default',
   onCreate,
   selection,
 }: {
@@ -149,19 +152,25 @@ export function VmRack({
   accounts?: UsageAccountRow[]
   filter: VmZoneFilter
   size: RackSize
+  showSlotCode?: boolean
+  theme?: VmPageTheme
   onCreate?: () => void
   selection?: VmBatchSelection
 }) {
   // 倒计时精度到分钟即可；整个机架共用一个时钟，不在每块刀片各起计时器。
   const now = useNow(60_000)
   const racks = useMemo(() => buildRacks(vms, filter), [vms, filter])
+  const isOps = theme === 'ops'
   return (
-    <div className='grid gap-3.5'>
+    <div className={cn('grid', isOps ? 'gap-2.5' : 'gap-3.5')}>
       {racks.map((rack) => (
         <section
           key={rack.nodeId ?? 'local'}
           aria-label={rack.label}
-          className='rounded-xl border bg-card'
+          className={cn(
+            'border bg-card',
+            isOps ? 'rounded-[8px] border-border' : 'rounded-xl'
+          )}
         >
           <RackHeader rack={rack} accounts={accounts} />
           {rack.zones.map(({ zone, vms: zoneVms }) => {
@@ -226,6 +235,8 @@ export function VmRack({
                           vm={vm}
                           accounts={accounts}
                           now={now}
+                          showSlotCode={showSlotCode}
+                          theme={theme}
                           selected={selection?.selectedIds.has(vm.id)}
                           onToggleSelect={
                             selection
@@ -239,6 +250,8 @@ export function VmRack({
                           accounts={accounts}
                           size={size}
                           now={now}
+                          showSlotCode={showSlotCode}
+                          theme={theme}
                           selected={selection?.selectedIds.has(vm.id)}
                           onToggleSelect={
                             selection
