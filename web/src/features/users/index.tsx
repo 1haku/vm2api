@@ -1,5 +1,6 @@
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { getRouteApi } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
 import type { PanelRole } from '@/types/panel-auth'
 import type { PanelUser } from '@/types/panel-users'
@@ -49,6 +50,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
 import { TableSkeleton } from '@/components/page-skeletons'
@@ -60,6 +62,8 @@ import { SubscriptionWizard } from '@/features/subscriptions/wizard'
 import { usersQueryOptions } from '@/features/users/queries'
 import { UserSubscriptionDetail } from './subscription-detail'
 import { CONCURRENCY_MAX, parseConcurrency } from './user-concurrency'
+import { UserVmDirectory } from './user-vm-directory'
+import { userVmPageOf, type UsersSearch } from './user-vm-search'
 
 // Mirrors assertPassword() in src/lib/admin/panel-users.mjs.
 const PASSWORD_MIN = 8
@@ -79,19 +83,63 @@ function passwordError(pass: string, confirm: string): string {
   return ''
 }
 
-export function UsersPage() {
+const route = getRouteApi('/_authenticated/users')
+
+type VmSearchPatch = { page?: number; size?: number; q?: string }
+
+/** Route binding: keeps the tab, page, size and search in the URL. */
+export function UsersRoutePage() {
+  const navigate = route.useNavigate()
+  const search = route.useSearch()
+  const onVmSearch = useCallback(
+    (next: VmSearchPatch) =>
+      void navigate({
+        search: (prev) => ({
+          ...prev,
+          ...next,
+          view: 'vms' as const,
+          q: next.q === undefined ? prev.q : next.q || undefined,
+        }),
+      }),
+    [navigate]
+  )
+  const onViewChange = useCallback(
+    (next: string) =>
+      void navigate({ search: next === 'vms' ? { view: 'vms' } : {} }),
+    [navigate]
+  )
+  return (
+    <UsersPage
+      search={search}
+      onVmSearch={onVmSearch}
+      onViewChange={onViewChange}
+    />
+  )
+}
+
+export function UsersPage({
+  search = {},
+  onVmSearch = () => {},
+  onViewChange = () => {},
+}: {
+  search?: UsersSearch
+  onVmSearch?: (next: VmSearchPatch) => void
+  onViewChange?: (next: string) => void
+} = {}) {
+  const view = search.view === 'vms' ? 'vms' : 'users'
+  const vmPage = userVmPageOf(search)
   const [assignUser, setAssignUser] = useState<string | null>(null)
   const qc = useQueryClient()
   const me = useAuthStore((s) => s.me)
   const q = useQuery(usersQueryOptions())
   const overview = useQuery(overviewQuery())
-  const [search, setSearch] = useState('')
+  const [userSearch, setUserSearch] = useState('')
   const [filter, setFilter] = useState('all')
   const [detail, setDetail] = useState<PanelUser | null>(null)
   const allUsers = q.data?.items || []
   const items = allUsers.filter(
     (u) =>
-      u.username.toLowerCase().includes(search.toLowerCase()) &&
+      u.username.toLowerCase().includes(userSearch.toLowerCase()) &&
       (filter === 'all' ||
         (filter === 'disabled' ? u.enabled === false : u.role === filter))
   )
@@ -124,221 +172,241 @@ export function UsersPage() {
         </Button>
       }
     >
-      <p className='mb-5 text-sm text-muted-foreground'>
-        集中管理用户订阅、个人额度和用量。今日数据按上海时区统计。
-      </p>
-      <div className='mb-5 grid gap-3 sm:grid-cols-3'>
-        <StatCard label='用户总数' value={String(allUsers.length)} />
-        <StatCard
-          label='生效订阅'
-          value={summary ? String(active.length) : '—'}
-        />
-        <StatCard
-          label='7 天内到期'
-          value={summary ? String(expiring.length) : '—'}
-          tone={expiring.length ? 'caution' : 'neutral'}
-        />
-      </div>
-      <div className='mb-4 flex flex-wrap gap-3'>
-        <Input
-          aria-label='搜索用户'
-          placeholder='搜索用户名'
-          className='max-w-sm'
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-        />
-        <select
-          aria-label='筛选用户'
-          className='h-9 rounded-md border bg-background px-3 text-sm'
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-        >
-          <option value='all'>全部用户</option>
-          <option value='user'>普通用户</option>
-          <option value='admin'>管理员</option>
-          <option value='super'>运维</option>
-          <option value='disabled'>已停用</option>
-        </select>
-        <Button variant='outline' onClick={() => void refresh()}>
-          刷新
-        </Button>
-      </div>
-      {overview.error && (
-        <p role='alert' className='mb-4 text-sm text-destructive'>
-          订阅汇总加载失败：{overview.error.message}
-        </p>
-      )}
-      <QueryGate
-        loading={q.isLoading}
-        error={q.error}
-        skeleton={<TableSkeleton rows={8} columns={7} />}
-      >
-        <div className='overflow-x-auto rounded-md border'>
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>用户名</TableHead>
-                <TableHead>角色</TableHead>
-                <TableHead>状态</TableHead>
-                <TableHead>订阅 / 最近到期</TableHead>
-                <TableHead>今日用量</TableHead>
-                <TableHead>两步验证</TableHead>
-                <TableHead className='text-end'>操作</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {items.length === 0 ? (
-                <TableRow>
-                  <TableCell
-                    colSpan={7}
-                    className='h-24 text-center text-muted-foreground'
-                  >
-                    暂无用户
-                  </TableCell>
-                </TableRow>
-              ) : null}
-              {items.map((u) => {
-                const isSelf = u.username === me?.user
-                const subscriptions = active
-                  .filter((s) => s.user_id === u.id)
-                  .sort((a, b) => a.expires_at.localeCompare(b.expires_at))
-                const use = summary?.users.find((s) => s.user_id === u.id)
-                return (
-                  <TableRow key={u.id}>
-                    <TableCell className='font-medium'>
-                      {u.username}
-                      {isSelf ? (
-                        <span className='ms-2 text-xs text-muted-foreground'>
-                          (当前)
-                        </span>
-                      ) : null}
-                      <p className='mt-1 text-xs font-normal text-muted-foreground'>
-                        用户并发上限 {u.concurrency || '不限'} · RPM{' '}
-                        {u.rpm_limit || '不限'}
-                      </p>
-                    </TableCell>
-                    <TableCell>
-                      <Badge
-                        variant={u.role === 'admin' ? 'default' : 'secondary'}
-                      >
-                        {ROLE_LABELS[u.role] || u.role}
-                      </Badge>
-                    </TableCell>
-                    <TableCell>
-                      {u.enabled === false ? (
-                        <Badge variant='outline'>已停用</Badge>
-                      ) : (
-                        <Badge variant='secondary'>启用</Badge>
-                      )}
-                    </TableCell>
-                    <TableCell>
-                      {summary ? (
-                        <>
-                          <span
-                            className='block max-w-52 truncate font-medium'
-                            title={subscriptions
-                              .map((s) => s.plan_name)
-                              .join('、')}
-                          >
-                            {subscriptions.length
-                              ? subscriptions.map((s) => s.plan_name).join('、')
-                              : '无生效订阅'}
-                          </span>
-                          <span className='mt-1 block text-xs text-muted-foreground'>
-                            {subscriptions[0]
-                              ? new Date(
-                                  subscriptions[0].expires_at
-                                ).toLocaleDateString('zh-CN') + ' 到期'
-                              : '—'}
-                          </span>
-                        </>
-                      ) : (
-                        '—'
-                      )}
-                    </TableCell>
-                    <TableCell className='tabular-nums'>
-                      {summary ? (
-                        <>
-                          {(use?.requests || 0).toLocaleString()} 次
-                          <span className='mt-1 block text-xs text-muted-foreground'>
-                            {fmtUsd(use?.cost || 0)}
-                          </span>
-                        </>
-                      ) : (
-                        '—'
-                      )}
-                    </TableCell>
-                    <TableCell>
-                      {u.two_factor ? (
-                        <Badge variant='secondary'>已开启</Badge>
-                      ) : (
-                        <span className='text-xs text-muted-foreground'>
-                          未开启
-                        </span>
-                      )}
-                    </TableCell>
-                    <TableCell className='space-x-1 text-end whitespace-nowrap'>
-                      {u.role !== 'super' && (
-                        <Button
-                          size='sm'
-                          variant='outline'
-                          disabled={u.enabled === false}
-                          onClick={() => setAssignUser(u.id)}
-                        >
-                          分配订阅
-                        </Button>
-                      )}
-                      <Button
-                        size='sm'
-                        variant='ghost'
-                        onClick={() => setDetail(u)}
-                      >
-                        详情
-                      </Button>
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <Button
-                            size='icon'
-                            variant='ghost'
-                            aria-label={u.username + ' 更多操作'}
-                          >
-                            <MoreHorizontal className='size-4' />
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align='end'>
-                          <DropdownMenuItem onClick={() => setEdit(u)}>
-                            <Pencil />
-                            编辑用户
-                          </DropdownMenuItem>
-                          <DropdownMenuItem onClick={() => setPwTarget(u)}>
-                            <KeyRound />
-                            修改密码
-                          </DropdownMenuItem>
-                          <DropdownMenuItem
-                            disabled={!u.two_factor}
-                            onClick={() => setTwoFaReset(u)}
-                          >
-                            <ShieldOff />
-                            重置两步验证
-                          </DropdownMenuItem>
-                          <DropdownMenuItem
-                            disabled={isSelf}
-                            onClick={() => setDel(u)}
-                            className='text-destructive'
-                          >
-                            <Trash2 />
-                            删除用户
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    </TableCell>
+      <Tabs value={view} onValueChange={onViewChange} className='space-y-4'>
+        <TabsList>
+          <TabsTrigger value='users'>用户</TabsTrigger>
+          <TabsTrigger value='vms'>用户与虚拟机</TabsTrigger>
+        </TabsList>
+        <TabsContent value='vms'>
+          <UserVmDirectory
+            page={vmPage.page}
+            size={vmPage.size}
+            q={vmPage.q}
+            onChange={onVmSearch}
+          />
+        </TabsContent>
+        <TabsContent value='users'>
+          <p className='mb-5 text-sm text-muted-foreground'>
+            集中管理用户订阅、个人额度和用量。今日数据按上海时区统计。
+          </p>
+          <div className='mb-5 grid gap-3 sm:grid-cols-3'>
+            <StatCard label='用户总数' value={String(allUsers.length)} />
+            <StatCard
+              label='生效订阅'
+              value={summary ? String(active.length) : '—'}
+            />
+            <StatCard
+              label='7 天内到期'
+              value={summary ? String(expiring.length) : '—'}
+              tone={expiring.length ? 'caution' : 'neutral'}
+            />
+          </div>
+          <div className='mb-4 flex flex-wrap gap-3'>
+            <Input
+              aria-label='搜索用户'
+              placeholder='搜索用户名'
+              className='max-w-sm'
+              value={userSearch}
+              onChange={(e) => setUserSearch(e.target.value)}
+            />
+            <select
+              aria-label='筛选用户'
+              className='h-9 rounded-md border bg-background px-3 text-sm'
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+            >
+              <option value='all'>全部用户</option>
+              <option value='user'>普通用户</option>
+              <option value='admin'>管理员</option>
+              <option value='super'>运维</option>
+              <option value='disabled'>已停用</option>
+            </select>
+            <Button variant='outline' onClick={() => void refresh()}>
+              刷新
+            </Button>
+          </div>
+          {overview.error && (
+            <p role='alert' className='mb-4 text-sm text-destructive'>
+              订阅汇总加载失败：{overview.error.message}
+            </p>
+          )}
+          <QueryGate
+            loading={q.isLoading}
+            error={q.error}
+            skeleton={<TableSkeleton rows={8} columns={7} />}
+          >
+            <div className='overflow-x-auto rounded-md border'>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>用户名</TableHead>
+                    <TableHead>角色</TableHead>
+                    <TableHead>状态</TableHead>
+                    <TableHead>订阅 / 最近到期</TableHead>
+                    <TableHead>今日用量</TableHead>
+                    <TableHead>两步验证</TableHead>
+                    <TableHead className='text-end'>操作</TableHead>
                   </TableRow>
-                )
-              })}
-            </TableBody>
-          </Table>
-        </div>
-      </QueryGate>
+                </TableHeader>
+                <TableBody>
+                  {items.length === 0 ? (
+                    <TableRow>
+                      <TableCell
+                        colSpan={7}
+                        className='h-24 text-center text-muted-foreground'
+                      >
+                        暂无用户
+                      </TableCell>
+                    </TableRow>
+                  ) : null}
+                  {items.map((u) => {
+                    const isSelf = u.username === me?.user
+                    const subscriptions = active
+                      .filter((s) => s.user_id === u.id)
+                      .sort((a, b) => a.expires_at.localeCompare(b.expires_at))
+                    const use = summary?.users.find((s) => s.user_id === u.id)
+                    return (
+                      <TableRow key={u.id}>
+                        <TableCell className='font-medium'>
+                          {u.username}
+                          {isSelf ? (
+                            <span className='ms-2 text-xs text-muted-foreground'>
+                              (当前)
+                            </span>
+                          ) : null}
+                          <p className='mt-1 text-xs font-normal text-muted-foreground'>
+                            用户并发上限 {u.concurrency || '不限'} · RPM{' '}
+                            {u.rpm_limit || '不限'}
+                          </p>
+                        </TableCell>
+                        <TableCell>
+                          <Badge
+                            variant={
+                              u.role === 'admin' ? 'default' : 'secondary'
+                            }
+                          >
+                            {ROLE_LABELS[u.role] || u.role}
+                          </Badge>
+                        </TableCell>
+                        <TableCell>
+                          {u.enabled === false ? (
+                            <Badge variant='outline'>已停用</Badge>
+                          ) : (
+                            <Badge variant='secondary'>启用</Badge>
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          {summary ? (
+                            <>
+                              <span
+                                className='block max-w-52 truncate font-medium'
+                                title={subscriptions
+                                  .map((s) => s.plan_name)
+                                  .join('、')}
+                              >
+                                {subscriptions.length
+                                  ? subscriptions
+                                      .map((s) => s.plan_name)
+                                      .join('、')
+                                  : '无生效订阅'}
+                              </span>
+                              <span className='mt-1 block text-xs text-muted-foreground'>
+                                {subscriptions[0]
+                                  ? new Date(
+                                      subscriptions[0].expires_at
+                                    ).toLocaleDateString('zh-CN') + ' 到期'
+                                  : '—'}
+                              </span>
+                            </>
+                          ) : (
+                            '—'
+                          )}
+                        </TableCell>
+                        <TableCell className='tabular-nums'>
+                          {summary ? (
+                            <>
+                              {(use?.requests || 0).toLocaleString()} 次
+                              <span className='mt-1 block text-xs text-muted-foreground'>
+                                {fmtUsd(use?.cost || 0)}
+                              </span>
+                            </>
+                          ) : (
+                            '—'
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          {u.two_factor ? (
+                            <Badge variant='secondary'>已开启</Badge>
+                          ) : (
+                            <span className='text-xs text-muted-foreground'>
+                              未开启
+                            </span>
+                          )}
+                        </TableCell>
+                        <TableCell className='space-x-1 text-end whitespace-nowrap'>
+                          {u.role !== 'super' && (
+                            <Button
+                              size='sm'
+                              variant='outline'
+                              disabled={u.enabled === false}
+                              onClick={() => setAssignUser(u.id)}
+                            >
+                              分配订阅
+                            </Button>
+                          )}
+                          <Button
+                            size='sm'
+                            variant='ghost'
+                            onClick={() => setDetail(u)}
+                          >
+                            详情
+                          </Button>
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                size='icon'
+                                variant='ghost'
+                                aria-label={u.username + ' 更多操作'}
+                              >
+                                <MoreHorizontal className='size-4' />
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align='end'>
+                              <DropdownMenuItem onClick={() => setEdit(u)}>
+                                <Pencil />
+                                编辑用户
+                              </DropdownMenuItem>
+                              <DropdownMenuItem onClick={() => setPwTarget(u)}>
+                                <KeyRound />
+                                修改密码
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                disabled={!u.two_factor}
+                                onClick={() => setTwoFaReset(u)}
+                              >
+                                <ShieldOff />
+                                重置两步验证
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                disabled={isSelf}
+                                onClick={() => setDel(u)}
+                                className='text-destructive'
+                              >
+                                <Trash2 />
+                                删除用户
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </TableCell>
+                      </TableRow>
+                    )
+                  })}
+                </TableBody>
+              </Table>
+            </div>
+          </QueryGate>
+        </TabsContent>
+      </Tabs>
 
       {detail && (
         <UserSubscriptionDetail

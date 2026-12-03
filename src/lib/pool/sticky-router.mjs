@@ -238,7 +238,8 @@ export function isSessionSideCall(body = {}) {
   else if (Array.isArray(content)) {
     for (const part of content) {
       if (typeof part === 'string') text += part
-      else if ((part?.type === 'text' || part?.type === 'input_text') && typeof part.text === 'string') text += part.text
+      else if ((part?.type === 'text' || part?.type === 'input_text') && typeof part.text === 'string')
+        text += part.text
       else return false // tool_result / image / any structured block disqualifies
     }
   } else return false
@@ -345,9 +346,8 @@ export function childDeclaredWithoutParent(body = {}, headers = {}) {
 }
 
 export class StickyRouter {
-  constructor({ dataDir, db, config, writeBehind = null, pgPool = null }) {
-    this.db = resolveStoreDb({ db, dataDir })
-    this.repo = new StickyRepo(this.db)
+  constructor({ dataDir, db, config, writeBehind = null, pgPool = null, stateless = false } = {}) {
+    this.stateless = Boolean(stateless)
     this.config = mergeStickyConfig(config)
     this._explicitWriteBehind = typeof writeBehind === 'boolean' ? writeBehind : null
     this._explicitPgPool = pgPool || null
@@ -360,6 +360,13 @@ export class StickyRouter {
     this._statsCache = null
     this._statsRefreshPromises = null
     this._stmtLatestByDevice = null
+    if (this.stateless) {
+      this.db = null
+      this.repo = null
+      return
+    }
+    this.db = resolveStoreDb({ db, dataDir })
+    this.repo = new StickyRepo(this.db)
     this._prepareAuxStatements()
     const resolvedPg = this._resolvePgPool()
     if (resolvedPg && typeof resolvedPg.query === 'function') {
@@ -539,6 +546,7 @@ export class StickyRouter {
   }
 
   _getEntrySync(key) {
+    if (this.stateless) return null
     const cached = this._l1.get(key)
     if (cached) return cached.ent
     if (this._isL1Neg(key)) return null
@@ -568,6 +576,7 @@ export class StickyRouter {
 
   /** Re-bind to a fresh DB connection (after backup restore). */
   rebind(db) {
+    if (this.stateless) return
     this.db = db
     this.repo = new StickyRepo(db)
     this._l1.clear()
@@ -674,6 +683,7 @@ export class StickyRouter {
     req,
     { platform = 'anthropic', now = Date.now(), withinMs = COMPANION_PARENT_MS, deviceId = '' } = {},
   ) {
+    if (this.stateless) return null
     const device = String(deviceId || '').trim()
     if (!device) return null
     const id = req?.apiKeyRecord?.id
@@ -842,7 +852,7 @@ export class StickyRouter {
 
   /** @returns {{ accountId: string, vmId: string } | null } */
   resolve(key) {
-    if (!key || !this.config.enabled) return null
+    if (this.stateless || !key || !this.config.enabled) return null
     const now = Date.now()
     const cache = getCacheRuntime()
     const hasRedis = Boolean(cache?.client?.hasRedis)
@@ -888,7 +898,7 @@ export class StickyRouter {
    * Async Redis-first sticky lookup: L1 -> Redis `getSticky` (auto-renews 1h TTL) -> async pgPool / SQLite backfill.
    */
   async resolveAsync(key) {
-    if (!key || !this.config.enabled) return null
+    if (this.stateless || !key || !this.config.enabled) return null
     const now = Date.now()
     const cache = getCacheRuntime()
     const hasRedis = Boolean(cache?.client?.hasRedis)
@@ -941,7 +951,7 @@ export class StickyRouter {
 
   /** Prewarm candidate sticky keys from Redis + batched async PG into L1 (0 Atomics.wait in PG mode). */
   async prewarmKeys(keys) {
-    if (!this.config.enabled || !Array.isArray(keys) || !keys.length) return
+    if (this.stateless || !this.config.enabled || !Array.isArray(keys) || !keys.length) return
     const cache = getCacheRuntime()
     const hasRedis = Boolean(cache?.client?.hasRedis)
     const pgPool = this._resolvePgPool()
@@ -1039,7 +1049,7 @@ export class StickyRouter {
       keepExpiry = false,
     } = {},
   ) {
-    if (!key || !this.config.enabled) return false
+    if (this.stateless || !key || !this.config.enabled) return false
     const ttl = (this.config.ttl_seconds || 86400) * 1000
     const prev = this._getEntrySync(key) || {}
     const prevGeneration = Number(prev.generation) || 0
@@ -1097,7 +1107,7 @@ export class StickyRouter {
 
   /** Move an entire family together. Session rows stay until their next turn. */
   rebindFamily(key, { accountId, vmId } = {}) {
-    if (!key || !this.config.enabled || !accountId || !vmId) return null
+    if (this.stateless || !key || !this.config.enabled || !accountId || !vmId) return null
     const ttl = (this.config.ttl_seconds || 86400) * 1000
     const prev = this._getEntrySync(key) || {}
     const generation = (Number(prev.generation) || 0) + 1
@@ -1118,7 +1128,7 @@ export class StickyRouter {
 
   /** Device VM affinity is a soft VM preference, not a session seat binding. */
   bindDeviceAffinity(key, { accountId, vmId } = {}, { countHit = false } = {}) {
-    if (!key || !this.config.enabled || !accountId || !vmId) return null
+    if (this.stateless || !key || !this.config.enabled || !accountId || !vmId) return null
     const ttl = (this.config.ttl_seconds || 86400) * 1000
     const prev = this._getEntrySync(key) || {}
     const changed = !!(prev.vm_id && (prev.account_id !== accountId || prev.vm_id !== vmId))
@@ -1191,7 +1201,7 @@ export class StickyRouter {
   }
 
   unbind(key) {
-    if (!key) return
+    if (this.stateless || !key) return
     this._l1.delete(key)
     this._putL1Neg(key)
     for (const [mk, rec] of this._latestByDevice) {
@@ -1214,7 +1224,7 @@ export class StickyRouter {
   }
 
   unbindByAccount({ accountId = null, vmId = null } = {}) {
-    if (!accountId && !vmId) return 0
+    if (this.stateless || (!accountId && !vmId)) return 0
     const keysToDelete = new Set()
     for (const [k, { ent }] of this._l1) {
       if ((accountId && ent?.account_id === accountId) || (vmId && ent?.vm_id === vmId)) {
@@ -1304,6 +1314,7 @@ export class StickyRouter {
    * and mark affected session keys so their next turn runs full session purification.
    */
   async deleteByFilter(filter = {}) {
+    if (this.stateless) return { deleted: 0 }
     const allowAll = Boolean(filter.allowAll || filter.all)
     const scopeKind = filter.scope_kind || filter.scopeKind || null
     const identityId = filter.identity_id || filter.identityId || null
@@ -1474,7 +1485,7 @@ export class StickyRouter {
 
   /** Live keys pinned to this account or VM, so their windows leave with them. */
   boundKeys({ accountId = null, vmId = null } = {}) {
-    if (!accountId && !vmId) return []
+    if (this.stateless || (!accountId && !vmId)) return []
     this._purge()
     return Object.entries(this.repo.all() || {})
       .filter(([, ent]) => (accountId && ent?.account_id === accountId) || (vmId && ent?.vm_id === vmId))
@@ -1494,6 +1505,7 @@ export class StickyRouter {
   }
 
   async purgeExpiredAsync(now = Date.now()) {
+    if (this.stateless) return 0
     this._pruneLocalExpired(now)
     const pgPool = this._resolvePgPool()
     if (pgPool && typeof pgPool.query === 'function') {
@@ -1504,6 +1516,7 @@ export class StickyRouter {
   }
 
   purgeExpired(now = Date.now()) {
+    if (this.stateless) return 0
     this._pruneLocalExpired(now)
     const pgPool = this._resolvePgPool()
     if (pgPool && typeof pgPool.query === 'function') {
@@ -1583,6 +1596,7 @@ export class StickyRouter {
    * - SQLite mode: preserves original synchronous `purgeExpired` + `repo.all()` semantics.
    */
   async statsAsync({ includeSessions = false, bypass = false, now = Date.now() } = {}) {
+    if (this.stateless) return this._statsFromL1(now, { includeSessions })
     const pgPool = this._resolvePgPool()
     if (!pgPool || typeof pgPool.query !== 'function') {
       return this.stats({ includeSessions, now })
@@ -1686,6 +1700,7 @@ export class StickyRouter {
   }
 
   stats({ includeSessions = false, now = Date.now() } = {}) {
+    if (this.stateless) return this._statsFromL1(now, { includeSessions })
     const pgPool = this._resolvePgPool()
     if (pgPool && typeof pgPool.query === 'function') {
       const cached = this._getCachedStatsL1(includeSessions, now)

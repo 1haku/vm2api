@@ -8,20 +8,17 @@
  * - Per-chat send rate limiting (1 msg/s private, 20 msg/min group)
  * - Strict credential redaction (`bot_token`, authenticated `proxy_url`)
  */
-import https from 'node:https'
+import { Agent } from 'node:https'
 import nodeFetch from 'node-fetch'
 import { createProxyAgent } from '../../vm/proxy-agent.mjs'
 
 export const TELEGRAM_MAX_CHARS = 4096
 
-export const telegramDirectAgent = new https.Agent({
-  keepAlive: true,
-  autoSelectFamily: true,
-  autoSelectFamilyAttemptTimeout: 3000,
-})
-
 const lastSendByChat = new Map()
 const groupWindowByChat = new Map()
+// Telegram's AAAA record can resolve on hosts whose IPv6 egress silently drops
+// TLS connections. Keep direct notification delivery on the reachable IPv4 path.
+export const telegramDirectAgent = new Agent({ family: 4, keepAlive: true })
 
 export function escapeTelegramHtml(text) {
   return String(text ?? '')
@@ -241,8 +238,15 @@ export async function sendTelegramMessage(cfg, message, opts = {}) {
       } catch (err) {
         if (timeoutSignal.aborted) throw new Error('telegram_timeout: request exceeded ' + timeoutMs + 'ms')
         if (err?.name === 'AbortError') throw err
+        const codes = [
+          err?.code,
+          err?.cause?.code,
+          ...(err?.cause?.errors || []).slice(0, 4).map((e) => e?.code),
+        ].filter((code) => typeof code === 'string' && /^[A-Z0-9_]{1,64}$/.test(code))
+        const detail = [...new Set(codes)].join(', ')
+        const message = err?.message || 'telegram_network_error'
         throw new Error(
-          redactTelegramError(err?.message || 'telegram_network_error', {
+          redactTelegramError(detail ? `${detail}: ${message}` : message, {
             bot_token: botToken,
             proxy_url: proxyUrl,
           }),

@@ -1228,7 +1228,9 @@ export class RequestLogStore {
     }
     res.end = function tappedEnd(chunk, encoding, cb) {
       take(chunk, encoding)
-      return end.call(this, chunk, encoding, cb)
+      const result = end.call(this, chunk, encoding, cb)
+      captureMeta()
+      return result
     }
     const captureMeta = () => {
       // close without finish is normal for an interrupted padded JSON body.
