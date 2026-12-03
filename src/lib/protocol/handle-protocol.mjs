@@ -4793,7 +4793,7 @@ export function createHandleProtocol(deps) {
                 preparedHop,
                 transportRouting,
                 requestContext,
-                repaired,
+                repaired: thinkingRepaired,
                 dropSampling,
               },
             }
