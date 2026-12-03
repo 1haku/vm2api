@@ -219,6 +219,7 @@ export function normalizeVmConfig(raw: unknown): VmRoutingConfig {
     cpu_model: isCpuModel(src.cpu_model)
       ? src.cpu_model
       : VM_CONFIG_DEFAULTS.cpu_model,
+    ...(typeof src.kvm_use_spec === 'boolean' ? { kvm_use_spec: src.kvm_use_spec } : {}),
     smbios: {
       manufacturer: textOf(
         smbios.manufacturer,

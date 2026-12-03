@@ -19,6 +19,26 @@ import {
   validateVmConfigPatch,
 } from '../../src/lib/vm/machine-spec.mjs'
 
+test('new KVM slots may use the configured SMBIOS without sharing identifiers', () => {
+  const smbios = {
+    manufacturer: 'FUJITSU CLIENT COMPUTING LIMITED',
+    product: 'FMVUH03008',
+    version: '1.0',
+    family: 'FMV Zero',
+  }
+  const config = { kvm_use_spec: true, cpu_model: 'host', smbios }
+  const first = resolveMachineSpec({ config, runtime: 'kvm' })
+  const second = resolveMachineSpec({ config, runtime: 'kvm' })
+  for (const [key, value] of Object.entries(smbios)) {
+    assert.equal(first.smbios[key], value)
+  }
+  assert.equal(first.kvm_use_spec, true)
+  assert.equal(first.cpu_model, 'host')
+  assert.notEqual(first.smbios.uuid, second.smbios.uuid)
+  assert.equal(resolveMachineSpec({ config, runtime: 'docker' }).kvm_use_spec, undefined)
+  assert.equal(resolveMachineSpec({ config: { ...config, kvm_use_spec: false }, runtime: 'kvm' }).kvm_use_spec, undefined)
+})
+
 test('normalizeVmConfig fills defaults and replaces invalid fields', () => {
   assert.deepEqual(normalizeVmConfig(null).smbios, VM_CONFIG_DEFAULTS.smbios)
   const out = normalizeVmConfig({

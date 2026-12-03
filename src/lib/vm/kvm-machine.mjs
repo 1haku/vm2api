@@ -170,3 +170,9 @@ export function kvmMachineFields(vm, routing = null) {
     disk_serial: diskSerialOk(m.disk_serial),
   }
 }
+
+export function kvmSpecEnv(vm) {
+  if (vm?.machine?.kvm_use_spec !== true) return []
+  // Use the runner's standard QEMU resources and its SMBIOS environment fallback.
+  return ['KIN_KVM_APPLY_HW_PLAN=0', 'KIN_KVM_SMBIOS_ARGS_FILE=/dev/null']
+}

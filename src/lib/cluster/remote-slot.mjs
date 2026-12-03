@@ -66,7 +66,7 @@ import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
 import { isKvmRuntime, runtimeKind } from '../vm/runtime-kind.mjs'
 import { slotMemory, slotDockerCpus, memoryMiB, normalizeVmConfig } from '../vm/machine-spec.mjs'
 import { slotCreationLimits } from '../vm/slot-capacity.mjs'
-import { dockerEnvMap, ensureKvmMachineRecord, kvmEnvMapIncomplete, kvmMachineFields } from '../vm/kvm-machine.mjs'
+import { dockerEnvMap, ensureKvmMachineRecord, kvmEnvMapIncomplete, kvmMachineFields, kvmSpecEnv } from '../vm/kvm-machine.mjs'
 import { slotExecArgv, slotExecCmd } from '../vm/slot-exec.mjs'
 import {
   CODEX_SLOT_ROLE,
@@ -1249,6 +1249,7 @@ function kvmSlotContainerBody(
   const hostName = String(vm.fingerprint?.hostname || '').trim() || slotName
   const machineId = String(vm.fingerprint?.guest_machine_id || vm.fingerprint?.machine_id || '').trim()
   const customKvm = isCustomKvmMode({ vm, kvmMode, runtimeMode })
+  const specEnv = kvmSpecEnv(vm)
   const extraEnv = []
   const extraBinds = []
   const devices = []
@@ -1271,7 +1272,7 @@ function kvmSlotContainerBody(
       `KIN_KVM_AGENT_VSOCK_PORT=${Number(agentVsockPort || DEFAULT_KVM_AGENT_VSOCK_PORT)}`,
       `KIN_KVM_STORE_MODE=${resolvedStoreMode}`,
       `KIN_KVM_STORE_DIR=${CUSTOM_OS_STORE_GUEST_DIR}`,
-      'KIN_KVM_SMBIOS_ARGS_FILE=/slot/kvm/fingerprint/qemu-smbios.args',
+      ...(specEnv.length ? [] : ['KIN_KVM_SMBIOS_ARGS_FILE=/slot/kvm/fingerprint/qemu-smbios.args']),
       'KIN_KVM_HW_PLAN_FILE=/slot/kvm/fingerprint/hardware.json',
       'KIN_KVM_AGENT_SOCK=/slot/kvm/agent.sock',
       'KIN_KVM_KERNEL_SOCK=/slot/run/kernel.sock',
@@ -1328,6 +1329,7 @@ function kvmSlotContainerBody(
       'KIN_KVM_SHARES=home,run,claude',
       ...(usesKernelCpuLimit(vm, routing) ? ['KIN_KVM_KERNEL_CPU_LIMIT=1'] : []),
       ...extraEnv,
+      ...specEnv,
     ],
     Labels: {
       'kin.vm': '1',

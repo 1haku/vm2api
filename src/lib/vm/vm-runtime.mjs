@@ -114,6 +114,7 @@ import {
   kvmContainerDiskDrift,
   kvmContainerEnvIncomplete,
   kvmMachineFields,
+  kvmSpecEnv,
   readDockerContainerEnv,
 } from './kvm-machine.mjs'
 import { probeLocalKvm } from './kvm-host.mjs'
@@ -1640,7 +1641,8 @@ export function buildKvmRunArgs({
   const mem = kvmContainerMemory(memory)
   const memMb = memoryMiB(memory)
   const machineId = String(vm.fingerprint?.guest_machine_id || vm.fingerprint?.machine_id || '').trim()
-  const smbios = readFingerprintSmbios(kvmDir)
+  const specEnv = kvmSpecEnv(vm)
+  const smbios = specEnv.length ? null : readFingerprintSmbios(kvmDir)
   const customKvm = isCustomKvmMode({ vm, kvmMode, runtimeMode })
   const hasVhostVsock =
     customKvm &&
@@ -1659,6 +1661,7 @@ export function buildKvmRunArgs({
     resolvedAgentToken = ensureSlotAgentToken(kvmDir)
   }
   const env = kvmEnvPairs(vm, { uid, gid, memMb, accel, hostName, machineId, shares, smbios, routing })
+  env.push(...specEnv)
   if (isNativeMultisessionSlot(vm, routing)) {
     const limits = slotCreationLimits(vm, routing)
     env.push(`CRAG_SHM_PROFILE=${NATIVE_MULTISESSION_PROFILE}`)
@@ -1684,7 +1687,7 @@ export function buildKvmRunArgs({
       `KIN_KVM_AGENT_VSOCK_PORT=${Number(agentVsockPort || DEFAULT_KVM_AGENT_VSOCK_PORT)}`,
       `KIN_KVM_STORE_MODE=${resolvedStoreMode}`,
       `KIN_KVM_STORE_DIR=${CUSTOM_OS_STORE_GUEST_DIR}`,
-      'KIN_KVM_SMBIOS_ARGS_FILE=/slot/kvm/fingerprint/qemu-smbios.args',
+      ...(specEnv.length ? [] : ['KIN_KVM_SMBIOS_ARGS_FILE=/slot/kvm/fingerprint/qemu-smbios.args']),
       'KIN_KVM_HW_PLAN_FILE=/slot/kvm/fingerprint/hardware.json',
       'KIN_KVM_AGENT_SOCK=/slot/kvm/agent.sock',
       'KIN_KVM_KERNEL_SOCK=/slot/run/kernel.sock',

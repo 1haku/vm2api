@@ -63,6 +63,24 @@ function argsFor(accel, target = vm, routing = {}) {
   })
 }
 
+test('a new KVM slot can select the standard runner CPU and configured SMBIOS', () => {
+  const args = argsFor('kvm', {
+    ...vm,
+    machine: {
+      ...vm.machine,
+      kvm_use_spec: true,
+      cpu_model: 'host',
+      smbios: { ...vm.machine.smbios, product: 'FMVUH03008' },
+    },
+  })
+  assert.ok(args.includes('KIN_KVM_APPLY_HW_PLAN=0'))
+  assert.ok(args.includes('KIN_KVM_SMBIOS_ARGS_FILE=/dev/null'))
+  assert.ok(args.includes('KIN_KVM_CPU_MODEL=host'))
+  assert.ok(args.includes('KIN_KVM_SMBIOS_PRODUCT=FMVUH03008'))
+  assert.ok(args.includes('KIN_KVM_SMBIOS_SERIAL=ABC123'))
+  assert.ok(!argsFor('kvm').includes('KIN_KVM_APPLY_HW_PLAN=0'))
+})
+
 test('local KVM CPU opt-in excludes GPT and explicit or inherited CRAG', () => {
   for (const [target, routing, enabled] of [
     [vm, {}, true],

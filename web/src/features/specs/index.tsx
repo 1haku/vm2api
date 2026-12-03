@@ -183,11 +183,15 @@ function SlotDefaultsReadout({ cfg }: { cfg: VmRoutingConfig }) {
 function GuestReadout({ cfg }: { cfg: VmRoutingConfig }) {
   const rows: [string, string, boolean?][] = [
     ...SMBIOS_FIELDS.map(
-      ([key, , dmi]) => [dmi, cfg.smbios[key] || '—'] as [string, string]
+      ([key, , dmi]) =>
+        [dmi, cfg.kvm_use_spec ? cfg.smbios[key] || '—' : '自动生成'] as [
+          string,
+          string,
+        ]
     ),
     ['Serial Number', '每槽随机', true],
     ['UUID', '每槽随机', true],
-    ['CPU', cfg.cpu_model],
+    ['CPU', cfg.kvm_use_spec ? cfg.cpu_model : '自动生成'],
     [
       'Memory',
       `${VM_MEMORY_LABELS[cfg.memory as VmMemoryOption] || cfg.memory} · ${cfg.vcpus} vCPU`,
@@ -626,6 +630,16 @@ export function SpecsPage() {
                   </div>
                 </SettingRow>
               </div>
+              <SettingRow
+                label='新建 KVM 使用规格中的机型和 CPU'
+                desc='应用于之后新建的 KVM 槽位。CPU 选择「宿主」时使用宿主 CPU。'
+              >
+                <Switch
+                  checked={cfg.kvm_use_spec ?? false}
+                  aria-label='新建 KVM 使用规格中的机型和 CPU'
+                  onCheckedChange={(checked) => set({ kvm_use_spec: checked })}
+                />
+              </SettingRow>
               <div className='grid gap-3 pt-1 sm:grid-cols-2'>
                 {SMBIOS_FIELDS.map(([key, label]) => (
                   <div key={key} className='space-y-1.5'>

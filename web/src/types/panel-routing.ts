@@ -671,6 +671,7 @@ export type VmRoutingConfig = {
   disk_gb: number
   cpu_model: string
   smbios: VmRoutingSmbios
+  kvm_use_spec?: boolean
   mac_oui: string
   allow_tcg: boolean
 }

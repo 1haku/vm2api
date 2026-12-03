@@ -249,6 +249,7 @@ export function normalizeVmConfig(raw) {
     disk_gb,
     cpu_model,
     smbios,
+    ...(typeof src.kvm_use_spec === 'boolean' ? { kvm_use_spec: src.kvm_use_spec } : {}),
     mac_oui,
     allow_tcg,
   }
@@ -301,6 +302,9 @@ export function validateVmConfigPatch(patch) {
   }
   if (Object.prototype.hasOwnProperty.call(patch, 'allow_tcg') && typeof patch.allow_tcg !== 'boolean') {
     return invalidField('allow_tcg', '必须是布尔值')
+  }
+  if (Object.hasOwn(patch, 'kvm_use_spec') && typeof patch.kvm_use_spec !== 'boolean') {
+    return invalidField('kvm_use_spec', '必须是布尔值')
   }
   if (Object.prototype.hasOwnProperty.call(patch, 'smbios')) {
     if (!isPlainObject(patch.smbios)) return invalidField('smbios', '必须是对象')
@@ -390,13 +394,15 @@ export function resolveMachineSpec({ config, overrides, runtime, accountTier } =
     if (Object.prototype.hasOwnProperty.call(patch, 'disk_gb')) base.disk_gb = patch.disk_gb
   }
   base.disk_gb = Math.max(base.disk_gb, tierMinDiskGb(accountTier))
-  const brand = randomSmbios()
+  const useKvmSpec = runtime === 'kvm' && base.kvm_use_spec === true
+  const brand = useKvmSpec ? base.smbios : randomSmbios()
   return {
     memory: base.memory,
     ...(Object.hasOwn(base, 'docker_cpus') ? { docker_cpus: base.docker_cpus } : {}),
     vcpus: base.vcpus,
     disk_gb: base.disk_gb,
     cpu_model: base.cpu_model,
+    ...(useKvmSpec ? { kvm_use_spec: true } : {}),
     mac: randomMac(base.mac_oui),
     smbios: {
       manufacturer: brand.manufacturer,
@@ -418,7 +424,7 @@ export function regenerateMachineIdentity(machine) {
   const base = isPlainObject(machine) ? { ...machine } : {}
   const oldOui = /^([0-9a-f]{2}:){2}[0-9a-f]{2}/i.exec(String(base.mac || ''))?.[0]?.toLowerCase()
   const oui = macOuiOk(oldOui) ? oldOui : VM_CONFIG_DEFAULTS.mac_oui
-  const brand = randomSmbios()
+  const brand = base.kvm_use_spec === true && base.smbios ? copySmbios(base.smbios) : randomSmbios()
   return {
     ...base,
     mac: randomMac(oui),
