@@ -54,6 +54,7 @@ export function subscriptionSnapshot(db) {
           return {
             ...row,
             session_id: row.session_id ?? null,
+            scheduler_session_id: row.scheduler_session_id ?? null,
             reasoning_effort: row.reasoning_effort ?? null,
             outbound_session_id: row.outbound_session_id ?? null,
             // Upstream 041 adds only a nullable inbound device identifier.
@@ -171,6 +172,7 @@ export function subscriptionSnapshot(db) {
                     ...row,
                     queue_wait_ms: row.queue_wait_ms ?? null,
                     scheduling_ms: row.scheduling_ms ?? null,
+                    selection_notes_json: row.selection_notes_json ?? null,
                     error_code: row.error_code ?? null,
                     upstream_type: row.upstream_type ?? null,
                     error_details_json: row.error_details_json ?? null,

@@ -35,6 +35,7 @@ try {
         '059 audit fields retain legacy device subjects and historical unknown status',
         '063 defaults older API endpoint bodies to persona and preserves existing endpoint fields',
         '064 inherits the DNS override on each proxy and preserves existing proxy fields',
+        '081 adds nullable scheduler session and selection notes without rewriting history',
       ],
       tables: before,
     }),
