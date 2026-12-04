@@ -1167,6 +1167,8 @@ export async function handleCodexProtocol({
     pinNodeKey: preCheck.pin ? formatNodeKey('codex_vm', preCheck.pin) : null,
   }
 
+  logBag.scheduler_session_id = baseAcquireParams.sessionId
+
   const excludedNodeKeys = new Set()
   const gone = clientGoneSignal(req, res)
   const codexTimingAttempts = []
@@ -2318,6 +2320,8 @@ export async function handleCodexSearch({
     noQueue: !queueAllowedByHeaders(req.headers),
   }
 
+  logBag.scheduler_session_id = baseAcquireParams.sessionId
+
   const excludedNodeKeys = new Set()
   const gone = clientGoneSignal(req, res)
   let activeLeaseId = null
@@ -2672,6 +2676,7 @@ export async function handleCodexImages({
     noQueue: !queueAllowedByHeaders(req.headers),
   }
 
+  logBag.scheduler_session_id = baseAcquireParams.sessionId
   const gone = clientGoneSignal(req, res)
   let activeLeaseId = null
   let activeVmId = null

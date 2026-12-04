@@ -100,6 +100,7 @@ import {
   shouldContinue,
   shouldInvalidateGeminiCatalog,
 } from './error-policy.mjs'
+import { createRepeatRateLimitGuard, isUpstreamResourceExhausted, repeatRateLimitKey } from './repeat-rate-limit.mjs'
 import {
   SchedulerApiError,
   SchedulerUnavailableError,
@@ -586,10 +587,12 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
   return err
 }
 
-function buildAttemptRequestId(baseId, attempts) {
+function buildAttemptRequestId(baseId, attempts, hopSuffix = '') {
   const raw = String(baseId || '').trim() || `gem_${crypto.randomBytes(12).toString('hex')}`
-  if (attempts <= 1) return raw.slice(0, 128)
-  const suffix = `_a${attempts}`
+  const attemptPart = attempts > 1 ? `_a${attempts}` : ''
+  const hopPart = hopSuffix ? `_${hopSuffix}` : ''
+  const suffix = `${attemptPart}${hopPart}`
+  if (!suffix) return raw.slice(0, 128)
   return `${raw.slice(0, Math.max(0, 128 - suffix.length))}${suffix}`
 }
 
@@ -3707,6 +3710,7 @@ export function createGeminiScheduler({
   let hostListCache = null
   let hostListInFlight = null
   let lastEnvironments = Array.isArray(initialEnvironments) ? [...initialEnvironments] : []
+  const repeatRateLimitGuard = createRepeatRateLimitGuard()
 
   // Account-scoped outbound `conversation_id` memory for CRAGGemini tool continuations,
   // Responses `previous_response_id` stickiness, and same-account turn continuity.
@@ -4162,6 +4166,33 @@ export function createGeminiScheduler({
     }
   }
 
+  /**
+   * Whether Rust holds a permanent ban on the account: true / false, or null when it cannot be read.
+   * Always asks the daemon: the cached snapshot may predate a ban written a moment ago.
+   */
+  async function readPermanentBan(envId) {
+    const live = await resolveSchedulerRuntime()
+      ?.fetchAuthoritativeLiveSnapshot?.()
+      .catch(() => null)
+    if (!live?.ok) return null
+    const nodeKey = formatNodeKey('gemini_env', envId)
+    const node = Array.isArray(live.snapshot?.nodes)
+      ? live.snapshot.nodes.find((item) => item?.node_key === nodeKey)
+      : null
+    if (!node) return null
+    return node.permanent_unschedulable === true
+  }
+
+  /**
+   * Lift cooldowns after a healthy account check. A banned account still answers quota checks, so a
+   * permanent ban (or an unreadable state) is left alone, and persisted rows are only removed through
+   * the deletes Rust reports for what it actually cleared.
+   */
+  async function unrestAfterHealthyCheck(envId) {
+    if ((await readPermanentBan(envId)) !== false) return
+    await resolveSchedulerRuntime()?.unrestNode?.(formatNodeKey('gemini_env', envId), { clearDbPenalties: false })
+  }
+
   return {
     setSchedulerRuntime(rt) {
       boundSchedulerRuntime = rt || null
@@ -4225,7 +4256,8 @@ export function createGeminiScheduler({
         return {
           restriction: {
             reason: live.cooldown_reason || 'cooldown',
-            text: live.cooldown_reason === 'quota' ? '额度冷却' : '冷却中',
+            text:
+              live.cooldown_reason === 'quota' || live.cooldown_reason === 'quota_exhausted' ? '额度冷却' : '冷却中',
             until: live.cooldown_until_ms || null,
           },
           circuit: null,
@@ -4242,12 +4274,13 @@ export function createGeminiScheduler({
       return { restriction: null, circuit: null, liveUnschedulable: null }
     },
 
-    clearRestriction(envId) {
+    clearRestriction(envId, { permanentOnly = false } = {}) {
       if (!envId) return { cleared: false }
       slotPrefs?.clearUnschedulable?.(envId)
       const rt = resolveSchedulerRuntime()
       if (rt?.unrestNode) {
-        void rt.unrestNode(formatNodeKey('gemini_env', envId)).catch(() => {})
+        const opts = permanentOnly ? { permanentOnly: true } : undefined
+        void rt.unrestNode(formatNodeKey('gemini_env', envId), opts).catch(() => {})
       }
       if (rt?.enqueueTelemetry) {
         rt.enqueueTelemetry([
@@ -4262,6 +4295,12 @@ export function createGeminiScheduler({
       return { cleared: true }
     },
 
+    /** Operator turned scheduling back on: lift a permanent ban, leave ordinary cooldowns running. */
+    async clearPermanentBan(envId) {
+      if (!envId || (await readPermanentBan(envId)) === false) return { cleared: false }
+      return this.clearRestriction(envId, { permanentOnly: true })
+    },
+
     syncAccountQuotaState(envId, account) {
       if (!envId || !account || typeof account !== 'object') return { clearedModels: 0, clearedGroups: 0 }
       const projected = projectGeminiQuotaAccount(account)
@@ -4272,9 +4311,7 @@ export function createGeminiScheduler({
       const rt = resolveSchedulerRuntime()
       rt?.invalidateGeminiEnvsCache?.()
       const healthy = account.state === 'ok' && !account.eligibility
-      if (healthy && rt?.unrestNode) {
-        void rt.unrestNode(formatNodeKey('gemini_env', envId)).catch(() => {})
-      }
+      if (healthy) void unrestAfterHealthyCheck(envId).catch(() => {})
       if (rt?.enqueueTelemetry) {
         rt.enqueueTelemetry([
           {
@@ -4517,6 +4554,7 @@ export function createGeminiScheduler({
       onResetStream = null,
       onOutboundBody = null,
       onRawSseFrame = null,
+      onSchedulerSession = null,
       thinkingCommitGraceMs = defaultThinkingCommitGraceMs,
       onEvent = null,
     }) {
@@ -4738,6 +4776,26 @@ export function createGeminiScheduler({
           throw attachAttemptMeta(exhausted)
         }
 
+        // The identical request was already rejected by Google on several accounts: answer locally
+        // instead of pushing yet another account into cooldown.
+        const repeatKey = adminPinNodeKey
+          ? null
+          : repeatRateLimitKey({ apiKeyId: apiKeyRecord?.id, model, body: rawInboundBody ?? geminiBody })
+        const throwIfRepeatQuarantined = () => {
+          const repeatBlockedMs = repeatRateLimitGuard.blockedForMs(repeatKey, now())
+          if (repeatBlockedMs <= 0) return
+          const repeated = fail(
+            429,
+            'gemini_quota_exhausted',
+            'The upstream keeps rejecting this exact request with 429. Shorten or change the conversation before retrying.',
+          )
+          repeated.retryAfter = Math.ceil(repeatBlockedMs / 1000)
+          repeated.upstreamReason = 'repeated_request_rejected'
+          repeated.localError = true
+          throw attachAttemptMeta(repeated)
+        }
+        throwIfRepeatQuarantined()
+
         await ensureEnvironmentsSynced(rt, dispatchAccounts)
 
         const policy = currentPolicy()
@@ -4890,6 +4948,7 @@ export function createGeminiScheduler({
           (effectiveStickyKey ? String(effectiveStickyKey) : '') ||
           effectivePreviousResponseId ||
           crypto.randomUUID()
+        onSchedulerSession?.(resolvedSessionId)
         const isDerivedSession =
           typeof inboundIdentity?.sessionSource === 'string' && inboundIdentity.sessionSource.startsWith('derived_')
         const canonicalConvId = scopedConversationId({
@@ -5063,6 +5122,13 @@ export function createGeminiScheduler({
             }
             throw attachAttemptMeta(exhausted)
           }
+          // A replay may have queued for its lease while an earlier copy got the request quarantined.
+          try {
+            throwIfRepeatQuarantined()
+          } catch (repeated) {
+            await releaseActiveLeaseNow({ outcome: 'aborted' })
+            throw repeated
+          }
           const id = account.id
           const vmId = `gemini:${id}`
           const accountKey = `gemini:${id}`
@@ -5076,6 +5142,7 @@ export function createGeminiScheduler({
           lastUpstreamStatus = null
           let emittedOutput = false
           let attemptConversationId = null
+          let directFallbackMayHaveSubmitted = false
           const selectionReason = activeExplain?.affinity?.why || (attempts > 1 ? 'failover' : 'rust-scheduler')
 
           try {
@@ -5086,6 +5153,7 @@ export function createGeminiScheduler({
               accountId: id,
               model: resolved.publicId,
               selectionReason,
+              selectionNotes: activeExplain?.affinity?.notes,
             })
           } catch {}
 
@@ -5595,9 +5663,18 @@ export function createGeminiScheduler({
                   throw directOutcome.error
                 } else {
                   effectiveDirectClient.invalidate(id)
+                  if (directOutcome.mayHaveSubmitted) {
+                    directFallbackMayHaveSubmitted = true
+                    try {
+                      await effectiveDirectClient.cancelDirectTurn(directTarget, attemptRequestId)
+                    } catch {}
+                  }
                 }
               }
               if (!streamResponse) {
+                const inferRequestId = directFallbackMayHaveSubmitted
+                  ? buildAttemptRequestId(workerRequestIdBase, attempts, 'fb')
+                  : attemptRequestId
                 const res = await streamHost(
                   'infer',
                   {
@@ -5608,7 +5685,7 @@ export function createGeminiScheduler({
                     ...(egressOptions ? { egress_options: egressOptions } : {}),
                     ...(boundRequestIp ? { request_ip_address: boundRequestIp } : {}),
                     model: resolved.upstreamModel,
-                    request_id: attemptRequestId,
+                    request_id: inferRequestId,
                     ...(gatewayPolicy ? { gateway_policy: gatewayPolicy } : {}),
                     ...(isRestartResumeRetry ? { restart_resume: true } : {}),
                     ...(wireProtocol ? { wire_protocol: wireProtocol } : {}),
@@ -5625,7 +5702,7 @@ export function createGeminiScheduler({
                   .trim()
                   .toLowerCase()
                 if (res.statusCode === 200 && contentType === 'text/event-stream') {
-                  activeInfer = { id, request_id: attemptRequestId }
+                  activeInfer = { id, request_id: inferRequestId }
                   streamResponse = res
                 } else {
                   const errBody = await readErrorPayload(res)
@@ -5914,6 +5991,7 @@ export function createGeminiScheduler({
             const usageVia = account?.auth_method === 'api_key' ? 'gemini_api_key' : 'craggemini'
             recordAccountUsage(apiKeyRecord, resolved.publicId, collected.usage || {}, { via: usageVia })
             poolScheduler?.lastUsed?.set?.(accountKey, finishedAt)
+            repeatRateLimitGuard.recordSuccess(repeatKey)
 
             // Commit and release lease in Rust `kin-scheduler`.
             if (activeLeaseId) {
@@ -6118,20 +6196,30 @@ export function createGeminiScheduler({
               now: failedAt,
             })
             budget.noteHop(accountKey, vmId, 1)
+            const repeatQuarantined =
+              isUpstreamResourceExhausted(failure, attemptUpstreamStatus) &&
+              repeatRateLimitGuard.recordRejection(repeatKey, id, failedAt)
 
             if (shouldInvalidateGeminiCatalog(failureCode)) {
               invalidateCatalogCache()
             }
 
-            // Same-account pre-commit 429 retry keeps the active Rust lease & SessionGate intact.
-            // An upstream retry hint longer than the short wait cannot be honored by an immediate same-account
-            // retry (it would just 429 again); switch accounts instead. `max_same_account_retries: 0` disables it (#2554).
+            // Same-account pre-commit 429 retry keeps the active Rust lease & SessionGate intact,
+            // but only when no other untried account can take the failover. When alternate accounts
+            // exist, report the 429 and switch immediately so we do not double-hammer a rate-limited
+            // slot. An upstream retry hint longer than the short wait cannot be honored by an
+            // immediate same-account retry; switch accounts instead. `max_same_account_retries: 0` disables it (#2554).
             const rateLimitHintTooLong =
               Number.isFinite(failure?.retryAfterMs) && failure.retryAfterMs > SHORT_RATE_LIMIT_MAX_MS
+            const hasAlternateAccount =
+              accountSwitches < maxAccountSwitches && excludedNodeKeys.size + 1 < dispatchAccounts.length
             const canRateLimitRetryOnce =
               !adminPinNodeKey &&
               !emittedOutput &&
+              !hasAlternateAccount &&
+              !repeatQuarantined &&
               failureCode === 'gemini_quota_exhausted' &&
+              classifiedPolicy.reason !== 'account_quota_exhausted' &&
               failure?.contentRejected !== true &&
               failure?.retryable !== false &&
               !rateLimitHintTooLong &&
@@ -6226,14 +6314,18 @@ export function createGeminiScheduler({
               if (rk) responseIdBindings.delete(rk)
             }
 
+            const isGatewayInducedSessionConflict =
+              directFallbackMayHaveSubmitted ||
+              failure?.workerCode === 'duplicate_request' ||
+              String(failure?.upstreamReason || '').toLowerCase() === 'duplicate_request'
             const canSessionConflictRetry =
               !adminPinNodeKey &&
               !emittedOutput &&
               failureCode === 'gemini_session_conflict' &&
-              failure?.retryable !== false &&
+              (failure?.retryable !== false || isGatewayInducedSessionConflict) &&
               failure?.workerCode !== 'partial_output_nonretryable' &&
               !sessionConflictRetried &&
-              maxAccountSwitches > 0 &&
+              (maxAccountSwitches > 0 || isGatewayInducedSessionConflict) &&
               attempts < maxAttempts &&
               failedAt < budget.deadline
             if (canSessionConflictRetry) {
@@ -6286,6 +6378,7 @@ export function createGeminiScheduler({
             const continueAllowed =
               !emittedOutput &&
               !explicitFailoverBlocked &&
+              !repeatQuarantined &&
               failure?.contentRejected !== true &&
               (explicitFailoverAllowed || shouldContinue(classifiedPolicy) || FAILOVER_ERRORS.has(failureCode)) &&
               (explicitFailoverAllowed || !NON_RETRYABLE_GEMINI_CODES.has(failureCode)) &&
@@ -6608,6 +6701,7 @@ export function createGeminiScheduler({
       catalogSnapshot = null,
       schedulerRuntime: callSchedulerRuntime = null,
       requestLog: callRequestLog = null,
+      onSchedulerSession = null,
     }) {
       const result = await this.stream({
         model,
@@ -6636,6 +6730,7 @@ export function createGeminiScheduler({
         catalogSnapshot,
         schedulerRuntime: callSchedulerRuntime,
         requestLog: callRequestLog,
+        onSchedulerSession,
       })
       return {
         text: result.text,

@@ -37,7 +37,9 @@ function rowToStickyEntry(row) {
 import {
   claudeCodeAgentRootSession,
   extractCallerSession,
+  extractFirstUserAnchor,
   firstUserIdentityText,
+  isSystemReminderOnly,
   parseUserId,
 } from '../identity/identity-rewrite.mjs'
 
@@ -160,6 +162,8 @@ export function firstUserFingerprint(body = {}) {
   } else if (typeof body?.prompt === 'string') {
     text = firstUserIdentityText([body.prompt])
   }
+  // A reminder-only opener is shared by every conversation in that directory.
+  if (isSystemReminderOnly(text)) text = extractFirstUserAnchor(body).anchor || text
   text = String(text || '')
     .replace(/\s+/g, ' ')
     .trim()

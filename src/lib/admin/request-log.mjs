@@ -47,7 +47,7 @@ import { cacheHitStats } from './cache-metrics.mjs'
 import { classifyRequestError, collectErrors, ingressAuthSql, resolveMutedErrorClasses } from './error-class.mjs'
 import { advisorUsageFromIterations, costColumnsFromUsage, normalizeUsage } from './pricing.mjs'
 import { disjointOpenaiUsage } from '../protocol/openai-usage.mjs'
-import { REASONING_EFFORTS, modelMismatch, sessionIdForLog } from '../protocol/log-fields.mjs'
+import { REASONING_EFFORTS, isStickySelectionReason, modelMismatch, sessionIdForLog } from '../protocol/log-fields.mjs'
 
 /** Persist the token a client actually sent — only for failed ingress auth. */
 export function presentedApiKeyForLog(token) {
@@ -1394,6 +1394,7 @@ export class RequestLogStore {
       usage_account_id: extra.usage_account_id || null,
       session_id: sessionIdForLog(extra.session_id),
       outbound_session_id: sessionIdForLog(extra.outbound_session_id),
+      scheduler_session_id: sessionIdForLog(extra.scheduler_session_id),
       reasoning_effort: REASONING_EFFORTS.has(extra.reasoning_effort) ? extra.reasoning_effort : null,
       inbound_device_id: sessionIdForLog(extra.inbound_device_id),
       // Gate verdict JSON from intercept-gate; the risk audit groups on it.
@@ -1936,7 +1937,7 @@ export class RequestLogStore {
     for (const row of stickyRes?.rows || []) {
       const n = Number(row.n || 0)
       selections += n
-      if (String(row.selection_reason || '') === 'sticky') hits += n
+      if (isStickySelectionReason(row.selection_reason)) hits += n
     }
 
     const ingressHits = (ingressRes?.rows || []).map((row) => ({

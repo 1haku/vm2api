@@ -41,7 +41,6 @@ import {
   syncGeminiIdsIntoPolicy,
 } from '../protocol/gemini-model-policy.mjs'
 import {
-  THIRD_PARTY_CLIENT_SESSION_ID,
   normalizeReasoningEffort,
   reasoningEffortOf,
   resolveGeminiReasoningEffort,
@@ -69,7 +68,7 @@ import { normalizeGeminiOutboundPrompt } from './prompt-normalizer.mjs'
 import { isGeminiProtocolAllowed, normalizeGeminiRouting } from './routing-config.mjs'
 import { createGeminiHostClient } from './host-client.mjs'
 import { createGeminiUsageProbeMonitor } from './usage-probe-monitor.mjs'
-import { GEMINI_CONTEXT_OVERFLOW_REASON } from './direct-client.mjs'
+import { GEMINI_CONTEXT_OVERFLOW_MESSAGE, GEMINI_CONTEXT_OVERFLOW_REASON } from './direct-client.mjs'
 import { GEMINI_HOST_RESOURCE_MESSAGES, GEMINI_LICENSE_MESSAGES } from './subscription.mjs'
 import {
   createGeminiSlotPrefs,
@@ -3541,6 +3540,7 @@ export function createGeminiPanelHandler({
           geminiScheduler?.invalidateCatalogCache?.()
           throw err
         }
+        if (prefPatch.schedulable === true) await geminiScheduler?.clearPermanentBan?.(id)
         if (Object.hasOwn(prefPatch, 'display_name')) {
           try {
             slotRegistry?.syncSlotMetadata?.({
@@ -3826,6 +3826,7 @@ export function createGeminiPanelHandler({
             })
           } catch {}
         } else {
+          geminiScheduler?.clearRestriction?.(id)
           syncGeminiSlotAndLifecycle(created, {
             loaded: true,
             fallbackEmail: importedEmail,
@@ -3845,6 +3846,7 @@ export function createGeminiPanelHandler({
           return fail(400, 'invalid_request', 'schedulable 必须为布尔值')
         }
         const saved = slotPrefs.patch(id, { schedulable: body.schedulable })
+        if (body.schedulable) await geminiScheduler?.clearPermanentBan?.(id)
         try {
           const healthy = saved.schedulable !== false && !saved.unschedulable
           lifecycleTracker?.onCredentialStateChange?.({
@@ -3929,6 +3931,7 @@ export function createGeminiPanelHandler({
         }
         if (Object.keys(prefPatch).length > 0) {
           slotPrefs.patch(id, prefPatch)
+          if (prefPatch.schedulable === true) await geminiScheduler?.clearPermanentBan?.(id)
           if (Object.hasOwn(prefPatch, 'display_name')) {
             try {
               slotRegistry?.syncSlotMetadata?.({
@@ -4527,6 +4530,7 @@ const PUBLIC_CLIENT_PASSTHROUGH_CODES = new Set([
   'gemini_model_unavailable',
   'gemini_unsupported_turn',
   'gemini_invalid_request',
+  'context_length_exceeded',
   'gemini_inference_tool_blocked',
   'gemini_inference_output_limit',
   'gemini_session_conflict',
@@ -4555,6 +4559,7 @@ const PUBLIC_CLIENT_NON_RETRYABLE_CODES = new Set([
   'gemini_model_unavailable',
   'gemini_unsupported_turn',
   'gemini_invalid_request',
+  'context_length_exceeded',
   'gemini_inference_tool_blocked',
   'gemini_content_rejected',
   'gemini_location_unsupported',
@@ -4582,6 +4587,7 @@ const PUBLIC_ENGLISH_DEFAULTS = Object.freeze({
   gemini_model_unavailable: [404, 'The requested model is not available.'],
   gemini_unsupported_turn: [400, 'The requested turn parameters or capabilities are not supported.'],
   gemini_invalid_request: [400, 'Invalid request payload.'],
+  context_length_exceeded: [400, GEMINI_CONTEXT_OVERFLOW_MESSAGE],
   gemini_inference_tool_blocked: [400, 'Tool calls are not supported on this route.'],
   gemini_inference_output_limit: [413, 'Request or response exceeded the allowed limit.'],
   gemini_session_conflict: [409, 'Outbound session conflict; retry with a new session or send tool results first.'],
@@ -5656,7 +5662,7 @@ export function createGeminiPublicHandler({
       defaultEffort: defaultGeminiEffort,
     })
     const inboundSessionId = sessionIdForLog(logBag.session_id) || sessionIdForLog(stickyHeader)
-    logBag.session_id = inboundSessionId || THIRD_PARTY_CLIENT_SESSION_ID
+    logBag.session_id = inboundSessionId
     logBag.outbound_session_id = inboundSessionId
 
     if (
@@ -6037,6 +6043,7 @@ export function createGeminiPublicHandler({
       if (
         !isContentRejected &&
         (error.localError === true ||
+          error.details?.reason === GEMINI_CONTEXT_OVERFLOW_REASON ||
           errCode === 'gemini_unsupported_turn' ||
           errCode === 'gemini_session_conflict' ||
           errCode === 'gemini_operation_busy' ||
@@ -6187,6 +6194,12 @@ export function createGeminiPublicHandler({
       poolId: poolAccess.effectivePool?.id || '',
       apiKeyId: req.apiKeyRecord?.id || '',
     })
+    // Requests rejected before dispatch keep the inbound identity; dispatch replaces it
+    // when a tool continuation resumes another scheduler session.
+    const onSchedulerSession = (id) => {
+      logBag.scheduler_session_id = id
+    }
+    onSchedulerSession(inboundIdentity?.sessionId || null)
     const jevDowngradePoolId =
       gateDecision?.jev_downgrade_pool_id || req._preDispatchDecision?.jev_downgrade_pool_id || null
     const noQueue = !queueAllowedByHeaders(req.headers)
@@ -6200,6 +6213,7 @@ export function createGeminiPublicHandler({
           requestId: activeLogCtx?.request_id,
           startedAt,
           stickyKey: stickyHeader ? `${req.apiKeyRecord?.id || 'anon'}:${stickyHeader.slice(0, 128)}` : null,
+          onSchedulerSession,
           inboundIdentity,
           signal: controller.signal,
           apiKeyRecord: req.apiKeyRecord,
@@ -6531,6 +6545,7 @@ export function createGeminiPublicHandler({
         unsupportedFields: parsed.unsupportedFields,
         plainText: parsed.plainText,
         stickyKey,
+        onSchedulerSession,
         inboundIdentity,
         signal: controller.signal,
         apiKeyRecord: req.apiKeyRecord,
@@ -6686,6 +6701,13 @@ export function createGeminiPublicHandler({
         logBag.error_details = { ...(logBag.error_details || {}), ...mapped.logFields.error_details }
       }
       logBag.final_state = 'failed'
+      const contextOverflow = mapped.details?.reason === GEMINI_CONTEXT_OVERFLOW_REASON
+      const clientErrorMessage =
+        protocol === 'anthropic' &&
+        contextOverflow &&
+        !/prompt is too long/i.test(String(mapped.body.error.message || ''))
+          ? `prompt is too long: ${mapped.body.error.message}`
+          : mapped.body.error.message
       if (headersSent) {
         ownLogStatusOverride = 200
         try {
@@ -6694,7 +6716,7 @@ export function createGeminiPublicHandler({
               protocol,
               mapped.status,
               mapped.body.error.code,
-              mapped.body.error.message,
+              clientErrorMessage,
               mapped.details,
             ),
           )
@@ -6708,12 +6730,12 @@ export function createGeminiPublicHandler({
         Number.isSafeInteger(mapped.details.limit) &&
         Number.isSafeInteger(mapped.details.actual) &&
         mapped.details.actual > mapped.details.limit
-      const contextOverflow = mapped.details?.reason === GEMINI_CONTEXT_OVERFLOW_REASON
       if (
         protocol === 'openai-responses' &&
         wantStream &&
         mapped.status === 400 &&
-        mapped.body.error.code === 'gemini_invalid_request' &&
+        (mapped.body.error.code === 'gemini_invalid_request' ||
+          mapped.body.error.code === GEMINI_CONTEXT_OVERFLOW_REASON) &&
         (promptPartOverflow || contextOverflow)
       ) {
         // Codex compacts history on response.failed, but treats HTTP 400 as a terminal invalid request.
@@ -6746,7 +6768,7 @@ export function createGeminiPublicHandler({
       }
       return respondJson(
         mapped.status,
-        protocolErrorBody(protocol, mapped.status, mapped.body.error.code, mapped.body.error.message, mapped.details),
+        protocolErrorBody(protocol, mapped.status, mapped.body.error.code, clientErrorMessage, mapped.details),
       )
     } finally {
       clearThinkingFlushTimer()
