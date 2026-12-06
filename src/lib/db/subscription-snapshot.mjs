@@ -135,6 +135,13 @@ export function subscriptionSnapshot(db) {
       })
     state[table] = { count: rows.length, hash: digest(rows) }
   }
+  const refusalEvidence = exists(db, 'refusal_evidence_logs')
+    ? db.prepare('SELECT * FROM refusal_evidence_logs').all().map((row) => ({
+        ...row,
+        evidence_json: row.evidence_json ?? null,
+      }))
+    : []
+  state.refusal_evidence_logs = { count: refusalEvidence.length, hash: digest(refusalEvidence) }
   for (const table of [
     'refusal_guards',
     'refusal_device_blocks',
@@ -149,6 +156,7 @@ export function subscriptionSnapshot(db) {
     'cluster_nodes',
     'cluster_node_direct_links',
     'request_attempts',
+    'evidence_files',
   ]) {
     const rows = exists(db, table) ? db.prepare(`SELECT * FROM ${table}`).all() : []
     const normalized =

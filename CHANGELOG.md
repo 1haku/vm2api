@@ -1,5 +1,234 @@
 # Changelog
 
+## 1.5.125 — 2026-12-06 · Gemini 独立 WAF 429 提示词清洗器与直连通道隔离、封禁 Gemini 号分组修正及官方 CC 校验测试加固（#2982、#2988、#2989）
+
+这一版含 3 个功能/修复/测试合并（#2982、#2988、#2989）。#2983 是 `main`（`v1.5.124`）同步回 `dev` 的 0 文件合并，不算功能。
+
+- Gemini 独立 WAF 429 提示词清洗器与直连通道隔离（#2989）：新增独立纯函数模块 `src/lib/gemini/waf-prompt-sanitizer.mjs`（写时复制、严格幂等、零硬编码 Antigravity 官方身份文案，身份/厂牌/去重回调默认安全 no-op），实现三轨分治（Header / System / Anchored）、KV Cache `firstModelTurn` 前缀边界保护、`[undefined]` 深度清理与独立 billing part 预剔除、`# Harness` CTF 政策剥离（`harness_only` 保留中间节）、Pi `codemode` 双 20k 预算隔离、归属限定竞品厂牌归一、`<environment*>` 排除护栏、签名思考块逐字节保护与 `thought === true` 置顶、ReDoS 线性正则与内联 data URL 提取/折叠原语；更新 `src/lib/gemini/prompt-normalizer.mjs` 将既有规则收口到 WAF SSOT，Google API Key 直连通道（`target !== 'antigravity'`）严格传空回调（零 Antigravity 官方身份泄漏、不注入 `system_prompt_mode`），CRAGGemini 托管通道覆盖 `gemini` / `anthropic` / `openai-chat` / `openai-responses` 四协议内联 base64 data URL 原生图片提升与非可附着位置折叠，并修复前导空轮次 `firstUserTurnIdx` 幂等问题；回归用例并入既有单测文件 `gemini-prompt-normalizer.test.mjs` 与 `gemini-foundation.test.mjs`（零新建测试文件）。
+- 封禁 Gemini 号面板分组修正（#2988，接管外部 PR #2980，作者 panjinhe）：修改 `web/src/features/vm/gemini-slot.ts` 与 `web/src/lib/gemini-account-status.ts`，使已授权且带有持久化 `unschedulable.reason` 标记的 Gemini 账号优先归入「不可调度」而非落进「关闭调用」，与后端 Claude 槽 `resolveSlotState` 语义对齐；仅影响面板分组展示，不影响调度逻辑；同步在既有 `gemini-account-status.test.ts` 补齐 `auth === 'authorized'` 与 `reason` 非空两条守卫的反例测试（注：含瞬时系统标记且手动关闭的账号在标记 5–10 分钟过期前也会归入「不可调度」，过期后回到「关闭调用」）。
+- 官方 CC 3 核心工具校验测试加固（#2982）：生产代码零改动，在既有 `strict-official-cc-verifier.test.mjs` 与 `protofront/internal/detect/detect_test.go` 补齐 #2975 留下的 3 条经中转路径（Tier 3a `cli`、`claude-desktop-3p`、Tier 3b 多块）与单缺任一核心工具（`Bash`/`Read`/`Edit`）的 Node/Go 双侧反例，24 项手破变异拦下 21 项（余 3 项为等价变异）。
+- 载荷与数据库：本版无新增数据库迁移，无宿主二进制或 `deploy/payload.json` 变更（继续钉选 CRAG V6 `6.0.1` `payload-2026.12.05-crag-6.0.1`）。
+- 验证：#2982、#2988、#2989 的 GitHub CI 均绿灯；#2989 在独立工作树实跑 Node 22 `test:ci`（13/13）、48 个关联单测（1,104/1,104）、`gemini-host-resident.py`、10 项单规则手破验证，以及真实上游 43/43 + 直连 CLI 10/10 回放（0 次 429/502）；#2988 实跑前端 5 个关联测试文件（105/105）、`web test:ci`（9 文件 112/112）、`tsc -b`、`vite build` 及 8/8 变异手破；#2982 实跑 Node/Go 4 路径一致性矩阵与 `go test`/`go vet` 均通过。
+
+## 1.5.124 — 2026-12-06 · 官方 CC 验证器精简为 3 核心工具下限、钉选 CRAG V6 6.0.1 及 Gemini/调度器修复（#2969、#2972、#2973、#2974、#2975）
+
+这一版含 5 个功能/载荷/测试合并（#2969、#2972、#2973、#2974、#2975）。#2970 是 `main`（`v1.5.123`）同步回 `dev` 的 0 文件合并，不算功能。
+
+- 官方 CC 工具校验精简（#2975）：Node（`official-cc-verifier.mjs`）与 Go（`protofront/internal/detect/official_cc.go`）移除 Gate 0 的 65 工具逐项白名单拦截，改为在非辅助请求的 Tier 1 / Tier 3a / Tier 3b 强制校验同时包含 3 个核心内置工具（`Bash`、`Read`、`Edit`，精确大小写且 `type` 为空或 `custom`），缺少返回 `missing_standard_tools`，额外工具不拦截；官方辅助请求（`count_tokens`、`quota` 探测、`WebFetch`/`WebSearch` 旁路、标题/摘要/compaction/subagent 子调用、`security_monitor`、中转 0-tool warmup）豁免下限；其余头校验、计费头、`user_id`、克隆检测与外来 `system` 防线保持不变；同步移除 `agent-summary.mjs` 中已失效的 `non_official_tool:SubagentHandback` 特判并保留 `billing_version_mismatch` 隔离。
+- 钉选 CRAG V6 `6.0.1`（#2974）：`deploy/payload.json` 与 `kernel-catalog.mjs` 升级推荐内核至 `payload-2026.12.05-crag-6.0.1`（修复 V6 `set_model` 探测校验与 4.x 完整提示词采样，保留历史版本供面板回退）。
+- Gemini 宿主 503 阶段诊断保留（#2973，接管外部 PR #2939，作者 Niutopia，修 #2912）：非 `authorize` 宿主操作保留白名单 `stage` 与安全失败原因分类（`timeout`/`exit_code`/`os_error`/`failed`），面板 `/usage` 按阶段返回明确诊断文案。
+- Gemini `ultra` 推理档位映射（#2972，接管外部 PR #2947，作者 tianbocheng）：将 Gemini 链路中的 `ultra` 推理档位统一归并为 `xhigh`，与 Codex 侧语义保持一致。
+- 调度器测试加固（#2969）：补齐 #2964 中 `#buildBootstrapPayload()` 的 `onCommitted` 钩子与真实 `kin-scheduler` 启动后 `configVersion === 1` 断言。
+- 验证：#2969、#2972、#2973、#2974、#2975 的 GitHub CI 均绿灯；#2975 在最新 `origin/dev` 独立工作树实跑 `test:ci`（13/13）、14 个关联 Node 单测文件、Go `protofront` `-race`、实编 `bin/kin-proto-front` UDS sidecar 联测及 Node/Go 双侧手破验证均通过。
+
+## 1.5.123 — 2026-12-05 · 内置官方提示词对齐 Claude Code 2.1.321、修复调度器 configVersion 503 根因并钉选 CRAG V6 6.0.0（#2964、#2966）
+
+这一版含 2 个功能/载荷合并（#2964、#2966）。#2965 是 `main`（`v1.5.122`）同步回 `dev` 的 0 文件合并，不算功能。
+
+- 对齐官方提示词（#2964）：由真实 `claude-code-2.1.321` 二进制抓包生成唯一真值 `official-cc-system-2.1.321.json` 并移除旧影子文件 `official-cc-system-2.1.303.json`；修正 `officialPromptShape()` 将 `claude-sonnet-5-5` / `claude-haiku-5-5` 归入 `lean`，补齐 6 个 Claude 5 lean 模型增量与 4.x 新长版（14,206 字符），并同步更新 `crs-persona`、`official-cc-verifier`、`crs-persona-usage`、`jev-intercept`、`outbound-shape`。
+- 修复调度器 503 根因（#2964）：`scheduler-runtime.mjs` 的 `syncConfigNow()` 与 `#buildBootstrapPayload()` 改为在 Rust sidecar 确认返回后再提交 `#configVersion`，并在 sidecar 返回 `applied=false` 版本漂移时自动追平重试，消除异步加载或 IPC 失败后长期触发 `HTTP 503: timed out waiting for config_version >= N` 的隐患。
+- 钉选 CRAG V6 `6.0.0`（#2966，关联 `dofastted/crag#67`）：`deploy/payload.json` 与 `kernel-catalog.mjs` 升级推荐内核至 `payload-2026.12.05-crag-6.0.0`（单 CC 进程 SHM 架构、按模型族真实 2.1.321 采样、版本封顶降级对齐与 KVM UserNS 沙箱 `PR_SET_DUMPABLE=1` 修复，密钥零轮换），保留 `5.0.8` 供面板一键回退。
+- 验证：真机 `claude-code-2.1.321` 抓包 11/11 逐字节一致；406/406 关联单测与 #2964/#2966 GitHub CI 均绿灯；同一份 `6.0.0` 签名归档已在线上 `claudeify` 单台 Pro 槽位金丝雀验证（`official`/`official_full` 双模式 10/10 轮对话及 T2–T5 Prompt Cache 100% 命中）。
+
+## 1.5.122 — 2026-12-05 · 官方 Claude Code 验证器识别 2.1.337+ 的三块会话标题旁路请求（#2961）
+
+这一版只含 1 个合并（#2961，接管外部 PR #2954，作者 DoyoDia）。#2960 是 `main` 同步回 `dev` 的 0 文件合并，不算功能。
+
+- 修复：Claude Code 2.1.337+ 生成会话标题时，发出的旁路请求系统提示是三块——计费头、官方身份句、新的标题提示（"You are naming a coding session so the user can pick it out of a long list of sessions."），0 个工具、不带 `claude-code` beta。之前验证器只认旧的两块（计费头加旧标题提示 "You write short session titles…"），这种三块请求被判为 `spoofed_cc`（原因 `missing_claude_code_beta`）；现在判为 `official_auxiliary`。Node 的 `official-cc-verifier.mjs` 与 Go 的 `protofront/internal/detect/official_cc.go` 同步修改。
+- 仍然拒绝：带工具、块数多于三个、第二块不是官方身份、第三块不是标题提示。我补了后两条各自只违反一条规则的用例（Node 与 Go 各一份）；补之前，去掉这两个检查的变异在原有测试下全部存活。
+- 验证：同一批请求分别喂给未修补的 `dev` 和合并后的树（Node 与 Go 各一遍）：cli-replay `testdata/wire` 里 6 个真实夹具（claude 2.1.321 的 Agent SDK 请求、codex、omp 四种协议）判定前后逐字相同；7 个标题旁路请求里只有"三块官方身份加新标题"由拒绝变放行。
+- 已知边界：标题块只匹配前缀，后面接任意文本也会放行。旧的两块在 `dev` 上本来就是这样，新三块与它一致，这一版没有收紧；收紧要先有完整标题文本的线上依据。
+- 已知未验证：没有真实 2.1.337+ 进程的抓包（夹具里没有），三块形状来自 PR 作者的描述；没有在 `ph24` 上验证。
+
+## 1.5.121 — 2026-12-05 · 修复 Gemini 直连在显式 stream:false 时返回 400（#2951），并把一个独立测试文件并入同模块测试（#2953）
+
+这一版含 2 个合并（#2951、#2953）。
+
+- 修复（#2951，接管外部 PR #2932，作者 Niutopia）：请求路由到 CRAGGemini 直连时，`/v1/messages`、`/v1/chat/completions`、`/v1/responses` 只要请求体显式带 `"stream": false`，之前一律返回 400 `gemini_invalid_request: body.stream must be a boolean matching stream=true`（#2919）。现在只把显式 `false` 改写为 `true` 再送入内核，客户端仍收到完整 JSON；省略 `stream` 或 `stream: true` 的行为不变；`null` 等非布尔值仍原样交给内核拒绝。`docs/gemini-host.md` 补充了这三种协议显式或省略 `stream:false` 的行为说明。
+- 验证：用真实 claude 2.1.321 / codex 0.173 / omp 18.18 的请求夹具经 cli-replay 回放，三种协议各 6 个请求；未修补版带显式 `stream:false` 时内核 18 个请求全部返回 400，修补后全部 200。
+- 已知未验证：没有真实 CRAGGemini 内核，也没在 `ph24` 上复现；回放用的是按 #2919 契约写的假内核。
+- 测试（#2953）：把 #2886 新建的独立测试文件 `gemini-ip-isolation-and-429-pause.test.mjs` 的 5 个用例并入同模块测试文件，用例总数不变（27 个），不改任何运行时代码。
+
+## 1.5.120 — 2026-12-05 · 修复 Gemini 槽位因 429 暂停后池权限预检误报 403（#2950）
+
+这一版只含 1 个合并（#2950，接管外部 PR #2933，作者 Niutopia）。
+
+- 修复：Gemini 槽位因定向 429 额度耗尽进入 `quota_exhausted_paused` 后，池权限预检拿到的是已排除暂停槽位的运行时目录，把“暂时不可调度”误判成静态授权失败，返回 `403 pool_unavailable`（“分组池成员与密钥属主或模型白名单交集为空”），池内请求被连续阻断，直到探针恢复（#2918）。现在 `/v1/messages`（gemini 与 all 密钥）、`/v1/chat/completions`、`/v1/responses`、原生 Gemini 路由和 `/v1/messages/count_tokens` 的成员预检改用含暂停槽位的静态目录；暂停由调度器按运行时状态处理，测试里返回 `429`，被暂停的槽位不会被调度；`count_tokens` 继续返回本地估算。
+- 不变：请求的模型不被池成员服务、或密钥只允许另一个环境时，仍按原样返回 `403 pool_unavailable`；`all` 路径沿用按密钥 `allowed_gemini_envs` 收窄的范围。没有配置键、数据库或载荷变化。
+- 已知未验证：没有在真实 Gemini 宿主或 `ph24` 上复现 429 暂停场景，行为由单测和 GitHub CI 覆盖；e2e `auto-mode` 在本机缺 CLI ELF，未运行。
+
+## 1.5.119 — 2026-12-05 · 修复本机 KVM 槽位开启 CRAG 遥测后无法上传（#2944）
+
+这一版只含 1 个功能修复（#2944）。
+
+- 修复本机 custom-OS KVM 槽保存开启遥测后，客体托管预设仍保留旧禁用项的问题。单槽更新、批量应用和升级刷新都会发布当前预设；运行中的客体确认收到对应文件后才应用 CRAG 遥测，停机槽在下次启动时应用预设。
+- CRAG 载荷与遥测上传确认规则不变。修复覆盖已有槽位的预设发布，真实 Anthropic 上传须在目标环境另外核验。
+
+## 1.5.118 — 2026-12-05 · Google 账号入站系统提示词模式（纯净化 / 关键词替换）与 `agy` CLI 自动剥离（#2941）
+
+这一版只含 1 个合并（#2941）。
+
+- **新增 Google 账号入站 system prompt 策略模式与 `agy` CLI 自动剥离（#2941）**：
+  - **新增策略模块**：新增 `src/lib/gemini/inbound-system-policy.mjs`，支持 `compatibility.craggemini_inbound_system_mode`（`default` / `strict_pure` / `keyword_replace`）与 `compatibility.craggemini_system_prompt_rules`（最多 64 条 literal/regex remove/replace 规则，复用静态 ReDoS 分析器并限制 `node:vm` 超时与字节预算），并新增 `isAgyCliRequest` 在 Google 账号路径下自动识别并剥离 `agy` CLI 入站 system prompt。
+  - **协议接入与隔离**：在 `canonicalizeInboundForAntigravity`（Anthropic / OpenAI Chat / OpenAI Responses / Gemini 四协议）与 `normalizeGeminiOutboundPrompt` 中仅对 `target === 'antigravity'` 生效，完全不影响 Gemini API Key（`target !== 'antigravity'`）及其他平台；保留 `hadInboundSystem` 守卫避免剥离后误改写首条 user 消息，且绝不污染 user/assistant/tool 内容。
+  - **面板与校验**：`panel-api.mjs` 补齐配置校验，`web/src/features/system/` 补齐设置面板模式切换、规则编辑器与实时预览。
+
+## 1.5.117 — 2026-12-05 · Google 429 打破粘性立即切流并执行固定 5 分钟冷却（不断连）（#2934）
+
+这一版只含 1 个合并（#2934）。
+
+- **修复 Google 429 触发账号断连暂停、冷却期被 `probeOne`/健康检查击穿及切流粘性残留的问题（#2934）**：
+  - **根因**：命中 Google 定向 429 时，`src/lib/gemini/scheduler.mjs` 原调用 `slotPrefs.markUnschedulable(..., 'quota_exhausted_paused')` 暂停 30 分钟以上，导致账号表现为断连且未识别 `Provider requested <N>ms wait`、`retry-after-ms=<N>` 与重复 429 文案；普通 429 冷却仅 60s；Rust `scheduler/crates/scheduler-core/src/admission.rs` 对冷却中 Gemini 节点仍放行 `probeOne`；例行健康检查 `unrestAfterHealthyCheck` 在账号返回 `state: 'ok'` 时提前清零未到期 429 冷却；Rust `engine.rs::switch()` 在 pre-commit 节点故障无备选节点时未解绑旧 `session_sticks`；`scheduler-runtime.mjs` 单组额度耗尽无备选时仍发 `switchLease(quota_exhausted)`。
+  - **修复**：`direct-client.mjs` 与 `error-policy.mjs` 补全 429 文案识别，将所有业务 Google 429 统一为固定 5 分钟（300s）节点冷却（`pauseScheduling: false`、不断连、打破会话粘性、重置入站特征），`slot-prefs.mjs` 遗留兜底 TTL 对齐 5 分钟；Rust `admission.rs` 禁止 `NodeType::GeminiEnv` 在 `quota_exhausted` 冷却期被 `probeOne` 选中；`scheduler.mjs::unrestAfterHealthyCheck` 读权威 live node 状态跳过未到期 429 冷却；`clearSessionStickiness` 按当前请求池集合（带 `recordReset: false`）精准解绑，不误伤其他池同 `session_id`；Rust `engine.rs::switch()` 同步解绑 pre-commit 节点故障的 `session_sticks`；`scheduler-runtime.mjs` 无备选节点时直接 `releaseLease('aborted')`；全部回归并入既有测试文件（0 新增测试文件）。
+  - **验证**：head `23614034e` 合入 `origin/dev`（`0f60987b3`），GitHub Actions `ci`（Node 22）与 `Devin Review` 通过；本地 `node --check`、`biome check`（9 文件）、Rust `1.86.0` `cargo fmt --check` + `cargo clippy -- -D warnings` + `cargo test --workspace --locked`（161/161）、新编 `kin-scheduler` 集成测试 `gemini-quota-runtime-integration.test.mjs` + `scheduler-m3-runtime.test.mjs`（37/37）及 Gemini 相关单测均通过；改回 60s 冷却与绕过 `unrestAfterHealthyCheck` 保护两处手破均真实失败、恢复后通过。
+  - **未验证**：未跑全量 Node 单测与 `web/` 前端构建测试（未改动 `web/`），未在 `ph24` 生产机实机部署。
+- 部署说明：含控制面 Node 与 Rust `kin-scheduler` 改动，随镜像发布；**无数据库迁移**，**无密钥轮换**。
+
+## 1.5.116 — 2026-12-05 · 识别 Claude Code 与 Desktop 会话标题 side-call 模板（#2930）
+
+这一版只含 1 个合并（#2930）。
+
+- **修复 Claude Code CLI 与 Claude Desktop / Agent SDK 会话标题 side-call 无法匹配 `isSessionSideCall` 导致在长主轮期间排队的问题（#2930，@Niutopia）**：
+  - **根因**：`src/lib/pool/sticky-router.mjs` 的 `isSessionSideCall()` 原限制单轮用户文本不超过 `SIDE_CALL_MAX_CHARS = 120` 且要求 `system` 含 `You are Claude Code` 横幅；现代官方 CLI（`<session>...</session>` + `CLI_SESSION_TITLE_SYSTEM`）与 Desktop / Agent SDK（`<description>...</description>` + `SESSION_TITLE_SYSTEM`）标题模板超过 120 字符或使用专用标题系统提示词，导致标题请求被排入 `SessionGate` FIFO 队列。
+  - **修复**：新增 `isRecognizedSessionTitleSideCall()`，仅在单轮、无工具、纯文本前提下精确匹配上述 3 种官方标题模板（拒绝篡改包装、嵌套闭合标签、额外顶层提示字段或携带工具的请求），保留普通短 side-call 的 120 字符上限不变；回归用例并入既有 `test/unit/sticky-router.test.mjs`（0 新增测试文件）。
+  - **验证**：head `7e28ccbac` 合入 `origin/dev`（`645a9321f`），GitHub Actions `ci`（Node 22）通过；本地 `node --check`、`biome check`、`test/unit/sticky-router.test.mjs`（54/54）与 `test/unit/api-backend.test.mjs` 通过；回退主分支与移除嵌套 `</session>` 检查两处手破均真实失败、恢复后通过。
+  - **未验证**：未在真实 Claude Code / Desktop 实机与 `ph24` 流量回放，未跑全量 Node 单测及 `web/`/Go/Rust 测试；顶层额外字段守卫尚缺单独反例。
+- 部署说明：仅控制面 Node 改动，随镜像发布；**无数据库迁移**，**无密钥轮换**。
+
+## 1.5.115 — 2026-12-05 · 修复 CRAG 换号后主账号漂移导致持续 409 的问题（#2927）
+
+这一版只含 1 个合并（#2927）。
+
+- **修复 CRAG V5.1 槽位换号后主账号漂移（`409 principal_identity_drift`）未自动重载与误透传 409 的问题（#2927）**：
+  - **根因**：CRAG V5.1 `PrincipalController` 将单个进程永久锁定到首个加载的 `account_uuid`，换号后未重启内核会导致所有请求返回 `409 principal_identity_drift`。此前 `src/lib/oauth/import-commit.mjs` 在 `fromNativeLogin` 路径或无 `machine_profile`/配置变更时跳过 `slot/reset` 与内核重启；`src/lib/pool/upstream-error-policy.mjs` 与 `src/lib/scheduler/scheduler-runtime.mjs` 将 409 归类为请求级 `client4xx` 直接停止并透传 409；`src/lib/transport/kernel-watchdog.mjs` 巡检未核对活内核 `principal_account_uuid` 与 `vm.json` 是否一致。
+  - **修复**：`src/lib/oauth/import-commit.mjs` 在换号（含 `fromNativeLogin`）或探测到活内核主账号漂移时统一执行 `slot/reset` 并立即/空闲重启内核（首次原生登录无换号场景保持零额外探测）；`src/lib/pool/upstream-error-policy.mjs` 与 `src/lib/scheduler/scheduler-runtime.mjs` 将未提交的 `409 principal_identity_drift` 归类为 `scope: 'worker'`、`action: 'continue'`（`cooldownUntil: null`、`circuit: true`）与 `server5xx` 错误类，节点级切槽且不触发账号级冷却；`src/lib/pool/failover-runner.mjs` 命中漂移时异步触发 `requestKernelReloadWhenIdle`；`src/lib/transport/kernel-watchdog.mjs` 新增 `rustKernelPrincipalDrifted` 检测并按重启预算对空闲漂移槽执行 `force: true` 重载；4 组回归单测并入既有测试文件（0 新增测试文件）。
+  - **验证**：head `f83236a31` 合入 `origin/dev`（`dcd11aca2`），GitHub Actions `ci` 通过（run `47476095286`）；本地 `npx biome check`、`node --check`、140/140 定向单测、`failover-runner` 双槽共享账号漂移切槽用例与 `test:ci` 13/13 通过；生产机 `ph24` 热修复与 `vm-34` 热重载实测 7/7 CRAG 槽位主账号一致且 `drift_rejections = 0`。
+  - **未验证**：未跑全量 556 个 Node 单测与 `web/` / Go / Rust 测试（未触碰前端、Go 与 Rust 代码）。
+- 部署说明：仅控制面 Node 改动，随镜像发布；**无数据库迁移**，**无密钥轮换**。
+
+## 1.5.114 — 2026-12-05 · Gemini 虚拟电脑身份缺失时 fail-closed、旧环境补建保留系统文件并对齐 AFO 集成（#2909）
+
+这一版只含 1 个合并（#2909）。
+
+- **修复 Gemini 虚拟电脑身份缺失静默放行、旧环境补建丢失 DMI/邮箱并对齐 AFO 集成接口（#2909）**：
+  - **根因**：真实宿主模式下 `src/lib/gemini/routes.mjs` 在缺少 `bin/kin-computer` 时静默跳过 `computer_profile` 构建，换代理未对缺失 `computer_profile` 的旧环境补建或拦截；`scripts/gemini-host.py` 在 `preserve_device=True` 补建旧环境时后置判断已有 profile 导致误剥离 `dmi`/`hardware` 系统文件，且 `bind_proxy` 先移除 `account` 导致 `principal_email` 丢失；AFO 集成路由与 Mock 缺少 `fingerprint/reset` 与 `computer_profile` / 遥测字段同步。
+  - **修复**：`src/lib/gemini/routes.mjs` 在真实宿主创建、导入与旧环境换代理路径 fail-closed（`503 gemini_computer_unavailable` / `gemini_computer_create_failed`，宿主未落盘 `computer_profile` 时自动回滚删除并清理目录），并在代理缺少时区/国家时自动 `detectGeo`；`scripts/gemini-host.py` 提前记录 `had_existing_profile` 并回填 `prev_account` 邮箱，`src/lib/identity/unified-identity.mjs` 兼容读取 `email`；`src/lib/afo/integration-ext.mjs` 开放 `POST /gemini/environments/:id/fingerprint/reset`（`vms:write`）与 `PATCH` 身份/遥测字段，`src/lib/afo/gemini-mock.mjs` 补齐同构 `computer_profile` 同步。
+  - **验证**：head `f3e27e1b2` 合入 `origin/dev`（`34206c267`）后，路径守卫（0 新增测试文件）、Biome、`node --check` 与 `py_compile` 通过，`gemini-host-shards.py` 与 `gemini-host-license-align.py` 通过，33/33 关联隔离单测（含真 `bin/kin-computer` 的 `unified-identity`）与 `test:ci` 13/13 通过；分别回退 `routes.mjs` 与 `gemini-host.py` 双路手破验证均真实失败、恢复后通过。
+  - **未验证**：未在 `ph24` 生产宿主机实测真 Gemini 宿主创建/换代理，未跑全量 556 个 Node 单测与 `web/`/Go/Rust 测试。
+- 部署说明：存量无 `computer_profile` 的旧 Gemini 环境在控制面与宿主机脚本升级后，通过换代理（`PATCH` / `PUT /proxy`）将自动按 `preserve_device=True` 补建并保留完整 `dmi`/`hardware` 与邮箱；真实宿主模式要求 `bin/kin-computer` 就绪。**无数据库迁移**，**无密钥轮换**。
+
+## 1.5.113 — 2026-12-05 · 未钉选 Claude 槽位调度配置继承全局 `inference.session_slots`（#2885）
+
+这一版只含 1 个合并（#2885）。
+
+- **修复未钉选新建 Claude VM 在调度器中未继承全局 `inference.session_slots` 的问题（#2885，@Niutopia，Fixes #2857）**：
+  - **根因**：新建 Claude 槽位未写入 `policy.sessionSlots` 时，`SchedulerRuntime.buildConfigSnapshot()` 直接回落到 `maxConc`（如 5），导致调度器可准入的会话槽上限与全局 `inference.session_slots` 及面板 `seats_max` 不一致。
+  - **修复**：`src/lib/scheduler/scheduler-runtime.mjs` 按显式覆盖标记判定 `explicitMaxSessions`，未钉选 Claude 槽位回落继承 `resolveSessionSlots({}, routing)`，并按槽型上限裁剪（V4 headless / custom-os / CRAG 受 `v4SlotCapacity` 约束，传统 `wrap` 受 `Math.max(maxConc, effectiveSlotCount)` 约束），Codex 槽保持原行为不变；回归单测并入 `test/unit/pool-scheduler.test.mjs`。
+  - **验证**：head `3a188c178` 合入 `origin/dev`（`ef1161d39`）后，路径守卫（0 新增测试文件）、Biome 与语法检查通过，33/33 关联隔离单测通过（含 `custom-os-dev-sync-compat` 5/5；`codex-kernel-loopback` 2 项因缺 `bin/kin-codex-kernel` 跳过），`test:ci` 13/13 通过，回退 `scheduler-runtime.mjs` 手破真实失败（`5 !== 20`）、恢复后通过。
+  - **未验证**：未在 `ph24` 生产环境新建槽位实测，未跑全量 556 个 Node 单测与 `web/`/Go/Rust 测试。
+- 部署说明：仅控制面 Node 改动，随镜像发布；**无数据库迁移**，**无密钥轮换**。
+
+## 1.5.112 — 2026-12-05 · 封禁账号不在实时快照里时面板仍准确显示封禁并刷新 PG 缓存（#2896）
+
+这一版只含 1 个合并（#2896）。
+
+- **修复封禁账号不在实时快照时面板状态失真与 PG 过期惩罚缓存刷新（#2896，@panjinhe）**：
+  - **根因**：`SchedulerRuntime.liveNodeState()` 回退读 `#activePenaltiesCache` 时未按 `PERMANENT_PENALTY_THRESHOLD_MS` 区分永久封禁与普通冷却，且缓存失效时直接清空为 `null` 导致封禁状态丢失；同时改为仅置 `loadedAt = 0` 后，未调用过 `activeNodePenalties()` 的 PG 实例在 `liveNodeState()` 读取过期缓存时不会触发异步刷新。
+  - **修复**：`src/lib/scheduler/scheduler-runtime.mjs` 保留缓存失效前的旧行防闪烁，`liveNodeState()` 准确投影 `permanent_unschedulable` / `permanent_reason` / `schedulable` / `unschedulable_reason`，并在 PG 模式下标记 `#activePenaltiesObserved = true`、在缓存缺失或过期时异步触发 `refreshActiveNodePenaltiesAsync(now)`；`test/unit/panel-node-cooldown.test.mjs` 补齐永久封禁回退与远端解封刷新回归测试。
+  - **验证**：head `9b5494677` 合入 `origin/dev`（`4d4029a68`）后，路径守卫（0 新增测试文件）、Biome 与语法检查通过，33/33 关联隔离单测通过（`codex-kernel-loopback` 2 项因缺 `bin/kin-codex-kernel` 跳过），`test:ci` 13/13 通过，回退 `scheduler-runtime.mjs` 手破 2/9 真实失败、恢复后 9/9 通过。
+  - **未验证**：未在 `ph24` 生产 PostgreSQL 多实例实测，未跑全量 556 个 Node 单测与 `web/`/Go/Rust 测试。
+- 部署说明：仅控制面 Node 改动，随镜像发布；**无数据库迁移**，**无密钥轮换**。
+
+## 1.5.111 — 2026-12-05 · 控制面 Compose 挂载 `./store` 并在 `custom-os` 槽透出共享 store 同步错误（#2883）
+
+这一版只含 1 个合并（#2883）。
+
+- **修复 `custom-os` 槽因缺少宿主 `./store` 绑定挂载触发 `claude_cli_missing` 且同步错误被静默吞掉的问题（#2883，@Niutopia，Fixes #2785）**：
+  - **根因**：`docker-compose.yml` 与 `docker-compose.arm64.yml` 漏挂 `./store:/opt/vm2api/store`，控制面同步的只读原生 Claude Code / CRAG 文件仅落在容器可写层，兄弟槽容器挂载宿主 `store` 为空；且 `materializeCragV2` 在 `!storeSync.ok` 时仅对 `customKvm` 返回失败，对 `customOs` Docker 槽静默返回 `ok: true`。
+  - **修复**：补充 `docker-compose.yml`（`./store:/opt/vm2api/store`）与 `docker-compose.arm64.yml`（`./.local/arm64/store:/opt/vm2api/store`）挂载；`src/lib/vm/wrap-cli-runtime.mjs` 在 `customKvm || customOs` 下均透出 `storeSync` 错误并为 `syncSharedStoreCrag` 候选探测补异常兜底；2 组回归测试并入 `test/unit/shared-store-crag-sync.test.mjs`。
+  - **验证**：head `407163a37` 合入 `origin/dev`（`3316a441f`）后，路径守卫（0 新增测试文件）、Biome 与语法检查通过，20/20 关联隔离单测通过，`test:ci` 13/13 通过；分别回退 `wrap-cli-runtime.mjs` 与 `docker-compose.yml` 手破验证均真实失败、恢复后通过。
+  - **未验证**：未在 `ph24` 生产机或真实 Docker Compose 启停容器实测，未跑全量 556 个 Node 单测与 `web/`/Go/Rust 测试。
+- 部署说明：升级后若使用自带 `docker-compose.yml`，请同步 `./store:/opt/vm2api/store` 挂载项后 `docker compose up -d`；**无数据库迁移**，**无密钥轮换**。
+
+## 1.5.110 — 2026-12-05 · 面板 VM 队列深度与调度排位优先反映活跃命名池（#2884）
+
+这一版只含 1 个合并（#2884）。
+
+- **面板 `seatSnapshot` 优先采用活跃命名池排位与队列深度（#2884，@Niutopia，Fixes #2792）**：
+  - **根因**：`PoolScheduler.seatSnapshot(liveSnap)` 过去总是先扫描 `__virtual_claude__` 且每个 `node_key` 仅保留首次命中的 `ranked_nodes` 条目，导致加入命名池的 Claude 槽位在面板上始终显示虚拟池的 `queue_depth: 0` 与虚拟池排位，掩盖真实命名池的排队与排位。
+  - **修复**：`src/lib/pool/pool-scheduler.mjs` 改为在 `seatSnapshot()` 中按优先级选择池投影——已启用命名池（经 `pool.enabled !== false` 及 `schedulerRuntime.isPoolEnabled(poolId)` 校验）优先于虚拟池；多命名池中优先活跃成员行（跳过仅成员级 `disabled` 继承的队列深度）并取最深 `queue_depth`，其次选 eligible 且更靠前的 `schedule_rank`；无命名池时优先族虚拟池而非 `__virtual_all__`。`src/lib/scheduler/scheduler-runtime.mjs` 新增只读 `isPoolEnabled(poolId)`。2 组回归单测并入 `test/unit/pool-scheduler.test.mjs`。
+  - **验证**：head `f3d2d55ff` 合入 `origin/dev`（`d07c730f7`）后，Biome 与语法检查通过，`test:ci` 13/13 通过，51/51 关联隔离单测通过（`codex-kernel-loopback` 2 项因缺编译态 `kin-codex-kernel` 跳过），回退 `pool-scheduler.mjs` 手破验证 2/2 真实失败、恢复后通过。
+  - **未验证**：未连线上 `ph24` 实测，未跑全量 556 个 Node 单测与 `web/` 测试（未改前端）。
+- 部署说明：仅控制面 Node 改动，随镜像发布；**无数据库迁移**，**无密钥轮换**。
+
+## 1.5.109 — 2026-12-05 · 默认 CRAG 钉选升到 5.0.8，修复系统指导重复注入（#2902）
+
+这一版只含 1 个合并（#2902，由另一会话合入 `dev`，本发版已独立复核全部载荷清单摘要与目录单测）。
+
+**部署注意**：
+- 默认 CRAG 载荷从 `payload-2026.12.04-crag-5.0.7` 升至 `payload-2026.12.05-crag-5.0.8`。安装与升级默认带 `SYNC_WRAP=1`，会拉取 5.0.8 并同步运行中的 CRAG 槽；若暂不同步，升级时加 `--no-sync-wrap`。
+- **零密钥轮换**：`crag-license-public.pem`、官方 `claude` 2.1.321、`kin-kernel-crag` 均与 5.0.7 字节一致，未轮换任何签名密钥。
+- **回退**：面板内核目录仍保留 `5.0.7`（历史）及 `5.0.3` 等历史条目，可随时切回。
+
+- **CRAG 5.0.8 钉选（#2902）**：
+  - **改动**：更新 `deploy/payload.json`（`crag_release` 及 `crag-v2` / `crag-v2.payload.enc` / `manifest.json` / `crag-v2-licensed-amd64.tar.gz` 的名称、大小与 sha256）与 `src/lib/admin/kernel-catalog.mjs`（新增 5.0.8 推荐项并将 5.0.7 标记为历史）；据发布说明保留共享内存传输并修复系统指导重复注入与调用方上下文/缓存边界（对应 `dofastted/crag` #63/#64，源码 `e640802`）。
+  - **验证**：
+    - 独立核对 `deploy/payload.json` 全部 11/11 条 CRAG 资产与 GitHub Release `payload-2026.12.05-crag-5.0.8`（prerelease，14 资产）大小及 sha256 逐项一致；
+    - `test/unit/kernel-catalog.test.mjs` 与 `test/unit/install-payload*.test.mjs` 54/54 PASS；`dev` 上 GitHub Actions `ci`（run `47399529059`）通过；
+    - 逐环境实跑证据（来自 #2902 验收评论，本会话未重复实机运行）：KVM 客机金丝雀（`claudeify` `cf-95269c6d9293`）经 `hot_reload` 实跑 `5.0.8-native-v4`，authenticated health/ready/license 均为 `true`；隔离本地签名加载器在 master / 只读 host-S1 授权下通过。
+  - **未验证**：Docker-only Claude 槽与 `ph24` 线上未在本版发布前实跑；本会话未独立复现最终出站抓包对比。
+- 部署说明：仅更新默认载荷钉选与内核目录元数据，随镜像发布；**无数据库迁移**，**无密钥轮换**。本发布不部署 `ph24`。
+
+## 1.5.108 — 2026-12-05 · 修复 native handoff 已下发工具调用后遇上游拒答误报通用 500 的问题（#2890）
+
+这一版只含 1 个合并（#2890）。
+
+- **修复 realtime native handoff 在已提交 `tool_use` 后遇到 `stop_reason: refusal` 误报 `api_error`（#2890，@panjinhe）**：
+  - 流在已下发 `tool_use` 块后若以 `stop_reason: 'refusal'` 结束，仍以错误终止防止客户端执行未完成工具调用，但错误体由通用 `api_error` / `native_handoff_conflict` 改为标准 `policy_blocked` / `refusal_guard`（`blocked_by: 'upstream'`、`retryable: false`），避免下游将其当作瞬时 500 在其它渠道重复重试；非拒答停止原因保持 `native_handoff_conflict` 不变。
+  - 部署说明：仅控制面协议处理改动，无数据库迁移、无密钥或载荷变更。
+
+## 1.5.107 — 2026-12-05 · 集成接口开放 Gemini 环境按模型用量统计（#2895）
+
+这一版只含 1 个合并（#2895）。
+
+- **集成接口开放 Gemini 环境用量统计（#2895，@panjinhe）**：
+  - 新增 `GET /api/integration/v1/gemini/environments/:id/stats`（权限 `vms:read`），转发至已有面板接口 `GET /api/panel/gemini/environments/:id/stats`，返回 `billing.by_model`、`billing.usage_stats` 及凭据生命周期统计，与 Claude 槽 `GET /vms/:id` 的按模型统计对齐；同步更新 `docs/INTEGRATION_API.md` 与 `test/unit/integration-api.test.mjs`。
+  - 部署说明：仅控制面路由与文档变更，无数据库迁移、无密钥或载荷变更。
+
+## 1.5.106 — 2026-12-04 · 修复 #2876 带进的 Codex 信封与测试回归，补记 1.5.105 漏写的行为变化与迁移（#2891）
+
+这一版只含 1 个合并（#2891）。
+
+**关于 1.5.105（补记）**：1.5.105 由另一个执行者（共用 `dofastted` 身份）在 14:35–14:36 UTC 合入 #2886 后立即发布。它的发版说明对 #2875、#2833、#2758、#2876、#2881 各只写了一行，没有写数据库迁移、#2876 对 Codex 槽运行位置的改变和 #2833 的鉴权边界，也没有写 #2876 合入后 `dev` 上变红的两个测试文件。下面按读代码与跑测试确认过的事实补记。我在 #2886 合入之前对 `d5e59c1ad`（含前五个 PR）做过整体复核：`test:ci` 264/264，307 个关联测试文件 5629/5702；失败里除 #2876 的两个文件外，其余在合入前的基线上同样失败，或是容器以 root 运行所致。#2886 合并前没有人评审，合并后复核正在进行，结论随下一版补记。
+
+**1.5.105 部署注意（补记）**：
+- 含数据库迁移：#2875 新建 `evidence_files` 表并给 `refusal_evidence_logs` 加可空列 `evidence_json`（SQLite `082_evidence_files.sql`、PostgreSQL `023_evidence_files.sql`）；#2881 给 `usage_logs (scheduler_session_id, created_at)` 加部分索引（SQLite `083_usage_logs_scheduler_session_index.sql`、PostgreSQL `024_usage_logs_scheduler_session_index_notx.sql`，后者用 `CREATE INDEX CONCURRENTLY`，不在事务里执行，建索引期间不阻塞写入，大表上要花一段时间）。
+
+**1.5.105 会改变的行为（补记，升级前请读）**：
+- **Codex 槽默认在宿主机内核上运行（#2876，架构改动）**：Codex（GPT）槽默认由控制面宿主机上的 Rust Codex 内核直接服务，不再需要 Docker / KVM 容器，**远程节点上的 Codex 槽也一样**。走本地出口的节点槽，出口仍从节点本机拨出（控制面经回环 SOCKS5 转发到节点）；绑定了代理的槽直接经该代理出站。设环境变量 `KIN_CODEX_REQUIRE_VM=1` 可让原来的 `docker` / `kvm` Codex 槽回到容器模式。以上是读代码确认的（`src/lib/vm/runtime-kind.mjs` 的 `usesHostCodexRuntime`、`src/lib/vm/slot-host.mjs` 的 `hostProxyUrlForVm`），没有在远程节点上实测出口 IP。
+- **集成令牌可以清除槽位凭据（#2833，鉴权边界）**：新增 `POST /api/integration/v1/vms/:id/credential/clear`（需要 `credentials:write`），只能清该令牌自己经集成接口建的槽，槽和容器保留、槽被置为不可调度；1.5.105 之前建的槽、面板 / master 建的槽、其它令牌建的槽一律返回 `403 vm_not_owned`。删除并重建同名令牌会得到新的令牌 id，旧令牌建的槽不能再由新令牌清除。
+- 1.5.104「已知问题」里提到的统计页活跃会话面板误标“一次性”，已由 #2881 在 1.5.105 修复。
+
+- **Codex 内核信封与两个测试回归（#2891）**：
+  - **根因**：#2876 让 `callCodexKernel` 经 `prepareCodexEnvelope` 注入共享模式的身份字段，但不管有没有字段可注入都会写 `options`，没有字段时发给内核的信封多出 `options: {}`。`go-worker-client-codec` 断言信封原样透传，合入后 2/14（断言在服务端处理函数里抛出、没有回包，其余用例等满 30 秒被取消）。另一个文件 `remote-slot-gpt` 11/12：#2876 有意让远程节点上的 Codex 槽也走宿主机内核，这条用例仍按容器模式断言“节点启动失败要原样返回、不拉起内核”，是断言过时，不是缺陷。两个文件都不在 `test:ci` 里，所以 #2876 的 CI 是绿的。
+  - **修复**：没有字段可注入时不写 `options`，回到 #2876 之前的信封形状；409 换代重试时覆盖 `installation_id` / `telemetry_runtime`，改为在已有 `options` 上合并（原写法在信封没有 `options` 时会抛 TypeError）；`remote-slot-gpt` 那条用例改在 `KIN_CODEX_REQUIRE_VM=1` 下运行；给 409 换代重试补了“重试请求带上新的 `installation_id`、保留原有 options”的断言，#2876 里这条分支没有断言。
+  - **验证**：Node 22 容器里 `test:ci` 264/264；引用 `codex-kernel-client`、`slot-runtime`、`runtime-kind` 的 17 个测试文件 16/17，`oauth-binary` 在基线上同样失败（缺真实 OAuth 二进制）；4 处回退验证全部被测试拦下。
+  - **没有验证的**：没有在真实 Codex 内核或远程节点上运行；默认模式下“远程 Codex 槽不调用节点启动”没有补用例。
+- 部署说明：只改控制面（Node），随镜像发布；**无数据库迁移**，**无密钥轮换**。本发布不部署。
+
+## 1.5.105 — 2026-12-04 · Gemini IP 隔离加固、定向 429 暂停与切号重置特征，及 dev 累积改动（#2875、#2833、#2758、#2876、#2881、#2886）
+
+- **Gemini IP 隔离加固与定向 429 暂停调度 / 切号重置入站特征（#2886）**：
+  - `scripts/gemini-host.py` 与 `scripts/gemini-host-egress.sh` 将 `MAX_NETNS_SLOTS` 从 `8` 扩展至 `256`（`198.18.252.0/22` 256 个互不重叠 `/30` 子网），消除 >8 账号时的 netns/UID 槽位复用冲突。
+  - `src/lib/afo/gemini-mock.mjs` 与 `src/lib/gemini/routes.mjs` 在自动分配代理时统计既有 Gemini 环境绑定并对出口 IP 去重，真创建路径强制 `requireUnique: true`（无独立出口 IP 时 fail-closed 返回 `409 gemini_no_unique_proxy`），并在 `list -> create` 窗口内做内存预留防并发抢占。
+  - 命中 Google 429 `Resource has been exhausted (e.g. check quota)`（`RESOURCE_EXHAUSTED`/`gemini_quota_exhausted`）或 `Retry requires <N>ms wait, exceeds retry.maxDelayMs` 时：暂停该账号调度（`slotPrefs` 持久化 `quota_exhausted_paused` + `pause_until` 自动过期 + 遥测同步 + Rust 调度器 `>=1800s` 冷却，管理员诊断探针豁免），跳过同账号重试立即切号，并重置入站请求特征（`sessionId`/`machineId`/`parentSessionId`、`workerRequestIdBase`、`conversation_id`、`session_reset`、缓存、透传/入站特征头、body 身份/缓存/元数据/思维签名及新 seed 工具 ID 双射映射）。通用裸 429 保持 `>=60s` 冷却不变。
+- **随 `dev -> main` 一并合入的既有提交**：
+  - `#2875` 问题请求全场景证据与账号事件固定；
+  - `#2833` Integration token 暴露槽位凭据清理接口；
+  - `#2758` Gemini 自适应首字超时与请求级超时归因；
+  - `#2876` Codex 宿主机服务模式（导入、打包与 ABI 2 共享内核）；
+  - `#2881` 活跃会话在换号后按调度会话键回查历史并顺延迁移号。
+
 ## 1.5.104 — 2026-12-04 · 积压合并一次发布：调度与 CRAG 修复、建槽防超订、Gemini 默认思考档与永久封禁、出站 session 稳定，以及 1.5.103 未打 tag 的三个合并（#2826、#2851、#2856、#2824、#2815、#2869、#2852、#2848、#2825、#2843、#2842、#2822、#2820、#2808、#2798、#2846、#2769、#2874、#2878）
 
 这一版含 19 个合并。这些 PR 在 1.5.102 之后由两个执行者先后合入 `dev`（其中多数是另一个执行者以 squash 合入的），无法再拆开，所以合成一版。每个 PR 合并前都经过评审：子代理在合并树上深审了 13 个，#2843、#2808 由我评审；#2769、#2846、#2874、#2878 只在合并后读了 diff。发版前我在最终 `dev` 上做了整体复核（见末尾）。

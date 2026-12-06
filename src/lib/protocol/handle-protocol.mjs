@@ -1632,7 +1632,7 @@ export function createHandleProtocol(deps) {
       if (!inbound.model) inbound = { ...inbound, model: effectiveRouteModel }
     }
     const isDebugLog = logCtx.mode === 'debug'
-    logBag.inbound_body = isDebugLog ? inbound : null
+    logBag.inbound_body = isDebugLog || logCtx.capture_evidence ? inbound : null
     logBag.inbound_summary = isDebugLog ? summarizeBody(inbound) : null
     logBag.model = inbound?.model || effectiveRouteModel || null
     logBag.requested_model = inbound?.model || effectiveRouteModel || null
@@ -1734,20 +1734,24 @@ export function createHandleProtocol(deps) {
       ['anthropic.messages', 'openai.chat', 'openai.responses'].includes(protocol)
     ) {
       const bypassOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
-      let bypassGeminiCatalog = null
+      let authGeminiEnvs = null
       if (
         !Array.isArray(deps.geminiEnvs) &&
         typeof deps.geminiScheduler?.catalog === 'function' &&
         hasExplicitPoolIntent(req, { requestedPoolId: requestedPoolIdFromHeaders(req?.headers || {}) })
       ) {
         try {
-          bypassGeminiCatalog = await deps.geminiScheduler.catalog({ ownerScope: bypassOwnerScope })
+          const authCat = await deps.geminiScheduler.catalog({
+            ownerScope: bypassOwnerScope,
+            includeUnschedulable: true,
+          })
+          if (Array.isArray(authCat?.accounts)) authGeminiEnvs = authCat.accounts
         } catch {}
       }
       const bypassPoolAccess = resolveRequestPoolAccess(req, {
         model: inbound?.model || null,
         ownerScope: bypassOwnerScope,
-        geminiEnvs: Array.isArray(bypassGeminiCatalog?.accounts) ? bypassGeminiCatalog.accounts : null,
+        geminiEnvs: authGeminiEnvs,
       })
       if (!bypassPoolAccess.ok) {
         return rejectPoolAccess(res, bypassPoolAccess, logBag, protocol)
@@ -1778,7 +1782,6 @@ export function createHandleProtocol(deps) {
         logBag,
         logCtx,
         preDispatchDecision: req._preDispatchDecision || null,
-        ...(bypassGeminiCatalog ? { catalogSnapshot: bypassGeminiCatalog } : {}),
       })
     }
 
@@ -1799,6 +1802,15 @@ export function createHandleProtocol(deps) {
       (protocol === 'openai.chat' || protocol === 'openai.responses' || protocol === 'anthropic.messages') &&
       typeof (deps.handleGeminiPublic || deps.handleGeminiMessages) === 'function'
     ) {
+      const gemScope = {
+        ownerScope: ownerScopeFromRequest(req, apiKeyStore?.users),
+        allowedEnvIds:
+          inboundKeyPolicy?.permission_tier === 'resource'
+            ? inboundKeyPolicy.allowed_gemini_envs
+            : inboundKeyPolicy?.allowed_gemini_envs?.length
+              ? inboundKeyPolicy.allowed_gemini_envs
+              : null,
+      }
       let preferGeminiApiChannel = false
       let preloadedGeminiCatalog = null
       if (rawInboundBackend === 'all') {
@@ -1811,15 +1823,6 @@ export function createHandleProtocol(deps) {
         ) {
           preferGeminiApiChannel = true
         } else if (typeof apiScheduler?.matchEndpoints === 'function') {
-          const gemScope = {
-            ownerScope: ownerScopeFromRequest(req, apiKeyStore?.users),
-            allowedEnvIds:
-              inboundKeyPolicy?.permission_tier === 'resource'
-                ? inboundKeyPolicy.allowed_gemini_envs
-                : inboundKeyPolicy?.allowed_gemini_envs?.length
-                  ? inboundKeyPolicy.allowed_gemini_envs
-                  : null,
-          }
           let hasOwnedGeminiEnv = false
           if (typeof deps.geminiScheduler?.catalog === 'function') {
             try {
@@ -1844,20 +1847,28 @@ export function createHandleProtocol(deps) {
         // Bypass #4 closed: `all` / `master` / pool-bound key + Antigravity model must pass pool
         // Fail-Closed authorization AND unified pre-dispatch JEV BEFORE delegating.
         const bypassOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
+        // Membership is checked against the static inventory: a quota pause is not a membership change.
+        // `preloadedGeminiCatalog` stays the runnable snapshot and is the only catalog forwarded below;
+        // the `all` path keeps its earlier key-scoped, always-checked inventory.
+        let authGeminiEnvs = null
         if (
-          !preloadedGeminiCatalog &&
           !Array.isArray(deps.geminiEnvs) &&
           typeof deps.geminiScheduler?.catalog === 'function' &&
-          hasExplicitPoolIntent(req, { requestedPoolId: requestedPoolIdFromHeaders(req?.headers || {}) })
+          (preloadedGeminiCatalog ||
+            hasExplicitPoolIntent(req, { requestedPoolId: requestedPoolIdFromHeaders(req?.headers || {}) }))
         ) {
           try {
-            preloadedGeminiCatalog = await deps.geminiScheduler.catalog({ ownerScope: bypassOwnerScope })
+            const authCat = await deps.geminiScheduler.catalog({
+              ...(preloadedGeminiCatalog ? gemScope : { ownerScope: bypassOwnerScope }),
+              includeUnschedulable: true,
+            })
+            if (Array.isArray(authCat?.accounts)) authGeminiEnvs = authCat.accounts
           } catch {}
         }
         const bypassPoolAccess = resolveRequestPoolAccess(req, {
           model: inbound?.model || null,
           ownerScope: bypassOwnerScope,
-          geminiEnvs: Array.isArray(preloadedGeminiCatalog?.accounts) ? preloadedGeminiCatalog.accounts : null,
+          geminiEnvs: authGeminiEnvs,
         })
         const poolGrantsGemini =
           req.apiKeyKind === 'master' ||

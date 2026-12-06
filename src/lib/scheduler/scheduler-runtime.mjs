@@ -94,7 +94,7 @@ import { isCragDebian13Kernel, isCustomKvmMode, isCustomOsSlot } from '../vm/cus
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
 import { isKvmRuntime } from '../vm/runtime-kind.mjs'
 import { effectiveSlotCount, isHeadlessBridgeSlot } from '../vm/slot-capacity.mjs'
-import { activeCragManifestForSlot, resolveKernelDataplane } from '../vm/slot-engine.mjs'
+import { activeCragManifestForSlot, resolveKernelDataplane, resolveSessionSlots } from '../vm/slot-engine.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { getVm, listVms } from '../vm/vm-registry.mjs'
 import { readWorkerEgressMode, readWorkerProxyEndpoint } from '../vm/vm-runtime.mjs'
@@ -363,6 +363,7 @@ export function classifyErrorClass({
   if (st === 401 || st === 403 || /auth_error|authentication|unauthorized|permission_denied|oauth_required/.test(sig)) {
     return 'auth_error'
   }
+  if (/principal_identity_drift|drifted from locked principal/.test(sig)) return 'server5xx'
   if (st >= 500 && st <= 599) return 'server5xx'
   if (st >= 400 && st <= 499) return 'client4xx'
   return 'unknown'
@@ -1407,7 +1408,8 @@ export class SchedulerRuntime {
       this.#geminiEnvsCache = null
     }
     if (!set || set.has('scheduler_node_penalties')) {
-      this.#activePenaltiesCache = null
+      // Expire, do not drop: readers keep the previous rows until the next refresh lands.
+      if (this.#activePenaltiesCache) this.#activePenaltiesCache.loadedAt = 0
       this.#activePenaltiesInflight = null
     }
     if (broadcast) {
@@ -1432,6 +1434,11 @@ export class SchedulerRuntime {
       return null
     }
     return this.#liveSnapshotCache.data || null
+  }
+
+  isPoolEnabled(poolId) {
+    const p = this.#poolsById.get(String(poolId || ''))
+    return p ? p.enabled !== false : true
   }
 
   isCompletelyUnavailable() {
@@ -1513,6 +1520,16 @@ export class SchedulerRuntime {
         source: 'rust-live',
       }
     }
+    const db = this.#resolveDb()
+    const pgPool = this.#resolvePgPool(db)
+    if (pgPool && typeof pgPool.query === 'function') {
+      this.#activePenaltiesObserved = true
+      const ttlMs = this.#auxCacheTtlMs > 0 ? this.#auxCacheTtlMs : 2_000
+      const cache = this.#activePenaltiesCache
+      if (!cache || Date.now() - cache.loadedAt >= ttlMs) {
+        void this.refreshActiveNodePenaltiesAsync(now).catch(() => {})
+      }
+    }
     const penalties = this.#activePenaltiesCache?.rows
     if (Array.isArray(penalties)) {
       const parsed = parseNodeKey(key)
@@ -1525,14 +1542,18 @@ export class SchedulerRuntime {
       )
       if (row) {
         const untilMs = Number(row.cooldown_until_ms) || 0
+        const reason = row.reason || row.cooldown_reason || null
+        const permanent = untilMs >= PERMANENT_PENALTY_THRESHOLD_MS
         return {
           node_key: key,
-          schedulable: true,
-          unschedulable_reason: null,
+          schedulable: !permanent,
+          permanent_unschedulable: permanent,
+          permanent_reason: permanent ? reason : null,
+          unschedulable_reason: permanent ? reason : null,
           in_cooldown: true,
           cooldown_until_ms: untilMs,
           cooldown_left_ms: Math.max(0, untilMs - now),
-          cooldown_reason: row.cooldown_reason || null,
+          cooldown_reason: reason,
           consecutive_failures: 0,
           probe_in_flight: false,
           in_flight: 0,
@@ -2410,27 +2431,46 @@ export class SchedulerRuntime {
         (policyConcPinned ? positiveIntOrNull(vm?.policy?.max_concurrency ?? vm?.policy?.maxConcurrency) : null) ??
         positiveIntOrNull(vm?.max_concurrency) ??
         positiveIntOrNull(acct?.max_concurrency)
-      const policySessPinned = vm?.policy?.sessionsOverride !== false && vm?.policy?.sessionSlotsOverride !== false
-      const explicitMaxSessions =
-        (policySessPinned
-          ? positiveIntOrNull(
-              vm?.policy?.session_slots ??
-                vm?.policy?.sessionSlots ??
-                vm?.policy?.max_sessions ??
-                vm?.policy?.maxSessions,
-            )
-          : null) ?? positiveIntOrNull(vm?.session_slots ?? vm?.max_sessions)
+      const hasExplicitOverrideFlag =
+        vm?.policy?.sessionSlotsOverride !== undefined ||
+        vm?.session_slots_override !== undefined ||
+        vm?.policy?.sessionsOverride !== undefined ||
+        vm?.max_sessions_override !== undefined
+      const policySessPinned = codex
+        ? (vm?.policy?.sessionsOverride ?? vm?.max_sessions_override) !== false
+        : hasExplicitOverrideFlag
+          ? vm?.policy?.sessionSlotsOverride === true ||
+            vm?.session_slots_override === true ||
+            vm?.policy?.sessionsOverride === true ||
+            vm?.max_sessions_override === true
+          : true
+      const explicitMaxSessions = policySessPinned
+        ? positiveIntOrNull(
+            vm?.policy?.session_slots ??
+              vm?.policy?.sessionSlots ??
+              vm?.policy?.max_sessions ??
+              vm?.policy?.maxSessions ??
+              vm?.session_slots ??
+              vm?.max_sessions,
+          )
+        : null
       const vmHealthCaps = !codex ? collectVmHealthCapabilities(vm, this.#cfg?.paths?.project || '', null, routing) : []
       const useV4SlotCapacity =
         !codex &&
         (isHeadlessBridgeSlot(vm, { capabilities: vmHealthCaps }) ||
           isCustomOsSlot(vm) ||
           resolveKernelDataplane(vm, routing) === 'crag')
-      const fallbackVmConc = useV4SlotCapacity
+      const v4SlotCapacity = useV4SlotCapacity
         ? effectiveSlotCount(vm, routing, vmHealthCaps.length ? { capabilities: vmHealthCaps } : undefined)
-        : defaultVmConc
+        : null
+      const fallbackVmConc = v4SlotCapacity ?? defaultVmConc
       const maxConc = clampInt(explicitMaxConc, 1, 256, fallbackVmConc)
-      const maxSessions = clampInt(explicitMaxSessions, 1, 256, maxConc)
+      const fallbackMaxSessions = codex
+        ? (positiveIntOrNull(vm?.max_sessions) ?? maxConc)
+        : useV4SlotCapacity
+          ? Math.min(resolveSessionSlots({}, routing), v4SlotCapacity)
+          : Math.min(resolveSessionSlots({}, routing), Math.max(maxConc, effectiveSlotCount(vm, routing)))
+      const maxSessions = clampInt(explicitMaxSessions, 1, 256, fallbackMaxSessions)
       const maxPrimarySessions =
         optionalPositiveInt(
           vm?.policy?.max_primary_sessions ?? vm?.policy?.maxPrimarySessions ?? vm?.max_primary_sessions,
@@ -3069,7 +3109,7 @@ export class SchedulerRuntime {
   }
 
   async #buildBootstrapPayload({ controllerEpoch, role }) {
-    this.#configVersion = Math.max(1, this.#configVersion + 1)
+    const nextVersion = Math.max(1, this.#configVersion + 1)
     const now = Date.now()
     const db = this.#resolveDb()
     const pgPool = this.#resolvePgPool(db)
@@ -3165,7 +3205,7 @@ export class SchedulerRuntime {
     }
 
     const config_snapshot = this.buildConfigSnapshot({
-      configVersion: this.#configVersion,
+      configVersion: nextVersion,
       dbPools: dbPools ?? undefined,
       snapshot: schedSnap,
       riskAuditPolicy,
@@ -3184,6 +3224,11 @@ export class SchedulerRuntime {
       active_penalties,
       sticky_reset_watermarks,
       initial_telemetry,
+      onCommitted: (res) => {
+        const ack = Number(res?.config_version)
+        const committed = Number.isFinite(ack) && ack > 0 ? ack : nextVersion
+        this.#configVersion = Math.max(this.#configVersion, committed)
+      },
     }
   }
 
@@ -3198,7 +3243,7 @@ export class SchedulerRuntime {
     if (pgPool && typeof pgPool.query === 'function') {
       await persistDrainBatchToPg(pgPool, batch, PERMANENT_PENALTY_THRESHOLD_MS)
       if (touchedPenalties) {
-        this.#activePenaltiesCache = null
+        if (this.#activePenaltiesCache) this.#activePenaltiesCache.loadedAt = 0
         if (this.#activePenaltiesObserved) {
           void this.refreshActiveNodePenaltiesAsync().catch(() => {})
         }
@@ -3330,9 +3375,10 @@ export class SchedulerRuntime {
     const forceAux = /endpoint|gemini|restore|manual|panel|pool/i.test(String(reason || ''))
     const run = async () => {
       let lastRes = { ok: true, applied: false, config_version: this.#configVersion }
+      let driftRetries = 0
       do {
         this.#syncPending = false
-        this.#configVersion += 1
+        const nextVersion = Math.max(1, this.#configVersion + 1)
         const db = this.#resolveDb()
         const pgPool = this.#resolvePgPool(db)
         let dbPools = null
@@ -3351,7 +3397,7 @@ export class SchedulerRuntime {
           this.invalidateAuxiliaryCaches()
         }
         const snapshot = this.buildConfigSnapshot({
-          configVersion: this.#configVersion,
+          configVersion: nextVersion,
           dbPools: dbPools ?? undefined,
           snapshot: schedSnap,
           riskAuditPolicy,
@@ -3360,6 +3406,18 @@ export class SchedulerRuntime {
           config_version: snapshot.config_version,
           config_snapshot: snapshot,
         })
+        const ackVersion = Number(lastRes?.config_version)
+        if (lastRes?.applied === false && Number.isFinite(ackVersion) && ackVersion >= nextVersion) {
+          this.#configVersion = Math.max(this.#configVersion, ackVersion)
+          if (driftRetries < 2) {
+            driftRetries += 1
+            this.#syncPending = true
+          }
+        } else if (lastRes?.ok !== false) {
+          const committed = Number.isFinite(ackVersion) && ackVersion > 0 ? ackVersion : nextVersion
+          this.#configVersion = Math.max(this.#configVersion, committed)
+          driftRetries = 0
+        }
         this.invalidateLiveSnapshot()
         if (this.#started && !this.#client.stopped) {
           void this.fetchLiveSnapshot({ force: true }).catch(() => {})
@@ -3717,53 +3775,61 @@ export class SchedulerRuntime {
       exhaustedExcluded.add(key)
 
       if (switches < MAX_GEMINI_QUOTA_SWITCHES) {
-        switches += 1
         let nextScope = this.#applyGeminiQuotaScope(req.api_key_scope, req.model, requestedEffort)
         if (Array.isArray(nextScope?.allowed_node_keys) && nextScope.allowed_node_keys.length > 0) {
-          const remaining = nextScope.allowed_node_keys.filter((k) => !exhaustedExcluded.has(k))
+          const remaining = nextScope.allowed_node_keys.filter(
+            (k) => k !== '__no_eligible_node__' && !exhaustedExcluded.has(k),
+          )
           nextScope = {
             ...nextScope,
             allowed_node_keys: remaining.length ? remaining : ['__no_eligible_node__'],
           }
         }
-        const next_attempt = {
-          ...req,
-          attempt_no: (Number(req.attempt_no) || 1) + 1,
-          api_key_scope: nextScope,
-          exclude_nodes: [...exhaustedExcluded],
-        }
-        try {
-          res = await this.#client.switchLease(
-            {
-              release_lease_id: res.lease_id,
-              failure: {
-                http_status: 429,
-                error_class: 'quota_exhausted',
-                retry_after_sec: retryAfter,
-              },
-              next_attempt,
-            },
-            callOpts,
-          )
-          req = next_attempt
-          continue
-        } catch (err) {
-          if (err instanceof SchedulerApiError && err.code === 'pool_exhausted') {
-            const error = new SchedulerApiError({
-              status: 429,
-              code: 'gemini_quota_exhausted',
-              message: 'The selected account quota was exhausted while waiting for dispatch.',
-              retryAfterSec: retryAfter,
-              explain: err.explain || {
-                reason: 'quota_exhausted',
-                excluded: [{ node_key: key, reason: 'quota_exhausted' }],
-              },
-            })
-            error.retryAfter = retryAfter
-            error.upstreamReason = 'quota_exhausted'
-            throw error
+        const hasAlternateEligible =
+          !Array.isArray(nextScope?.allowed_node_keys) ||
+          nextScope.allowed_node_keys.length === 0 ||
+          nextScope.allowed_node_keys.some((k) => k !== '__no_eligible_node__')
+        if (hasAlternateEligible) {
+          switches += 1
+          const next_attempt = {
+            ...req,
+            attempt_no: (Number(req.attempt_no) || 1) + 1,
+            api_key_scope: nextScope,
+            exclude_nodes: [...exhaustedExcluded],
           }
-          throw err
+          try {
+            res = await this.#client.switchLease(
+              {
+                release_lease_id: res.lease_id,
+                failure: {
+                  http_status: 429,
+                  error_class: 'quota_exhausted',
+                  retry_after_sec: retryAfter,
+                },
+                next_attempt,
+              },
+              callOpts,
+            )
+            req = next_attempt
+            continue
+          } catch (err) {
+            if (err instanceof SchedulerApiError && err.code === 'pool_exhausted') {
+              const error = new SchedulerApiError({
+                status: 429,
+                code: 'gemini_quota_exhausted',
+                message: 'The selected account quota was exhausted while waiting for dispatch.',
+                retryAfterSec: retryAfter,
+                explain: err.explain || {
+                  reason: 'quota_exhausted',
+                  excluded: [{ node_key: key, reason: 'quota_exhausted' }],
+                },
+              })
+              error.retryAfter = retryAfter
+              error.upstreamReason = 'quota_exhausted'
+              throw error
+            }
+            throw err
+          }
         }
       }
 

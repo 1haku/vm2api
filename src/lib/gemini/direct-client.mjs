@@ -353,6 +353,9 @@ export function buildDirectEnvelope({
     }
     wireBody = { ...bodyObj, model }
     delete wireBody.system_prompt_mode
+    // The worker always streams (`envelope.stream` is true) and the public handler aggregates for
+    // `stream:false` clients. Only an explicit false is lifted; other non-boolean values stay for the worker to reject.
+    if (wireBody.stream === false) wireBody.stream = true
   } else if (wireProtocol === 'openai-responses') {
     if (
       !bodyObj ||
@@ -368,6 +371,7 @@ export function buildDirectEnvelope({
     }
     wireBody = { ...bodyObj, model }
     delete wireBody.system_prompt_mode
+    if (wireBody.stream === false) wireBody.stream = true
   } else {
     const nativeBody = prepareDirectNativeTurnBody(model, bodyObj, {
       preserveThought: wireProtocol === 'gemini',
@@ -691,8 +695,18 @@ export function extractCragErrorFields(payload) {
     null
 
   const rawRetryMs = obj.retry_after_ms ?? nested?.retry_after_ms
-  const retryAfterMs = Number.isInteger(rawRetryMs) && rawRetryMs >= 1 && rawRetryMs <= 3_600_000 ? rawRetryMs : null
-
+  let retryAfterMs = Number.isInteger(rawRetryMs) && rawRetryMs >= 1 && rawRetryMs <= 86_400_000 ? rawRetryMs : null
+  if (retryAfterMs == null && typeof message === 'string' && message) {
+    const retryReqMatch =
+      /\b(?:retry\s+requires|provider\s+requested)\s+(\d{1,9})\s*ms\s+wait\b/i.exec(message) ||
+      /\bretry-after-ms\s*=\s*(\d{1,9})\b/i.exec(message)
+    if (retryReqMatch) {
+      const parsedMs = Number(retryReqMatch[1])
+      if (Number.isInteger(parsedMs) && parsedMs >= 1 && parsedMs <= 86_400_000) {
+        retryAfterMs = parsedMs
+      }
+    }
+  }
   const nestedDetailsObj =
     nested?.details && typeof nested.details === 'object' && !Array.isArray(nested.details)
       ? nested.details

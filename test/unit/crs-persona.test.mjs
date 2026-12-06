@@ -153,6 +153,12 @@ test('official Claude Code client leaves system untouched', () => {
   assert.equal(out.messages.length, 1)
 })
 
+const OFFICIAL_CORE_TOOLS = [
+  { name: 'Bash', input_schema: { type: 'object' } },
+  { name: 'Read', input_schema: { type: 'object' } },
+  { name: 'Edit', input_schema: { type: 'object' } },
+]
+
 test('forceConfigured rewrites official and proxied-official system onto the preset', () => {
   const appended = 'Custom workspace notes: prefer concise diffs.'
   const body = {
@@ -168,6 +174,7 @@ test('forceConfigured rewrites official and proxied-official system onto the pre
       },
       { type: 'text', text: appended, cache_control: { type: 'ephemeral' } },
     ],
+    tools: OFFICIAL_CORE_TOOLS,
     messages: [{ role: 'user', content: 'ping' }],
     metadata: {
       user_id: officialCcUserId(),
@@ -677,6 +684,7 @@ test('spoofed claude-cli UA without valid user_id still gets default mimic', () 
 test('official claude-cli UA plus valid user_id is cleaned unless passthrough is on', () => {
   const body = {
     system: CRS_OFFICIAL_SYSTEM,
+    tools: OFFICIAL_CORE_TOOLS,
     messages: [{ role: 'user', content: 'hi' }],
     metadata: {
       user_id: officialCcUserId(),
@@ -977,7 +985,7 @@ test('official_full with guidance enabled keeps guidance in system and the calle
       { mode: 'official_full', park: false, routingFile },
     )
     assert.equal(out.system[3].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
-    assert.equal(out.system.at(-1).text, renderOfficial303Guidance())
+    assert.equal(out.system.at(-1).text, renderOfficial303Guidance({ model: 'claude-sonnet-5-5' }))
     assert.equal(
       out.system.some((block) => String(block.text).includes('你是一个高速收费员。')),
       false,
@@ -1210,6 +1218,7 @@ test('inbound mid-conversation role:system is kept', () => {
 test('vscode / cowork / desktop official family is cleaned unless passthrough is on', () => {
   const body = {
     system: CRS_OFFICIAL_SYSTEM,
+    tools: OFFICIAL_CORE_TOOLS,
     messages: [{ role: 'user', content: 'hi' }],
     metadata: {
       user_id: officialCcUserId(),
@@ -1667,6 +1676,7 @@ test('zero env off keeps caller system without generating Environment', () => {
 test('new official identity variant is cleaned unless passthrough is on', () => {
   const body = {
     system: "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
+    tools: OFFICIAL_CORE_TOOLS,
     messages: [{ role: 'user', content: 'hi' }],
     metadata: {
       user_id: officialCcUserId(),
@@ -1699,6 +1709,7 @@ test('official anchored vscode billing + identity is cleaned unless passthrough 
       },
       { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
     ],
+    tools: OFFICIAL_CORE_TOOLS,
     messages: [{ role: 'user', content: 'hi' }],
     metadata: { user_id: officialCcUserId(true) },
   }

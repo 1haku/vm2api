@@ -145,8 +145,17 @@ const ORG_DISABLED_TEXT_RE = /organization has been disabled/i
 
 const PROXY_COOLDOWN_MS = 60_000
 const PROVIDER_OVERLOADED_RETRY_AFTER_SEC = 5
-const QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC = 60
-const QUOTA_EXHAUSTED_MIN_COOLDOWN_MS = QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC * 1000
+export const QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC = 300
+export const QUOTA_EXHAUSTED_MIN_COOLDOWN_MS = QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC * 1000
+export const TARGETED_QUOTA_PAUSE_MIN_SEC = QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC
+export const TARGETED_QUOTA_PAUSE_MIN_MS = QUOTA_EXHAUSTED_MIN_COOLDOWN_MS
+const TARGETED_QUOTA_PAUSE_MAX_MS = 24 * 60 * 60 * 1000
+const RETRY_WAIT_MS_RE = /\b(?:retry\s+requires|provider\s+requested)\s+(\d{1,9})\s*ms\s+wait\b/i
+const RETRY_AFTER_MS_KV_RE = /\bretry-after-ms\s*=\s*(\d{1,9})\b/i
+const RETRY_EXCEEDS_MAX_DELAY_RE = /exceeds\s+retry\.maxDelayMs/i
+const RESOURCE_EXHAUSTED_CHECK_QUOTA_RE = /resource\s+has\s+been\s+exhausted\s*\(\s*e\.g\.\s*check\s+quota\s*\)/i
+const REPEATED_REQUEST_429_RE = /the\s+upstream\s+keeps\s+rejecting\s+this\s+exact\s+request\s+with\s+429/i
+const RESOURCE_EXHAUSTED_MARKER_RE = /\bresource_exhausted\b|\bgemini_quota_exhausted\b/i
 const UPSTREAM_NO_CAPACITY_RE = /\bno capacity available\b|\bmodel_capacity_exhausted\b/i
 
 function validHttpStatus(value) {
@@ -155,13 +164,73 @@ function validHttpStatus(value) {
 
 function parseFailureRetryAfterMs(failure) {
   if (Number.isFinite(failure?.retryAfterMs) && failure.retryAfterMs > 0) {
-    return Math.round(failure.retryAfterMs)
+    return Math.min(TARGETED_QUOTA_PAUSE_MAX_MS, Math.round(failure.retryAfterMs))
   }
   const sec = Number(failure?.retryAfter)
   if (Number.isFinite(sec) && sec > 0) {
-    return Math.round(sec * 1000)
+    return Math.min(TARGETED_QUOTA_PAUSE_MAX_MS, Math.round(sec * 1000))
+  }
+  const msg = String(failure?.message || '')
+  if (msg) {
+    const match = RETRY_WAIT_MS_RE.exec(msg) || RETRY_AFTER_MS_KV_RE.exec(msg)
+    if (match) {
+      const parsed = Number(match[1])
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return Math.min(TARGETED_QUOTA_PAUSE_MAX_MS, Math.round(parsed))
+      }
+    }
   }
   return null
+}
+
+/**
+ * Match Google's long-wait / repeated-rejection / account-level 429 quota exhaustion:
+ * - `Google API error (429): ... Resource has been exhausted (e.g. check quota) ... RESOURCE_EXHAUSTED / gemini_quota_exhausted`
+ * - `Retry failed after ... (Retry requires|Provider requested) <N>ms wait, exceeds retry.maxDelayMs (...)`
+ * - `The upstream keeps rejecting this exact request with 429`
+ * Excludes local errors and content rejections.
+ */
+export function isTargetedGeminiQuotaPauseFailure(failure, attemptUpstreamStatus = failure?.upstreamStatus) {
+  if (!failure || typeof failure !== 'object') return false
+  const code = String(failure.code || '')
+  if (code === 'gemini_content_rejected' || failure.contentRejected === true) return false
+  const status = validHttpStatus(attemptUpstreamStatus ?? failure.upstreamStatus ?? failure.status)
+  if (isLocalGeminiFailure(failure, code, status)) return false
+  const msg = String(failure.message || '')
+  const upstreamReason = String(failure.upstreamReason || '')
+    .trim()
+    .toLowerCase()
+  const hasQuotaSignal =
+    code === 'gemini_quota_exhausted' ||
+    status === 429 ||
+    upstreamReason === 'gemini_quota_exhausted' ||
+    /\bcode\s*429\b|\(429\)/i.test(msg)
+  if (!hasQuotaSignal) return false
+  if (
+    RESOURCE_EXHAUSTED_CHECK_QUOTA_RE.test(msg) &&
+    (RESOURCE_EXHAUSTED_MARKER_RE.test(msg) ||
+      code === 'gemini_quota_exhausted' ||
+      upstreamReason === 'gemini_quota_exhausted')
+  ) {
+    return true
+  }
+  if ((RETRY_WAIT_MS_RE.test(msg) || RETRY_AFTER_MS_KV_RE.test(msg)) && RETRY_EXCEEDS_MAX_DELAY_RE.test(msg)) {
+    return true
+  }
+  if (
+    REPEATED_REQUEST_429_RE.test(msg) &&
+    (RESOURCE_EXHAUSTED_MARKER_RE.test(msg) ||
+      code === 'gemini_quota_exhausted' ||
+      upstreamReason === 'gemini_quota_exhausted' ||
+      status === 429)
+  ) {
+    return true
+  }
+  return false
+}
+
+export function resolveTargetedGeminiQuotaPauseMs(_failure) {
+  return QUOTA_EXHAUSTED_MIN_COOLDOWN_MS
 }
 
 /**
@@ -499,19 +568,25 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
   }
 
   // 10. Quota / rate limit (429 / gemini_quota_exhausted):
-  //     Place the whole Google account into node-level cooldown for at least 60s
-  //     (preserving any longer upstream Retry-After) via Rust `quota_exhausted`.
+  //     Never force-disconnect (unschedule) accounts on 429; instead place the account into a
+  //     fixed 5-minute cooldown (refusing new requests during cooldown), break session stickiness,
+  //     reset inbound request features, and reroute to another available account.
   if (code === 'gemini_quota_exhausted' || upstreamStatus === 429) {
+    const targeted = isTargetedGeminiQuotaPauseFailure(failure, upstreamStatus)
     const accountWide = isAccountWideGeminiQuota(failure)
-    const cooldownMs = Math.max(QUOTA_EXHAUSTED_MIN_COOLDOWN_MS, retryAfterMs ?? 0)
+    const cooldownMs = QUOTA_EXHAUSTED_MIN_COOLDOWN_MS
     return {
       scope: 'account',
       action: 'continue-and-cooldown',
-      reason: accountWide ? 'account_quota_exhausted' : 'rate_limited',
+      reason: targeted ? 'quota_exhausted_cooldown' : accountWide ? 'account_quota_exhausted' : 'rate_limited',
       cooldownUntil: now + cooldownMs,
       retrySameAccount: false,
       circuit: false,
       schedulerErrorClass: 'quota_exhausted',
+      pauseScheduling: false,
+      cooldownMs,
+      breakSessionStickiness: true,
+      resetInboundFeatures: true,
     }
   }
 
@@ -760,11 +835,11 @@ export function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy 
   const parsedRetryAfterSec = retryAfterMs != null ? Math.max(1, Math.ceil(retryAfterMs / 1000)) : null
   // For transient slot_busy (2s) and fast-failed upstream 503/529 capacity blips (5s), emit a
   // bounded retry_after_sec when upstream omitted Retry-After. For 429 / gemini_quota_exhausted
-  // (`quota_exhausted`), enforce a 60s minimum floor so kin-scheduler puts the entire Google
-  // account into visible node cooldown for at least 60s while preserving longer upstream hints.
+  // (`quota_exhausted`), enforce a fixed 5-minute (300s) node cooldown so kin-scheduler stops
+  // sending new requests to the account during cooldown without disconnecting/unscheduling it.
   const retryAfterSec =
     errorClass === 'quota_exhausted'
-      ? Math.max(QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC, parsedRetryAfterSec ?? 0)
+      ? QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC
       : parsedRetryAfterSec != null
         ? parsedRetryAfterSec
         : effectivePolicy?.reason === 'slot_busy'
