@@ -551,6 +551,7 @@ function CreateUserDialog({
     >
       <DialogContent className='max-h-[90svh] overflow-y-auto'>
         <form
+          autoComplete='off'
           className='space-y-4'
           onSubmit={(e) => {
             e.preventDefault()
@@ -689,6 +690,7 @@ function EditUserForm({
 
   return (
     <form
+      autoComplete='off'
       className='space-y-4'
       onSubmit={(e) => {
         e.preventDefault()
@@ -804,6 +806,7 @@ function PasswordForm({
 
   return (
     <form
+      autoComplete='off'
       className='space-y-4'
       onSubmit={(e) => {
         e.preventDefault()

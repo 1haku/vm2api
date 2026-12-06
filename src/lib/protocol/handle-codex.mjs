@@ -5,7 +5,7 @@
 import { codexViewOfResponsesHistory } from './responses-replay.mjs'
 import crypto from 'node:crypto'
 import path from 'node:path'
-import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
+import { maxAccountsPerRequest, resolveStreamIdleTimeoutMs } from '../core/config.mjs'
 import { upstreamRiskClientError } from './intercept-gate.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 import { isClientStream, fromClaudeToOpenAIChat, fromClaudeToOpenAICompletions } from './convert.mjs'
@@ -253,15 +253,18 @@ function firstUserIdentityFromCodex(body = {}) {
   return extractFirstUserIdentity(body?.messages) || String(body?.prompt || '')
 }
 
-/** Codex failover shares the Claude pool's attempt budget. */
+/** Codex failover shares the Claude pool's attempt budget and Web SSOT account cap. */
 export function codexFailoverBudget(routing = {}) {
   const failover = routing?.failover || {}
   const attempts = Number(failover.max_total_attempts)
   const switches = Number(failover.max_account_switches)
   const sameRetries = Number(failover.max_same_account_retries)
+  const maxAccounts = maxAccountsPerRequest(failover)
+  const rawSwitches = Number.isFinite(switches) && switches >= 0 ? Math.min(63, Math.floor(switches)) : 3
   return {
+    maxAccounts,
     maxAttempts: Number.isFinite(attempts) && attempts > 0 ? Math.min(64, Math.floor(attempts)) : 12,
-    maxSwitches: Number.isFinite(switches) && switches >= 0 ? Math.min(63, Math.floor(switches)) : 3,
+    maxSwitches: Math.min(rawSwitches, Math.max(0, maxAccounts - 1)),
     maxSameAccountRetries: Number.isFinite(sameRetries) && sameRetries >= 0 ? Math.min(16, Math.floor(sameRetries)) : 3,
   }
 }
@@ -504,14 +507,21 @@ function parseRetryAfterSec(headers) {
   return Number.isFinite(retryHdr) && retryHdr > 0 ? Math.max(1, Math.ceil(retryHdr)) : undefined
 }
 
-function persistCodexSlotFailure(projectRoot, vmId, result, cls, rt = null) {
+function persistCodexSlotFailure(
+  projectRoot,
+  vmId,
+  result,
+  cls,
+  rt = null,
+  { lifecycleTracker = null, deadSlotReapConfig = null } = {},
+) {
   if (!projectRoot || !vmId || !cls) return
   const status = Number(result?.status) || 0
   const desc = result?.body?.error?.message || result?.body?.error?.code || result?.error || null
   if (cls.grantDead) {
     try {
       persistCodexCredentialState(projectRoot, vmId, { error: 'oauth_revoked' })
-      markCodexGrantDead(projectRoot, vmId, { description: desc, status })
+      markCodexGrantDead(projectRoot, vmId, { description: desc, status }, { lifecycleTracker, deadSlotReapConfig })
       rt?.enqueueTelemetry?.([
         {
           node_key: formatNodeKey('codex_vm', vmId),
@@ -524,10 +534,16 @@ function persistCodexSlotFailure(projectRoot, vmId, result, cls, rt = null) {
   }
   if (cls.organizationDisabled) {
     try {
-      markUnschedulable(projectRoot, vmId, 'organization_disabled', {
-        message: desc ? String(desc).slice(0, 300) : null,
-        upstream: status || null,
-      })
+      markUnschedulable(
+        projectRoot,
+        vmId,
+        'organization_disabled',
+        {
+          message: desc ? String(desc).slice(0, 300) : null,
+          upstream: status || null,
+        },
+        { lifecycleTracker, deadSlotReapConfig, actor: 'system' },
+      )
       rt?.enqueueTelemetry?.([
         {
           node_key: formatNodeKey('codex_vm', vmId),
@@ -1945,7 +1961,10 @@ export async function handleCodexProtocol({
 
       const failureCls = policyRefusal ? null : classifyCodexFailure(result)
       if (failureCls?.grantDead || failureCls?.organizationDisabled) {
-        persistCodexSlotFailure(projectRoot, vm.id, result, failureCls, rt)
+        persistCodexSlotFailure(projectRoot, vm.id, result, failureCls, rt, {
+          lifecycleTracker: effectiveLifecycleTracker,
+          deadSlotReapConfig: routing?.dead_slot_reap,
+        })
       }
 
       if (policyRefusal) {

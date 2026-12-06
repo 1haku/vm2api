@@ -138,6 +138,7 @@ describe('pages each role can open', () => {
       '/',
       '/account',
       '/cluster',
+      '/lifecycles',
       '/logs',
       '/overview',
       '/statistics',

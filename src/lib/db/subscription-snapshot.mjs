@@ -142,6 +142,16 @@ export function subscriptionSnapshot(db) {
       }))
     : []
   state.refusal_evidence_logs = { count: refusalEvidence.length, hash: digest(refusalEvidence) }
+  const lifecycles = exists(db, 'credential_lifecycles')
+    ? db.prepare('SELECT * FROM credential_lifecycles').all().map((row) => ({
+        ...row,
+        owner_user_id: row.owner_user_id ?? null,
+        load_source: row.load_source ?? null,
+        end_detail: row.end_detail ?? null,
+        actor: row.actor ?? null,
+      }))
+    : []
+  state.credential_lifecycles = { count: lifecycles.length, hash: digest(lifecycles) }
   for (const table of [
     'refusal_guards',
     'refusal_device_blocks',
@@ -157,6 +167,7 @@ export function subscriptionSnapshot(db) {
     'cluster_node_direct_links',
     'request_attempts',
     'evidence_files',
+    'credential_lifecycle_events',
   ]) {
     const rows = exists(db, table) ? db.prepare(`SELECT * FROM ${table}`).all() : []
     const normalized =

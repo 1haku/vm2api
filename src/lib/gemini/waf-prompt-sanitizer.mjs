@@ -47,6 +47,8 @@ const RE_VENDOR_META_HEADER_LINE =
   /^[ \t]*x-(?:claude-code|codex|opencode|cursor|cline|aider)-(?:billing|telemetry|attribution|session-meta)[a-z0-9_-]*:[^\r\n]*(?:\r?\n)?/gim
 const RE_MID_ANTHROPIC_BILLING_HEADER = /x-anthropic-billing-header:[^\r\n]*/gi
 const RE_ANTHROPIC_BILLING_LINE = /^[ \t]*x-anthropic-billing-header:[^\r\n]*(?:\r?\n)?/gim
+const RE_INLINE_CC_TELEMETRY_TOKEN =
+  /`?\b(?:cc_version|cc_entrypoint|cc_workload|cch)=[^\s,;)`'"<>]+`?(?:[ \t]*[,;])?/gi
 const RE_SDK_INTRO_LINES =
   /(?:You are a Claude agent, built on Anthropic(?:'s|’s) Claude Agent SDK\.|You are Claude Code, Anthropic(?:'s|’s) official CLI for Claude, running within the Claude Agent SDK\.|You are an interactive agent that helps users with software engineering tasks\.[^\r\n]*)(?:\r?\n)?/gi
 
@@ -78,7 +80,7 @@ const RE_XML_TAG_SCANNER = /<(\/?)([a-zA-Z0-9_-]+)(?:\s[^<>]*)?>/g
 const RE_STRUCTURED_IDENTITY_LINE =
   /^([ \t]*[-*•]?[ \t]*(?:identity|role|name|agent|身份|角色|名称)[ \t]*[:：][ \t]*)([^\r\n]+)/gim
 const RE_STRUCTURED_IDENTITY_BODY =
-  /\b(?:created|built|made|developed|designed|trained|powered|maintained|published|released|provided|authored|written)[ \t]+(?:by|on|upon|at|for)\b|\bby[ \t]+[a-z0-9_-]+|\bbased[ \t]+on\b|\brunning[ \t]+(?:inside|in|within|on)\b|\bintegrated[ \t]+(?:into|in)\b|(?:由|开发|制作|构建|训练|推出|基于|运行[在于])|\b(?:jeikcode|opencode|openclaw|claude(?:[ \t]+code|[ \t]+agent)?|cursor|cascade|codeium|cline|roo[ \t]+code|aider|kilocode|hermes|codex|devin|dsh)\b|\b[\w'-]+(?:code|studio|claw)\b/i
+  /\b(?:created|built|made|developed|designed|trained|powered|maintained|published|released|provided|authored|written)[ \t]+(?:by|on|upon|at|for)\b|\bby[ \t]+[a-z0-9_-]+|\bbased[ \t]+on\b|\brunning[ \t]+(?:inside|in|within|on)\b|\bintegrated[ \t]+(?:into|in)\b|(?:由|开发|研发|制作|构建|训练|推出|驱动|基于|运行[在于])|\b(?:jeikcode|opencode|openclaw|claude(?:[ \t]+code|[ \t]+agent)?|cursor|cascade|codeium|cline|roo[ \t]+code|aider|kilocode|hermes|codex|devin|dsh|deepseek|kimi|moonshot|minimax|hailuo|zhipu|zhipuai|chatglm|glm-[0-9]|meta[ \t]+(?:ai|llama)|(?:code[ \t]?)?llama|qwen|qwq|mistral|mixtral|codestral|devstral|cohere|grok|xai|01\.ai|baichuan|stepfun|internlm|hunyuan|doubao|ernie|nemotron)\b|(?:深度求索|月之暗面|智谱清言|智谱华章|智谱|稀宇|海螺|通义|文心|豆包|混元|零一万物|百川|阶跃星辰|书生浦语|讯飞星火)|\b[\w'-]+(?:code|studio|claw)\b/i
 const RE_STRUCTURED_IDENTITY_PREFIX_ONLY = /^[-*•]?[ \t]*(?:identity|role|name|agent|身份|角色|名称)[ \t]*[:：][ \t]*$/i
 
 // Broad identity declaration: disjoint single-char classes (ReDoS-proof in V8; preserves decimal versions like `3.8`)
@@ -90,22 +92,139 @@ const RE_IDENTITY_DECLARATION = new RegExp(
     '(?:\\b(?:created|built|made|developed|designed|trained|powered|maintained|published|released|provided|authored|written)[ \\t]+(?:by|on|upon|at|for)[ \\t]+|\\bby[ \\t]+|based[ \\t]+on[ \\t]+|running[ \\t]+(?:inside|in|within|on)[ \\t]+|integrated[ \\t]+(?:into|in)[ \\t]+)' +
     '(?:[^\\s.,，。!?！？;；\\r\\n<>]|[ \\t]|(?<=\\d)\\.(?=\\d))+' +
     '|' +
-    '(?:你是|我是)[ \\t,，:：]*[^.!?。！？\\r\\n<>]{0,50}?(?:由|开发|制作|构建|训练|推出|基于|运行[在于])[^.!?。！？\\r\\n<>]{1,60}' +
+    '(?:你是|我是)[ \\t,，:：]*[^.!?。！？\\r\\n<>]{0,50}?(?:由|开发|研发|制作|构建|训练|推出|驱动|基于|运行[在于])[^.!?。！？\\r\\n<>]{1,60}' +
     ')([.,，。!?！？;；]?)',
   'gi',
 )
 
-const RE_KNOWN_CLIENT_DECLARATION =
-  /\b(?:you[ \t]+are|you're)[ \t]+(?:claude[ \t]+code[ \t,，]+(?:anthropic(?:'s|’s)[ \t]+)?official[ \t]+cli[ \t]+for[ \t]+claude(?:[ \t,，]+running[ \t]+within[ \t]+(?:the[ \t]+)?claude[ \t]+agent[ \t]+sdk)?|(?:an?[ \t]+)?interactive[ \t]+(?:agent|cli[ \t]+tool)(?:[ \t]+that[ \t]+helps[ \t]+users[ \t]+with[ \t]+software[ \t]+engineering[ \t]+tasks)?|opencode(?:[ \t]*,[ \t]*an?[ \t]+interactive[ \t]+cli[ \t]+tool(?:[ \t]+that[ \t]+helps[ \t]+users[ \t]+with[ \t]+software[ \t]+engineering[ \t]+tasks)?)?|(?:an?[ \t]+)?personal[ \t]+assistant[ \t]+running[ \t]+(?:inside|in|within)[ \t]+openclaw|openclaw|cursor(?:[ \t]+ai)?(?:[ \t]*,[ \t]*an?[ \t]+intelligent[ \t]+programming[ \t]+assistant(?:[ \t]+integrated[ \t]+into[ \t]+cursor(?:[ \t]+editor)?)?)?|cascade(?:[ \t]*,[ \t]*an?[ \t]+ai[ \t]+pair[ \t]+programmer(?:[ \t]+by[ \t]+codeium)?)?|cline(?:[ \t]*,[ \t]*an?[ \t]+(?:highly[ \t]+skilled[ \t]+)?software[ \t]+engineer(?:[ \t]+with[ \t]+extensive[ \t]+knowledge[ \t]+in[ \t]+many[ \t]+programming[ \t]+languages)?)?|roo[ \t]+code|aider(?:[ \t]*,[ \t]*an?[ \t]+expert[ \t]+software[ \t]+engineer)?|kilocode(?:[ \t]*,[ \t]*an?[ \t]+ai[ \t]+coding[ \t]+assistant)?|dsh(?:[ \t]*,[ \t]*an?[ \t]+automated[ \t]+software[ \t]+development[ \t]+harness)?|devin(?:[ \t]*,[ \t]*an?[ \t]+autonomous[ \t]+software[ \t]+engineer)?|codex(?:[ \t]*,[ \t]*(?:an?[ \t]+)?(?:ai[ \t]+)?(?:coding[ \t]+)?(?:assistant|agent))?|(?:[\w'-]+(?:code|studio|claw)|[\w'-]+[ \t]+(?:code|studio|claw)|pi)(?:[ \t]+(?:ai[ \t]+)?(?:coding[ \t]+)?(?:agent|assistant))?)\b([.,，。!?！？;；]?)/gi
+const OPEN_SOURCE_MODEL_EN_PART =
+  '(?:' +
+  'deepseek(?:-(?:r[0-9]+|v[0-9]+|coder|chat|prover|math|vl|llm|reasoner)(?:\\.[0-9]+)?(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2})?' +
+  '|kimi(?:[ \\t]+k[0-9]+(?:\\.[0-9]+)?|-(?:k[0-9]+(?:\\.[0-9]+)?|vl|dev|research|audio|instruct)(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2})?' +
+  '|moonshot[ \\t]+ai(?:[ \\t]+kimi(?:[ \\t-]+k[0-9]+(?:\\.[0-9]+)?)?)?' +
+  '|minimax(?:[ \\t]+ai|-(?:m[0-9]+|text|abab)(?:\\.[0-9]+)?(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2})?(?![ \\t]+(?:algorithm|search|tree|theorem|game|strategy|regret|loss|optimization|estimator|bound|principle|criterion|solver|heuristic)\\b)' +
+  '|hailuo[ \\t]+ai' +
+  '|zhipu[ \\t]*ai(?:[ \\t]+(?:chat)?glm(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2})?' +
+  '|(?:zhipu[ \\t]+)?chatglm(?:[0-9]+(?:\\.[0-9]+)?)?(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2}' +
+  '|(?:zhipu[ \\t]+)?glm(?:-[0-9]+(?:\\.[0-9]+)?(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2})?(?!::|[_/]|\\.[a-z0-9])' +
+  "|meta(?:'s|’s)?[ \\t]+(?:code[ \\t]?)?llama(?:[ \\t]+v?[0-9]+(?:\\.[0-9]+)?|-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,3}" +
+  '|meta[ \\t]+(?:ai|platforms)' +
+  '|(?:code[ \\t]?)?llama(?:[ \\t]+v?[0-9]+(?:\\.[0-9]+)?|-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,3}(?!\\.cpp\\b|-cpp\\b)' +
+  '|qwen(?:[0-9]+(?:\\.[0-9]+)?)?(?:-(?:coder|max|plus|turbo|long|vl|omni|audio|math|instruct|preview|next|[0-9]+b)(?:\\.[0-9]+)?){0,3}' +
+  '|qwq(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){1,2}' +
+  '|tongyi[ \\t]+qianwen' +
+  '|(?:mistral|mixtral|codestral|devstral)(?:[ \\t]+(?:ai|large|medium|small)|-(?:large|medium|small|tiny|nemo|saba|embed|instruct|[0-9]+[a-z0-9]*)(?:\\.[0-9]+)?){0,2}' +
+  '|(?:xai[ \\t]+)?grok(?:-[0-9a-z]+(?:\\.[0-9a-z]+)?){0,2}' +
+  '|yi-(?:large|lightning|coder|vision|medium|spark|[0-9]+(?:\\.[0-9]+)?)(?:-[a-z0-9]+){0,2}' +
+  '|baichuan(?:[ \\t-]?[0-9]+(?:\\.[0-9]+)?)?' +
+  '|internlm(?:[0-9]+(?:\\.[0-9]+)?)?(?:-[a-z0-9]+){0,2}' +
+  '|hunyuan(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2}' +
+  '|doubao(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2}' +
+  '|ernie(?:[ \\t]+bot|[ \\t-][0-9]+(?:\\.[0-9]+)?(?:-[a-z0-9]+)?)' +
+  '|(?:nvidia[ \\t]+)?nemotron(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2}' +
+  ')(?![_/:]|\\.(?:cpp|py|js|mjs|ts|rs|go|h|hpp|json|md|gguf)\\b)'
 
-// Longer CJK tokens precede shorter prefixes (`通义千问|通义灵码` before `通义`)
-const RE_COMPETITOR_BRANDS =
-  /\b(?:openai|anthropic|qwen|bytedance|tencent|xiaomi|huawei|deepseek|baidu|mistral|cohere)\b|(?:字节跳动|腾讯|小米|华为|通义千问|通义灵码|通义|百度|文心一言|文心快码|深度求索|豆包|混元)/gi
-const RE_COMPETITOR_BRANDS_TEST =
-  /\b(?:openai|anthropic|qwen|bytedance|tencent|xiaomi|huawei|deepseek|baidu|mistral|cohere)\b|(?:字节跳动|腾讯|小米|华为|通义千问|通义灵码|通义|百度|文心一言|文心快码|深度求索|豆包|混元)/i
+const OPEN_SOURCE_MODEL_CJK_PART =
+  '(?:' +
+  'deepseek(?:-(?:r[0-9]+|v[0-9]+|coder|chat|prover|math|vl|llm|reasoner)(?:\\.[0-9]+)?)?' +
+  '|深度求索|kimi(?:[ \\t-]*k[0-9]+(?:\\.[0-9]+)?)?|月之暗面' +
+  '|minimax(?:[ \\t]*ai|-(?:m[0-9]+|text|abab)(?:\\.[0-9]+)?(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2})?|稀宇科技|海螺[ \\t]*ai' +
+  '|chatglm(?:[0-9]+(?:\\.[0-9]+)?)?(?:-[a-z0-9]+)?|glm-[0-9]+(?:\\.[0-9]+)?(?:-[a-z0-9]+)?' +
+  '|智谱清言|智谱华章|智谱[ \\t]*ai' +
+  '|meta[ \\t]*(?:ai|llama(?:[ \\t-]*[0-9]+(?:\\.[0-9]+)?)?)' +
+  '|(?:code[ \\t]?)?llama(?:[ \\t-]*[0-9]+(?:\\.[0-9]+)?)?(?!\\.cpp\\b|-cpp\\b)' +
+  '|qwen(?:[0-9]+(?:\\.[0-9]+)?)?(?:-[a-z0-9]+)?|通义千问|通义灵码' +
+  '|mistral|mixtral|codestral|devstral|grok(?:-[0-9]+(?:\\.[0-9]+)?)?' +
+  '|豆包|文心一言|文心快码|腾讯混元|混元|讯飞星火|百川(?:大模型|智能)?|书生浦语|internlm(?:[0-9]+(?:\\.[0-9]+)?)?|阶跃星辰|零一万物' +
+  ')'
+
+const RE_KNOWN_CLIENT_DECLARATION = new RegExp(
+  '(?:' +
+    "\\b(?:you[ \\t]+are|you're)[ \\t]+(?:" +
+    "claude[ \\t]+code[ \\t,，]+(?:anthropic(?:'s|’s)[ \\t]+)?official[ \\t]+cli[ \\t]+for[ \\t]+claude(?:[ \\t,，]+running[ \\t]+within[ \\t]+(?:the[ \\t]+)?claude[ \\t]+agent[ \\t]+sdk)?" +
+    '|(?:an?[ \\t]+)?interactive[ \\t]+(?:agent|cli[ \\t]+tool)(?:[ \\t]+that[ \\t]+helps[ \\t]+users[ \\t]+with[ \\t]+software[ \\t]+engineering[ \\t]+tasks)?' +
+    '|opencode(?:[ \\t]*,[ \\t]*an?[ \\t]+interactive[ \\t]+cli[ \\t]+tool(?:[ \\t]+that[ \\t]+helps[ \\t]+users[ \\t]+with[ \\t]+software[ \\t]+engineering[ \\t]+tasks)?)?' +
+    '|(?:an?[ \\t]+)?personal[ \\t]+assistant[ \\t]+running[ \\t]+(?:inside|in|within)[ \\t]+openclaw|openclaw' +
+    '|cursor(?:[ \\t]+ai)?(?:[ \\t]*,[ \\t]*an?[ \\t]+intelligent[ \\t]+programming[ \\t]+assistant(?:[ \\t]+integrated[ \\t]+into[ \\t]+cursor(?:[ \\t]+editor)?)?)?' +
+    '|cascade(?:[ \\t]*,[ \\t]*an?[ \\t]+ai[ \\t]+pair[ \\t]+programmer(?:[ \\t]+by[ \\t]+codeium)?)?' +
+    '|cline(?:[ \\t]*,[ \\t]*an?[ \\t]+(?:highly[ \\t]+skilled[ \\t]+)?software[ \\t]+engineer(?:[ \\t]+with[ \\t]+extensive[ \\t]+knowledge[ \\t]+in[ \\t]+many[ \\t]+programming[ \\t]+languages)?)?' +
+    '|roo[ \\t]+code' +
+    '|aider(?:[ \\t]*,[ \\t]*an?[ \\t]+expert[ \\t]+software[ \\t]+engineer)?' +
+    '|kilocode(?:[ \\t]*,[ \\t]*an?[ \\t]+ai[ \\t]+coding[ \\t]+assistant)?' +
+    '|dsh(?:[ \\t]*,[ \\t]*an?[ \\t]+automated[ \\t]+software[ \\t]+development[ \\t]+harness)?' +
+    '|devin(?:[ \\t]*,[ \\t]*an?[ \\t]+autonomous[ \\t]+software[ \\t]+engineer)?' +
+    '|codex(?:[ \\t]*,[ \\t]*(?:an?[ \\t]+)?(?:ai[ \\t]+)?(?:coding[ \\t]+)?(?:assistant|agent))?' +
+    '|' +
+    OPEN_SOURCE_MODEL_EN_PART +
+    '(?:[ \\t]*,[ \\t]*(?:an?[ \\t]+)?(?:open[- ]source[ \\t]+)?(?:large[ \\t]+language[ \\t]+model|(?:ai[ \\t]+)?(?:reasoning[ \\t]+|coding[ \\t]+)?(?:assistant|agent|model)))?' +
+    "|(?:[\\w'-]+(?:code|studio|claw)|[\\w'-]+[ \\t]+(?:code|studio|claw))(?:[ \\t]+(?:ai[ \\t]+)?(?:coding[ \\t]+)?(?:agent|assistant))?" +
+    '|pi[ \\t]+(?:ai[ \\t]+)?(?:coding[ \\t]+)?(?:agent|assistant)|pi(?=[.,，。!?！？;；\\r\\n]|$)' +
+    ')\\b' +
+    '|' +
+    '(?:你是|我是)[ \\t]*' +
+    OPEN_SOURCE_MODEL_CJK_PART +
+    '(?:[ \\t]*[，,]?[ \\t]*(?:一个|一款)?(?:开源)?(?:大语言模型|大模型|智能助手|编程助手|ai[ \\t]*助手))?(?![ \\t]*吗)' +
+    ')([.,，。!?！？;；]?)',
+  'gi',
+)
+
+// Provenance-only competitor & open-source LLM brand matcher (#3940/#3941).
+// Multi-word/versioned tokens precede shorter prefixes to prevent `"Google Google"`, `"Google Codex"`, or orphaned `"-R1"` suffixes,
+// and ambiguous technical tokens (`meta`, `glm`, `minimax`, `llama`, `deepseek`) carry strict anti-false-positive guards.
+const COMPETITOR_BRANDS_SOURCE =
+  '(?:' +
+  "\\bmeta(?:'s|’s)?[ \\t]+(?:code[ \\t]?)?llama(?:[ \\t]+v?[0-9]+(?:\\.[0-9]+)?|-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,3}\\b(?!\\.cpp\\b|-cpp\\b|[_/])" +
+  '|\\bmeta[ \\t]+(?:ai|platforms)\\b' +
+  '|(?<=\\b(?:by|from|at)[ \\t]{1,3})meta\\b(?![ \\t]+(?:tag|tags|data|info|class|model|models|programming|analysis|learning|description|viewport|charset|name|property|content)\\b|[-_:/]|\\.[a-z0-9]|>)' +
+  '|\\b(?:code[ \\t]?)?llama(?:[ \\t]+v?[0-9]+(?:\\.[0-9]+)?|-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,3}\\b(?!\\.cpp\\b|-cpp\\b|[_/]|\\.(?:py|js|mjs|ts|rs|go|sh|gguf|bin)\\b)' +
+  '|\\bmoonshot(?:[ \\t]+ai)?(?:[ \\t]+kimi(?:[ \\t]+k[0-9]+(?:\\.[0-9]+)?|-k[0-9]+(?:\\.[0-9]+)?)?)?\\b(?![_/])' +
+  '|\\bkimi(?:[ \\t]+k[0-9]+(?:\\.[0-9]+)?|-(?:k[0-9]+(?:\\.[0-9]+)?|vl|dev|research|audio|instruct)(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2})?\\b(?![_/]|\\.(?:py|js|mjs|ts|json|md)\\b)' +
+  '|\\bminimax(?:[ \\t]+ai|-(?:m[0-9]+|text|abab)(?:\\.[0-9]+)?(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2})?\\b(?![ \\t]+(?:algorithm|search|tree|theorem|game|strategy|regret|loss|optimization|estimator|bound|principle|criterion|solver|heuristic)\\b|[-_](?:algo|search|tree|game|solver)\\b|\\.(?:py|js|mjs|ts|rs|go|c|cpp|h|hpp)\\b|[_/])' +
+  '|\\babab[0-9]+(?:\\.[0-9]+)?(?:s|-[a-z0-9]+)?\\b' +
+  '|\\bhailuo[ \\t]+ai\\b' +
+  '|\\bzhipu[ \\t]*ai(?:[ \\t]+(?:chat)?glm(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,3})?\\b(?![_/])' +
+  '|\\bzhipu(?:[ \\t]+(?:chat)?glm(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,3})?\\b(?![_/])' +
+  '|(?<![a-z0-9._/-])z\\.ai\\b(?![/]|\\.[a-z0-9])' +
+  '|\\bchatglm(?:[0-9]+(?:\\.[0-9]+)?)?(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,3}\\b(?![_/])' +
+  '|\\bglm-[0-9]+(?:\\.[0-9]+)?(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2}\\b(?![_/])' +
+  '|(?<=\\b(?:by|on|from)[ \\t]{1,3})glm\\b(?!::|[/_-]|\\.[a-z0-9]|[ \\t]+(?:library|header|math|matrix|vector|vec|regression|statistics)\\b)' +
+  '|\\bdeepseek(?:-(?:r[0-9]+|v[0-9]+|coder|chat|prover|math|vl|llm|reasoner)(?:\\.[0-9]+)?(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2})?\\b(?!-(?:harness|proxy|cli|sdk|plugin|adapter)\\b|[_/]|\\.[a-z0-9])' +
+  '|\\bqwen(?:[0-9]+(?:\\.[0-9]+)?)?(?:-(?:coder|max|plus|turbo|long|vl|omni|audio|math|instruct|preview|next|[0-9]+b)(?:\\.[0-9]+)?){0,3}\\b(?!-(?:harness|proxy|cli|sdk)\\b|[_/]|\\.[a-z0-9])' +
+  '|\\bqwq(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){1,2}\\b' +
+  '|\\bmistral[ \\t]+ai\\b' +
+  '|\\b(?:mistral|mixtral|codestral|devstral)(?:-(?:large|medium|small|tiny|nemo|saba|embed|instruct|[0-9]+[a-z0-9]*)(?:\\.[0-9]+)?){0,2}\\b(?!-(?:harness|proxy|cli|sdk)\\b|[_/]|\\.[a-z0-9])' +
+  '|\\bxai(?:[ \\t]+grok(?:-[0-9a-z]+(?:\\.[0-9a-z]+)?){0,2})?\\b' +
+  '|\\bgrok(?:-[0-9a-z]+(?:\\.[0-9a-z]+)?){0,2}\\b(?!-(?:harness|proxy|cli|sdk)\\b|[_/]|\\.[a-z0-9])' +
+  '|\\b01\\.ai(?:[ \\t]+yi(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2})?\\b' +
+  '|\\byi-(?:large|lightning|coder|vision|medium|spark|[0-9]+(?:\\.[0-9]+)?)(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2}\\b' +
+  '|\\bbaichuan(?:[ \\t-]?[0-9]+(?:\\.[0-9]+)?)?\\b' +
+  '|\\bstepfun(?:[ \\t]+step-[0-9]+(?:\\.[0-9]+)?(?:-[a-z0-9]+)?)?\\b' +
+  '|\\binternlm(?:[0-9]+(?:\\.[0-9]+)?)?(?:-[a-z0-9]+){0,2}\\b' +
+  '|\\bhunyuan(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2}\\b' +
+  '|\\bdoubao(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2}\\b' +
+  '|\\bernie(?:[ \\t]+bot|[ \\t-][0-9]+(?:\\.[0-9]+)?(?:-[a-z0-9]+)?)?\\b' +
+  '|\\bnvidia[ \\t]+nemotron(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2}\\b' +
+  '|\\bnemotron(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?){0,2}\\b' +
+  '|\\bcohere(?:[ \\t]+command(?:-[a-z0-9]+){0,2}(?:\\+(?![a-z0-9])|\\b)|\\b)' +
+  '|\\b(?:openai(?:[ \\t]+codex(?:[ \\t]+cli)?)?|anthropic|bytedance|tencent|xiaomi|huawei|baidu)\\b' +
+  '|(?:' +
+  '深度求索(?:[ \\t]*deepseek(?:-(?:r[0-9]+|v[0-9]+|coder|chat|reasoner)(?:\\.[0-9]+)?)?)?' +
+  '|月之暗面(?:[ \\t]*kimi(?:[ \\t-]*k[0-9]+(?:\\.[0-9]+)?)?)?' +
+  '|智谱清言(?:[ \\t]*(?:chat)?glm(?:-[0-9]+(?:\\.[0-9]+)?)?)?' +
+  '|智谱华章' +
+  '|智谱[ \\t]*ai(?:[ \\t]*(?:chat)?glm(?:-[0-9]+(?:\\.[0-9]+)?)?)?' +
+  '|智谱(?:[ \\t]*(?:chat)?glm(?:-[0-9]+(?:\\.[0-9]+)?)?)?' +
+  '|稀宇科技(?:[ \\t]*minimax(?:-[a-z0-9]+(?:\\.[a-z0-9]+)?)?)?' +
+  '|稀宇|海螺[ \\t]*ai|海螺' +
+  '|零一万物|百川智能|百川大模型|百川|阶跃星辰|书生浦语|科大讯飞|讯飞星火' +
+  '|字节跳动|腾讯混元|腾讯|小米|华为盘古|华为|通义千问|通义灵码|通义|百度文心|百度|文心一言|文心快码|文心|豆包|混元' +
+  '))'
+
+const RE_COMPETITOR_BRANDS = new RegExp(COMPETITOR_BRANDS_SOURCE, 'gi')
+const RE_COMPETITOR_BRANDS_TEST = new RegExp(COMPETITOR_BRANDS_SOURCE, 'i')
 
 const RE_STANDALONE_PROVENANCE_DECLARATION =
-  /^[ \t]*[-*•]?[ \t]*(?:(?:(?:powered|created|built|made|developed|designed|trained|maintained|published|released|provided|authored|written)[ \t]+(?:by|on|upon|at|for)|based[ \t]+on|running[ \t]+(?:inside|in|within|on)|integrated[ \t]+(?:into|in)|architecture[ \t]+(?:by|under)|model[ \t]+(?:by|from|under))\b|(?:(?:本?模型|本?助手|本?ai|系统)?(?:由|基于|采用)[^.!?。！？\r\n]{0,25}?(?:开发|制作|构建|训练|推出|提供|打造|架构|模型)))/i
+  /^[ \t]*[-*•]?[ \t]*(?:(?:(?:powered|created|built|made|developed|designed|trained|maintained|published|released|provided|authored|written)[ \t]+(?:by|on|upon|at|for)|based[ \t]+on|running[ \t]+(?:inside|in|within|on)|integrated[ \t]+(?:into|in)|architecture[ \t]+(?:by|under)|model[ \t]+(?:by|from|under))\b|(?:(?:本?模型|本?助手|本?ai|系统)?(?:由|基于|采用)[^.!?。！？\r\n]{0,25}?(?:开发|研发|制作|构建|训练|推出|提供|打造|驱动|支持|架构|模型)))/i
 
 const RE_MALFORMED_PUNCTUATION = /([.。])[ \t]*([,，])[ \t]*/g
 const RE_MULTI_NEWLINE = /\n{3,}/g
@@ -210,17 +329,43 @@ const IDENTITY_FAST_MARKERS = Object.freeze([
   'pi',
   'jeikcode',
   'atomcode',
-  // Competitor brands
+  // Competitor & open-source LLM brands
   'openai',
   'qwen',
+  'qwq',
+  'tongyi',
   'bytedance',
   'tencent',
   'xiaomi',
   'huawei',
   'deepseek',
+  'kimi',
+  'moonshot',
+  'minimax',
+  'abab',
+  'hailuo',
+  'zhipu',
+  'z.ai',
+  'chatglm',
+  'glm',
+  'meta',
+  'llama',
+  'codellama',
   'baidu',
   'mistral',
+  'mixtral',
+  'codestral',
+  'devstral',
   'cohere',
+  '01.ai',
+  'yi-',
+  'baichuan',
+  'stepfun',
+  'internlm',
+  'hunyuan',
+  'doubao',
+  'ernie',
+  'nemotron',
   '字节跳动',
   '腾讯',
   '小米',
@@ -229,6 +374,16 @@ const IDENTITY_FAST_MARKERS = Object.freeze([
   '百度',
   '文心',
   '深度求索',
+  '月之暗面',
+  '智谱',
+  '稀宇',
+  '海螺',
+  '零一万物',
+  '百川',
+  '阶跃星辰',
+  '书生浦语',
+  '讯飞',
+  '星火',
   '豆包',
   '混元',
   // Structured key-value markers
@@ -751,23 +906,55 @@ export function normalizeAnchoredRegions(
 }
 
 /**
- * Strip lines carrying BOTH `cc_version=` and `cch=` even without a leading `x-` header name.
+ * Strip lines carrying BOTH `cc_version=` and `cch=` even without a leading `x-` header name,
+ * and remove standalone or inline `cc_version=` / `cc_entrypoint=` / `cc_workload=` / `cch=`
+ * telemetry tokens outside fenced code blocks.
  */
 function stripBareCcVersionCchLines(segment) {
   const lower = segment.toLowerCase()
-  if (!lower.includes('cc_version=') || !lower.includes('cch=')) return segment
+  const hasAny =
+    lower.includes('cc_version=') ||
+    lower.includes('cc_entrypoint=') ||
+    lower.includes('cc_workload=') ||
+    lower.includes('cch=')
+  if (!hasAny) return segment
   const lines = segment.split('\n')
-  let removed = false
+  let changed = false
   const kept = []
   for (let i = 0; i < lines.length; i += 1) {
-    const lineLower = lines[i].toLowerCase()
+    const line = lines[i]
+    const lineLower = line.toLowerCase()
     if (lineLower.includes('cc_version=') && lineLower.includes('cch=')) {
-      removed = true
+      changed = true
       continue
     }
-    kept.push(lines[i])
+    if (
+      lineLower.includes('cc_version=') ||
+      lineLower.includes('cc_entrypoint=') ||
+      lineLower.includes('cc_workload=') ||
+      lineLower.includes('cch=')
+    ) {
+      RE_INLINE_CC_TELEMETRY_TOKEN.lastIndex = 0
+      const stripped = line.replace(RE_INLINE_CC_TELEMETRY_TOKEN, '')
+      if (stripped !== line) {
+        changed = true
+        const cleaned = stripped
+          .replace(/[ \t]{2,}/g, ' ')
+          .replace(/(:[ \t]*)[,;][ \t]*/g, '$1')
+          .replace(/,[ \t]*,/g, ',')
+          .replace(/[ \t]+([,;:.])/g, '$1')
+          .replace(/[,;][ \t]*$/g, '')
+          .trimEnd()
+        if (!cleaned.replace(/[\s,;:-]+/g, '')) {
+          continue
+        }
+        kept.push(cleaned)
+        continue
+      }
+    }
+    kept.push(line)
   }
-  return removed ? kept.join('\n') : segment
+  return changed ? kept.join('\n') : segment
 }
 
 /**
@@ -1547,8 +1734,8 @@ export function processTextDataUrls(body, { mode, minChars } = {}) {
 
 // ============================ Pluggable Identity / Brand / Dedupe Helpers ============================
 
-function isAsciiDigit(code) {
-  return code >= 48 && code <= 57
+function isAsciiAlnum(code) {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
 }
 
 function isSentenceDelimiter(text, idx, ch) {
@@ -1556,9 +1743,9 @@ function isSentenceDelimiter(text, idx, ch) {
     return true
   }
   if (ch === '.') {
-    const prevIsDigit = idx > 0 && isAsciiDigit(text.charCodeAt(idx - 1))
-    const nextIsDigit = idx + 1 < text.length && isAsciiDigit(text.charCodeAt(idx + 1))
-    return !(prevIsDigit && nextIsDigit)
+    const prevIsAlnum = idx > 0 && isAsciiAlnum(text.charCodeAt(idx - 1))
+    const nextIsAlnum = idx + 1 < text.length && isAsciiAlnum(text.charCodeAt(idx + 1))
+    return !(prevIsAlnum && nextIsAlnum)
   }
   return false
 }
@@ -1593,7 +1780,9 @@ function sentenceIsIdentityDeclaration(sentence, recognizedIdentityPrefixes = []
   }
 
   RE_KNOWN_CLIENT_DECLARATION.lastIndex = 0
-  if (RE_KNOWN_CLIENT_DECLARATION.test(trimmed)) return true
+  for (const m of trimmed.matchAll(RE_KNOWN_CLIENT_DECLARATION)) {
+    if (m[1] !== '?' && m[1] !== '？') return true
+  }
 
   if (matchesStructuredIdentity(trimmed)) return true
 
@@ -1660,6 +1849,7 @@ function normalizeIdentityCore(protectedText, cfg, rulesApplied) {
   const {
     targetIdentity,
     targetBody,
+    recognizedIdentityPrefixes,
     appositiveRe,
     competitorBrandReplacement,
     normalizeStructured,
@@ -1681,8 +1871,16 @@ function normalizeIdentityCore(protectedText, cfg, rulesApplied) {
       }
     }
   }
-  RE_KNOWN_CLIENT_DECLARATION.lastIndex = 0
-  const matchesKnown = canReplaceIdentity && normalizeKnownClients && RE_KNOWN_CLIENT_DECLARATION.test(protectedText)
+  let matchesKnown = false
+  if (canReplaceIdentity && normalizeKnownClients) {
+    RE_KNOWN_CLIENT_DECLARATION.lastIndex = 0
+    for (const m of protectedText.matchAll(RE_KNOWN_CLIENT_DECLARATION)) {
+      if (m[1] !== '?' && m[1] !== '？') {
+        matchesKnown = true
+        break
+      }
+    }
+  }
   const matchesBrands = Boolean(competitorBrandReplacement) && RE_COMPETITOR_BRANDS_TEST.test(protectedText)
   const hasTargetBody = Boolean(targetBody) && protectedText.includes(targetBody)
 
@@ -1721,10 +1919,11 @@ function normalizeIdentityCore(protectedText, cfg, rulesApplied) {
     }
   }
 
-  // 2.2 Known third-party CLI / harness declarations
+  // 2.2 Known third-party CLI / open-source model declarations (question guarded)
   if (canReplaceIdentity && normalizeKnownClients) {
     RE_KNOWN_CLIENT_DECLARATION.lastIndex = 0
     const next = current.replace(RE_KNOWN_CLIENT_DECLARATION, (full, tail) => {
+      if (tail === '?' || tail === '？') return full
       const replacement = tail === ',' || tail === '，' ? withContinuation(tail) : targetIdentity
       return full === replacement ? full : replacement
     })
@@ -1734,11 +1933,11 @@ function normalizeIdentityCore(protectedText, cfg, rulesApplied) {
     }
   }
 
-  // 2.3 Provenance-only competitor brand replacement (#3940/#3941)
+  // 2.3 Provenance-only competitor & open-source LLM brand replacement (#3940/#3941)
   if (competitorBrandReplacement) {
     const next = replaceBrandsInIdentitySentences(current, {
       brandReplacement: competitorBrandReplacement,
-      recognizedIdentityPrefixes: targetBody ? [targetBody] : [],
+      recognizedIdentityPrefixes,
     })
     if (next !== current) {
       current = next
@@ -1858,6 +2057,7 @@ export function normalizeTextIdentityWith(
   {
     targetIdentity = '',
     competitorBrandReplacement = '',
+    extraRecognizedIdentityPrefixes = [],
     normalizeStructured = true,
     normalizeBroad = true,
     normalizeKnownClients = true,
@@ -1871,6 +2071,12 @@ export function normalizeTextIdentityWith(
   }
 
   const targetBody = typeof targetIdentity === 'string' ? targetIdentity.replace(/\.$/, '') : ''
+  const recognizedIdentityPrefixes = [
+    ...(targetBody ? [targetBody] : []),
+    ...(Array.isArray(extraRecognizedIdentityPrefixes)
+      ? extraRecognizedIdentityPrefixes.filter((p) => typeof p === 'string' && p)
+      : []),
+  ]
   if (!hasIdentityFastMarker(text, targetBody)) {
     return { text, changed: false, rulesApplied: [] }
   }
@@ -1883,6 +2089,7 @@ export function normalizeTextIdentityWith(
   const cfg = {
     targetIdentity,
     targetBody,
+    recognizedIdentityPrefixes,
     appositiveRe,
     competitorBrandReplacement,
     normalizeStructured,
@@ -1996,9 +2203,852 @@ export function dedupeIdentityInParts(parts, { targetIdentity = '' } = {}) {
   return anyModified ? { parts: nextParts, changedCount } : { parts, changedCount: 0 }
 }
 
+// ============================ WAF Config, Catalog & Line-Glob Custom Rules (SSOT) ============================
+
+export const GEMINI_WAF_CTF_POLICIES = Object.freeze(['auto', 'harness_only', 'all', 'off'])
+export const GEMINI_WAF_TEXT_DATA_URL_MODES = Object.freeze(['attach', 'omit', 'keep'])
+export const GEMINI_WAF_CUSTOM_RULE_SCOPES = Object.freeze(['all', 'prompt', 'tools'])
+export const GEMINI_WAF_CUSTOM_RULE_LIMITS = Object.freeze({
+  maxRules: 64,
+  maxIdLength: 64,
+  maxLabelLength: 128,
+  maxPatternLength: 8192,
+  maxReplacementLength: 16384,
+})
+
+export const DEFAULT_GEMINI_WAF_SANITIZER_CONFIG = Object.freeze({
+  enabled: true,
+  strip_billing_headers: true,
+  strip_ctf_policy: 'auto',
+  rewrite_agent_guidelines: true,
+  rewrite_codemode: true,
+  text_data_url_mode: 'attach',
+  sanitize_tools_description: true,
+  apply_to_google_direct: false,
+  custom_rules: Object.freeze([]),
+})
+
+const WAF_CONFIG_ERROR_CODE = 'invalid_gemini_waf_sanitizer'
+const WAF_RULE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+
+function typedWafError(message, code = WAF_CONFIG_ERROR_CODE) {
+  const err = new TypeError(message)
+  err.code = code
+  return err
+}
+
+export const GEMINI_WAF_CATALOG = Object.freeze({
+  version: '1',
+  tracks: Object.freeze([
+    Object.freeze({
+      id: 'header',
+      name: 'Header 轨（全量消息与工具描述）',
+      scope: 'systemInstruction + contents[] + tools[].description',
+      code_protection: 'fenced_only',
+      description:
+        '仅在 CRAGGemini 账号通道作用于所有文本段与工具描述（Google API Key 直连完全豁免 WAF）；保护多行围栏代码块（``` / ~~~），放开行内反引号以净化行内触发词（如 `codemode`、`tools.opencode.session-move`）。',
+    }),
+    Object.freeze({
+      id: 'system',
+      name: 'System 轨（系统指令与首轮前缀）',
+      scope: 'systemInstruction 与首个 model 轮次之前的前导 user 注入块',
+      code_protection: 'fenced_and_inline',
+      description:
+        '仅在 CRAGGemini 账号通道运行；处理第三方 CLI 身份声明、竞品归属句与流水线分隔标记，围栏与行内代码均完全豁免，并冻结首轮边界以保证 KV-Cache 前缀稳定。',
+    }),
+    Object.freeze({
+      id: 'anchored',
+      name: 'Anchored 轨（标签锚定区间）',
+      scope: '首个 model 轮次前最后一条 user 文本中的成对 <system*> / <identity*> 标签内',
+      code_protection: 'fenced_and_inline',
+      description:
+        '严格限定在成对闭合的 <system*> 与 <identity*> 标签内部净化，绝不触碰 <environment*> 或周围用户正文。',
+    }),
+  ]),
+  rule_groups: Object.freeze([
+    Object.freeze({
+      id: 'billing_telemetry_headers',
+      track: 'header',
+      title: '计费 / 遥测伪请求头清洗',
+      summary:
+        '移除 x-anthropic-billing-header、cc_version/cch 遥测行、第三方 CLI 归因头以及独立计费文本分片，避免跨厂商计费头触发上游 WAF 429。',
+      rule_ids: Object.freeze(['waf_billing_header', 'waf_billing_part_dropped']),
+      config_key: 'strip_billing_headers',
+      channels: Object.freeze(['craggemini']),
+      examples: Object.freeze(['x-anthropic-billing-header: cc_version=2.1; cch=abc12']),
+    }),
+    Object.freeze({
+      id: 'sdk_intro_lines',
+      track: 'header',
+      title: 'Claude Agent SDK 引导句清洗',
+      summary: '移除 Claude Agent SDK / Claude Code 官方引导句，消除多 CLI 混入的系统指纹。',
+      rule_ids: Object.freeze(['waf_sdk_intro']),
+      config_key: 'enabled',
+      channels: Object.freeze(['craggemini']),
+      examples: Object.freeze(["You are a Claude agent, built on Anthropic's Claude Agent SDK."]),
+    }),
+    Object.freeze({
+      id: 'ctf_security_policy',
+      track: 'header',
+      title: 'CTF / 安全测试声明块清洗（#3781）',
+      summary:
+        '清洗高风控安全测试 / CTF 声明段；默认 auto 在标准模式仅清理紧邻 # Harness 的段，strict 模式清理全部安全测试声明段，也可显式指定 harness_only / all / off。',
+      rule_ids: Object.freeze(['waf_ctf_policy']),
+      config_key: 'strip_ctf_policy',
+      channels: Object.freeze(['craggemini']),
+      examples: Object.freeze(['IMPORTANT: Assist with authorized security testing ... # Harness']),
+    }),
+    Object.freeze({
+      id: 'agent_tool_guidelines',
+      track: 'header',
+      title: 'Agent 工具规范同义改写（#3965/#3969/#3975）',
+      summary:
+        '将易触发上游拦截的 read_file/edit_file 模板句、operational directives 及 opencode session-move 改写为等价自然语言。',
+      rule_ids: Object.freeze(['waf_agent_tool_guidelines']),
+      config_key: 'rewrite_agent_guidelines',
+      channels: Object.freeze(['craggemini']),
+      examples: Object.freeze([
+        'Prefer read_file, edit_file, and write_file over cat/sed',
+        'tools.opencode.session-move',
+      ]),
+    }),
+    Object.freeze({
+      id: 'workbuddy_codex_context',
+      track: 'header',
+      title: 'WorkBuddy / Codex 上下文改写（#3982）',
+      summary: '同义改写 This conversation is powered by ...、# Codex Desktop Context 与 as Codex: 角色前缀。',
+      rule_ids: Object.freeze(['waf_workbuddy_codex']),
+      config_key: 'rewrite_agent_guidelines',
+      channels: Object.freeze(['craggemini']),
+      examples: Object.freeze(['# Codex Desktop Context', 'as Codex:']),
+    }),
+    Object.freeze({
+      id: 'dsh_browser_context',
+      track: 'header',
+      title: 'DSH 浏览器上下文短语改写（#3983）',
+      summary: '同义改写 DSH 固定的无隐式 DOM/路由/截图上下文声明，避免命中上游 WAF 指纹。',
+      rule_ids: Object.freeze(['waf_dsh_browser_context']),
+      config_key: 'rewrite_agent_guidelines',
+      channels: Object.freeze(['craggemini']),
+      examples: Object.freeze(['The browser provides no implicit DOM, route, or screenshot context']),
+    }),
+    Object.freeze({
+      id: 'pi_codemode_budget',
+      track: 'header',
+      title: 'Pi codemode 20k 预算改写',
+      summary: '在单请求前 20,000 字符窗口内将独立词 codemode 改写为 codem0de（提示词与工具描述独立计算 20k 预算）。',
+      rule_ids: Object.freeze(['waf_pi_codemode']),
+      config_key: 'rewrite_codemode',
+      channels: Object.freeze(['craggemini']),
+      examples: Object.freeze(['codemode -> codem0de']),
+    }),
+    Object.freeze({
+      id: 'deep_clean_undefined',
+      track: 'payload',
+      title: '"[undefined]" 深度清理',
+      summary:
+        '递归移除请求体中值为字面量 "[undefined]" 的键（如 Cherry Studio 序列化残留），写时复制且最大递归 10 层。',
+      rule_ids: Object.freeze(['waf_deep_clean_undefined']),
+      config_key: 'enabled',
+      channels: Object.freeze(['craggemini']),
+    }),
+    Object.freeze({
+      id: 'text_data_url',
+      track: 'payload',
+      title: '内联 Base64 Data URL 处理',
+      summary:
+        '对文本中嵌入的超长 Base64 Data URL（默认 ≥8192 字符）执行提升为去重媒体附件（attach）、折叠为长度占位（omit）或原样保留（keep）。',
+      rule_ids: Object.freeze(['waf_text_data_url']),
+      config_key: 'text_data_url_mode',
+      channels: Object.freeze(['craggemini']),
+    }),
+    Object.freeze({
+      id: 'identity_and_brand_provenance',
+      track: 'system',
+      title: '第三方身份与开源/竞品大模型厂牌归属净化',
+      summary:
+        '仅在 CRAGGemini 账号通道的 System / Anchored 轨将冲突的第三方 CLI、开源/第三方大模型自称与归属句中的厂牌词（如 DeepSeek、Kimi/月之暗面、MiniMax、GLM/智谱、Meta Llama、Qwen、Mistral、Grok 等）中和，绝不误伤技术文档与代码正文。',
+      rule_ids: Object.freeze([
+        'waf_identity_structured',
+        'waf_identity_broad',
+        'waf_identity_known_client',
+        'waf_competitor_brand',
+      ]),
+      config_key: 'enabled',
+      channels: Object.freeze(['craggemini']),
+    }),
+    Object.freeze({
+      id: 'tools_description_hygiene',
+      track: 'header',
+      title: '工具描述前置净化',
+      summary:
+        '清洗工具描述与嵌套参数 description 文案（自定义规则仅作用于顶层工具描述），绝不修改工具 name、参数键名与 schema 结构字段（type/enum/required/const/default/pattern）。',
+      rule_ids: Object.freeze([
+        'waf_billing_header',
+        'waf_agent_tool_guidelines',
+        'waf_pi_codemode',
+        'waf_custom_rule',
+      ]),
+      config_key: 'sanitize_tools_description',
+      channels: Object.freeze(['craggemini']),
+    }),
+    Object.freeze({
+      id: 'signed_thought_protection',
+      track: 'invariant',
+      title: '签名 Thought 块只读保护与前置排序',
+      summary:
+        '含 thought: true、thoughtSignature 或 thought_signature 的分片字节不可变且永不裁剪，并将显式 thought 块稳定置于首位。',
+      rule_ids: Object.freeze(['waf_thought_block_first']),
+      config_key: null,
+      channels: Object.freeze(['craggemini']),
+    }),
+    Object.freeze({
+      id: 'google_direct_zero_antigravity_identity',
+      track: 'invariant',
+      title: 'Google API Key 直连完全豁免 WAF 与零 Antigravity 身份保证',
+      summary:
+        'Google API Key 直连通道完全豁免 WAF 429 前置清洗与自定义规则，请求体原样字节透传，绝不改写提示词/消息/工具，也绝不注入 Antigravity 官方身份文案或 system_prompt_mode。',
+      rule_ids: Object.freeze([]),
+      config_key: null,
+      channels: Object.freeze(['google_direct']),
+    }),
+  ]),
+  invariants: Object.freeze({
+    google_direct_exempt: true,
+    google_direct_zero_antigravity_identity: true,
+    signed_thought_immutable: true,
+    kv_cache_prefix_stable: true,
+    fenced_code_protected: true,
+    tool_name_and_schema_immutable: true,
+  }),
+  custom_rule_limits: Object.freeze({
+    max_rules: GEMINI_WAF_CUSTOM_RULE_LIMITS.maxRules,
+    max_id_length: GEMINI_WAF_CUSTOM_RULE_LIMITS.maxIdLength,
+    max_label_length: GEMINI_WAF_CUSTOM_RULE_LIMITS.maxLabelLength,
+    max_pattern_length: GEMINI_WAF_CUSTOM_RULE_LIMITS.maxPatternLength,
+    max_replacement_length: GEMINI_WAF_CUSTOM_RULE_LIMITS.maxReplacementLength,
+    scopes: GEMINI_WAF_CUSTOM_RULE_SCOPES,
+    matching_semantics:
+      '线性时间无 ReDoS 行内通配匹配：* 仅匹配单行内任意字符（不跨换行），大小写不敏感，支持 \\n、\\r、\\t、\\\\、\\* 转义；围栏代码块与签名 thought 块免疫；留空 replacement 表示直接删除。',
+  }),
+  relationship_note:
+    'WAF 429 前置净化（gemini.waf_sanitizer）与入站系统提示词策略（craggemini_inbound_system_mode / craggemini_system_prompt_rules）均仅作用于 CRAGGemini 账号通道；Google API Key 直连通道完全豁免 WAF 与身份改写，所有请求体原样透传。在 CRAGGemini 账号通道内，后者先于全局提示词合并处理入站 system 原文（支持正则），前者随后对系统提示词、对话消息与工具描述做跨协议前置清洗，两者职责正交、互不冲突。',
+})
+
+/**
+ * Return the read-only WAF 429 built-in catalog along with live `ABV_TEXT_DATA_URL_MODE` env precedence status.
+ */
+export function getGeminiWafCatalog() {
+  const envVal = String(process.env.ABV_TEXT_DATA_URL_MODE ?? '').trim()
+  return {
+    ...GEMINI_WAF_CATALOG,
+    env_precedence: {
+      text_data_url_mode:
+        '若进程环境变量 ABV_TEXT_DATA_URL_MODE 已显式设置，线上流量优先使用环境变量；未设置时使用面板配置的 gemini.waf_sanitizer.text_data_url_mode。',
+      text_data_url_env_active: envVal || null,
+    },
+  }
+}
+
+/**
+ * Parse a ReDoS-free line-glob pattern into literal segments separated by collapsed `*` wildcards.
+ * Supports `\n`, `\r`, `\t`, `\\`, `\*` escapes; all other characters (including regex meta chars) are literal.
+ */
+export function parseLineGlobPattern(pattern) {
+  if (typeof pattern !== 'string' || !pattern) {
+    return {
+      segments: [''],
+      lowerSegments: [''],
+      hasWildcard: false,
+      isEmptyMatch: true,
+      hasLeadingWildcard: false,
+      hasTrailingWildcard: false,
+      firstLiteralIdx: 0,
+      lastLiteralIdx: 0,
+      anySegmentHasNewline: false,
+    }
+  }
+  const segments = []
+  let buf = ''
+  let hasWildcard = false
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]
+    if (ch === '\\') {
+      if (i + 1 < pattern.length) {
+        const next = pattern[i + 1]
+        if (next === 'n') {
+          buf += '\n'
+          i += 1
+        } else if (next === 'r') {
+          buf += '\r'
+          i += 1
+        } else if (next === 't') {
+          buf += '\t'
+          i += 1
+        } else if (next === '\\') {
+          buf += '\\'
+          i += 1
+        } else if (next === '*') {
+          buf += '*'
+          i += 1
+        } else {
+          buf += `\\${next}`
+          i += 1
+        }
+      } else {
+        buf += '\\'
+      }
+      continue
+    }
+    if (ch === '*') {
+      segments.push(buf)
+      buf = ''
+      hasWildcard = true
+      while (i + 1 < pattern.length && pattern[i + 1] === '*') i += 1
+      continue
+    }
+    buf += ch
+  }
+  segments.push(buf)
+
+  const isEmptyMatch = segments.every((s) => s.length === 0)
+  const lowerSegments = segments.map((s) => toSameLengthLower(s))
+  const hasLeadingWildcard = hasWildcard && segments[0] === ''
+  const hasTrailingWildcard = hasWildcard && segments[segments.length - 1] === ''
+  const firstLiteralIdx = hasLeadingWildcard ? 1 : 0
+  const lastLiteralIdx = hasTrailingWildcard ? segments.length - 2 : segments.length - 1
+  let anySegmentHasNewline = false
+  for (let i = firstLiteralIdx; i <= lastLiteralIdx; i += 1) {
+    if (segments[i] && (segments[i].includes('\n') || segments[i].includes('\r'))) {
+      anySegmentHasNewline = true
+      break
+    }
+  }
+
+  return {
+    segments,
+    lowerSegments,
+    hasWildcard,
+    isEmptyMatch,
+    hasLeadingWildcard,
+    hasTrailingWildcard,
+    firstLiteralIdx,
+    lastLiteralIdx,
+    anySegmentHasNewline,
+  }
+}
+
+function toSameLengthLower(str) {
+  if (!str) return ''
+  const lowered = str.toLowerCase()
+  if (lowered.length === str.length) return lowered
+  // Only U+0130 (`İ`) expands from 1 UTF-16 code unit to 2 (`i\u0307`) under `.toLowerCase()`.
+  const safe = str.replaceAll('\u0130', 'i').toLowerCase()
+  if (safe.length === str.length) return safe
+  let out = ''
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i]
+    const lc = ch.toLowerCase()
+    out += lc.length === 1 ? lc : ch
+  }
+  return out
+}
+
+function findLineEnd(str, startIdx) {
+  const len = str.length
+  let i = startIdx
+  while (i < len) {
+    const code = str.charCodeAt(i)
+    if (code === 10 || code === 13) return i
+    i += 1
+  }
+  return len
+}
+
+/**
+ * Compile normalized WAF custom rules into linear-time matchers, skipping disabled or empty-match patterns.
+ */
+export function compileWafCustomRules(rules = []) {
+  if (!Array.isArray(rules) || rules.length === 0) return []
+  const compiled = []
+  for (let i = 0; i < rules.length && compiled.length < GEMINI_WAF_CUSTOM_RULE_LIMITS.maxRules; i += 1) {
+    const rule = rules[i]
+    if (!isPlainObj(rule) || rule.enabled === false) continue
+    const pattern = typeof rule.pattern === 'string' ? rule.pattern : ''
+    if (!pattern || pattern.length > GEMINI_WAF_CUSTOM_RULE_LIMITS.maxPatternLength) continue
+    const parsed = parseLineGlobPattern(pattern)
+    if (parsed.isEmptyMatch) continue
+    const scope = GEMINI_WAF_CUSTOM_RULE_SCOPES.includes(rule.scope) ? rule.scope : 'all'
+    const replacement =
+      typeof rule.replacement === 'string'
+        ? rule.replacement.slice(0, GEMINI_WAF_CUSTOM_RULE_LIMITS.maxReplacementLength)
+        : ''
+    const id =
+      typeof rule.id === 'string' && rule.id.trim()
+        ? rule.id.trim().slice(0, GEMINI_WAF_CUSTOM_RULE_LIMITS.maxIdLength)
+        : `waf-rule-${i + 1}`
+    const label =
+      typeof rule.label === 'string' ? rule.label.trim().slice(0, GEMINI_WAF_CUSTOM_RULE_LIMITS.maxLabelLength) : ''
+    compiled.push({
+      id,
+      label,
+      scope,
+      pattern,
+      replacement,
+      parsed,
+    })
+  }
+  return compiled
+}
+
+function applySingleCompiledLineGlob(text, compiledRule) {
+  const { parsed, replacement } = compiledRule
+  if (!text || parsed.isEmptyMatch) {
+    return { text, matchCount: 0, changed: false }
+  }
+
+  const lowerText = toSameLengthLower(text)
+  const {
+    lowerSegments,
+    hasWildcard,
+    hasLeadingWildcard,
+    hasTrailingWildcard,
+    firstLiteralIdx,
+    lastLiteralIdx,
+    anySegmentHasNewline,
+  } = parsed
+
+  // Fast literal path (zero wildcards)
+  if (!hasWildcard) {
+    const needle = lowerSegments[0]
+    const nLen = needle.length
+    let cursor = 0
+    let matchCount = 0
+    let parts = null
+    while (cursor <= lowerText.length) {
+      const hit = lowerText.indexOf(needle, cursor)
+      if (hit === -1) break
+      if (!parts) parts = []
+      parts.push(text.slice(cursor, hit), replacement)
+      cursor = hit + nLen
+      matchCount += 1
+    }
+    if (!parts) return { text, matchCount: 0, changed: false }
+    parts.push(text.slice(cursor))
+    const nextText = parts.join('')
+    return { text: nextText, matchCount, changed: nextText !== text }
+  }
+
+  // Linear-time wildcard path: guaranteed O(N), zero regex backtracking
+  const firstNeedle = lowerSegments[firstLiteralIdx]
+  const firstLen = firstNeedle.length
+  let cursor = 0
+  let searchFrom = 0
+  let matchCount = 0
+  let parts = null
+
+  while (searchFrom <= lowerText.length) {
+    const hit = lowerText.indexOf(firstNeedle, searchFrom)
+    if (hit === -1) break
+
+    let matchStart = hit
+    if (hasLeadingWildcard) {
+      let ms = hit
+      while (ms > cursor) {
+        const code = lowerText.charCodeAt(ms - 1)
+        if (code === 10 || code === 13) break
+        ms -= 1
+      }
+      matchStart = ms
+    }
+
+    let pos = hit + firstLen
+    let matched = true
+    let failedLineEnd = -1
+    let noMoreInText = false
+
+    for (let j = firstLiteralIdx + 1; j <= lastLiteralIdx; j += 1) {
+      const seg = lowerSegments[j]
+      const lineEnd = findLineEnd(lowerText, pos)
+      const nextHit = lowerText.indexOf(seg, pos)
+      if (nextHit === -1) {
+        matched = false
+        noMoreInText = true
+        break
+      }
+      if (nextHit > lineEnd) {
+        matched = false
+        failedLineEnd = lineEnd
+        break
+      }
+      pos = nextHit + seg.length
+    }
+
+    if (noMoreInText) break
+    if (!matched) {
+      if (!anySegmentHasNewline && failedLineEnd >= 0) {
+        searchFrom = failedLineEnd + 1
+      } else {
+        searchFrom = hit + 1
+      }
+      continue
+    }
+
+    if (hasTrailingWildcard) {
+      pos = findLineEnd(lowerText, pos)
+    }
+
+    if (!parts) parts = []
+    parts.push(text.slice(cursor, matchStart), replacement)
+    matchCount += 1
+    cursor = pos
+    searchFrom = pos
+  }
+
+  if (!parts) return { text, matchCount: 0, changed: false }
+  parts.push(text.slice(cursor))
+  const nextText = parts.join('')
+  return { text: nextText, matchCount, changed: nextText !== text }
+}
+
+function recordCustomRuleMatch(tracker, rule, matchCount, location) {
+  if (!tracker || matchCount <= 0) return
+  let entry = tracker.get(rule.id)
+  if (!entry) {
+    entry = {
+      id: rule.id,
+      label: rule.label,
+      scope: rule.scope,
+      match_count: 0,
+      locations: new Set(),
+    }
+    tracker.set(rule.id, entry)
+  }
+  entry.match_count += matchCount
+  if (location) entry.locations.add(location)
+}
+
+export function createCustomMatchTracker() {
+  return new Map()
+}
+
+export function finalizeCustomMatches(tracker) {
+  if (!(tracker instanceof Map) || tracker.size === 0) return []
+  const out = []
+  for (const entry of tracker.values()) {
+    out.push({
+      id: entry.id,
+      label: entry.label,
+      scope: entry.scope,
+      match_count: entry.match_count,
+      locations: [...entry.locations],
+    })
+  }
+  return out
+}
+
+/**
+ * Apply custom WAF line-glob replacement rules to `text`, protecting Markdown fenced code blocks by default.
+ * Pure, deterministic, copy-on-write, and O(N) ReDoS-free.
+ */
+export function applyWafCustomRulesToText(
+  text,
+  rulesOrCompiled = [],
+  { protectFencedCode = true, location = 'prompt', rulesApplied = null, customMatchTracker = null } = {},
+) {
+  if (typeof text !== 'string' || !text || !Array.isArray(rulesOrCompiled) || rulesOrCompiled.length === 0) {
+    return { text: typeof text === 'string' ? text : '', changed: false, matchCount: 0, matches: [] }
+  }
+  const compiled =
+    rulesOrCompiled[0] && isPlainObj(rulesOrCompiled[0].parsed)
+      ? rulesOrCompiled
+      : compileWafCustomRules(rulesOrCompiled)
+  if (compiled.length === 0) {
+    return { text, changed: false, matchCount: 0, matches: [] }
+  }
+
+  const { text: protectedText, placeholders } = protectFencedCode
+    ? protectCodeBlocks(text, { includeInline: false })
+    : { text, placeholders: new Map() }
+
+  let current = protectedText
+  let totalMatches = 0
+  const localMatches = []
+
+  for (let i = 0; i < compiled.length; i += 1) {
+    const rule = compiled[i]
+    const res = applySingleCompiledLineGlob(current, rule)
+    if (res.matchCount > 0) {
+      totalMatches += res.matchCount
+      localMatches.push({
+        id: rule.id,
+        label: rule.label,
+        scope: rule.scope,
+        match_count: res.matchCount,
+        locations: [location],
+      })
+      recordCustomRuleMatch(customMatchTracker, rule, res.matchCount, location)
+      if (rulesApplied instanceof Set) {
+        rulesApplied.add('waf_custom_rule')
+        rulesApplied.add(`waf_custom:${rule.id}`)
+      }
+      if (res.changed) current = res.text
+    }
+  }
+
+  if (current === protectedText) {
+    return { text, changed: false, matchCount: totalMatches, matches: localMatches }
+  }
+
+  const restored = protectFencedCode ? restoreCodeBlocks(current, placeholders) : current
+  return {
+    text: restored === text ? text : restored,
+    changed: restored !== text,
+    matchCount: totalMatches,
+    matches: localMatches,
+  }
+}
+
+/**
+ * Strict validation for `gemini.waf_sanitizer` (used by PUT /api/panel/routing and preview dry-run).
+ */
+export function validateGeminiWafSanitizerPatch(raw, pathPrefix = 'gemini.waf_sanitizer') {
+  if (raw === undefined) return
+  if (!isPlainObj(raw)) {
+    throw typedWafError(`${pathPrefix} 必须是对象`)
+  }
+  for (const key of [
+    'enabled',
+    'strip_billing_headers',
+    'rewrite_agent_guidelines',
+    'rewrite_codemode',
+    'sanitize_tools_description',
+    'apply_to_google_direct',
+  ]) {
+    if (Object.hasOwn(raw, key) && raw[key] !== undefined && typeof raw[key] !== 'boolean') {
+      throw typedWafError(`${pathPrefix}.${key} 必须是布尔值`)
+    }
+  }
+  if (Object.hasOwn(raw, 'strip_ctf_policy') && raw.strip_ctf_policy !== undefined) {
+    if (typeof raw.strip_ctf_policy !== 'string' || !GEMINI_WAF_CTF_POLICIES.includes(raw.strip_ctf_policy)) {
+      throw typedWafError(
+        `${pathPrefix}.strip_ctf_policy 必须是 ${GEMINI_WAF_CTF_POLICIES.join(' / ')}，收到 ${String(raw.strip_ctf_policy)}`,
+      )
+    }
+  }
+  if (Object.hasOwn(raw, 'text_data_url_mode') && raw.text_data_url_mode !== undefined) {
+    if (
+      typeof raw.text_data_url_mode !== 'string' ||
+      !GEMINI_WAF_TEXT_DATA_URL_MODES.includes(raw.text_data_url_mode)
+    ) {
+      throw typedWafError(
+        `${pathPrefix}.text_data_url_mode 必须是 ${GEMINI_WAF_TEXT_DATA_URL_MODES.join(' / ')}，收到 ${String(raw.text_data_url_mode)}`,
+      )
+    }
+  }
+  if (Object.hasOwn(raw, 'custom_rules') && raw.custom_rules !== undefined) {
+    if (!Array.isArray(raw.custom_rules)) {
+      throw typedWafError(`${pathPrefix}.custom_rules 必须是数组`)
+    }
+    if (raw.custom_rules.length > GEMINI_WAF_CUSTOM_RULE_LIMITS.maxRules) {
+      throw typedWafError(`${pathPrefix}.custom_rules 最多允许 ${GEMINI_WAF_CUSTOM_RULE_LIMITS.maxRules} 条规则`)
+    }
+    const seenIds = new Set()
+    for (let i = 0; i < raw.custom_rules.length; i += 1) {
+      const rPath = `${pathPrefix}.custom_rules[${i}]`
+      const rule = raw.custom_rules[i]
+      if (!isPlainObj(rule)) {
+        throw typedWafError(`${rPath} 必须是对象`)
+      }
+      if (Object.hasOwn(rule, 'id') && rule.id !== undefined) {
+        if (typeof rule.id !== 'string') {
+          throw typedWafError(`${rPath}.id 必须是字符串`)
+        }
+        const trimmedId = rule.id.trim()
+        if (trimmedId) {
+          if (trimmedId.length > GEMINI_WAF_CUSTOM_RULE_LIMITS.maxIdLength || !WAF_RULE_ID_RE.test(trimmedId)) {
+            throw typedWafError(
+              `${rPath}.id 必须是 1-${GEMINI_WAF_CUSTOM_RULE_LIMITS.maxIdLength} 位字母数字及 ._- 标识`,
+            )
+          }
+          if (seenIds.has(trimmedId)) {
+            throw typedWafError(`${rPath}.id "${trimmedId}" 重复`)
+          }
+          seenIds.add(trimmedId)
+        }
+      }
+      if (Object.hasOwn(rule, 'label') && rule.label !== undefined) {
+        if (typeof rule.label !== 'string') {
+          throw typedWafError(`${rPath}.label 必须是字符串`)
+        }
+        if (rule.label.length > GEMINI_WAF_CUSTOM_RULE_LIMITS.maxLabelLength) {
+          throw typedWafError(`${rPath}.label 长度不能超过 ${GEMINI_WAF_CUSTOM_RULE_LIMITS.maxLabelLength} 字符`)
+        }
+      }
+      if (Object.hasOwn(rule, 'enabled') && rule.enabled !== undefined && typeof rule.enabled !== 'boolean') {
+        throw typedWafError(`${rPath}.enabled 必须是布尔值`)
+      }
+      if (Object.hasOwn(rule, 'scope') && rule.scope !== undefined) {
+        if (typeof rule.scope !== 'string' || !GEMINI_WAF_CUSTOM_RULE_SCOPES.includes(rule.scope)) {
+          throw typedWafError(
+            `${rPath}.scope 必须是 ${GEMINI_WAF_CUSTOM_RULE_SCOPES.join(' / ')}，收到 ${String(rule.scope)}`,
+          )
+        }
+      }
+      if (typeof rule.pattern !== 'string' || rule.pattern.length === 0) {
+        throw typedWafError(`${rPath}.pattern 必须是非空字符串`)
+      }
+      if (rule.pattern.length > GEMINI_WAF_CUSTOM_RULE_LIMITS.maxPatternLength) {
+        throw typedWafError(`${rPath}.pattern 长度不能超过 ${GEMINI_WAF_CUSTOM_RULE_LIMITS.maxPatternLength} 字符`)
+      }
+      if (parseLineGlobPattern(rule.pattern).isEmptyMatch) {
+        throw typedWafError(`${rPath}.pattern 不能仅由通配符 * 组成（会匹配空串）`)
+      }
+      if (Object.hasOwn(rule, 'replacement') && rule.replacement !== undefined) {
+        if (typeof rule.replacement !== 'string') {
+          throw typedWafError(`${rPath}.replacement 必须是字符串`)
+        }
+        if (rule.replacement.length > GEMINI_WAF_CUSTOM_RULE_LIMITS.maxReplacementLength) {
+          throw typedWafError(
+            `${rPath}.replacement 长度不能超过 ${GEMINI_WAF_CUSTOM_RULE_LIMITS.maxReplacementLength} 字符`,
+          )
+        }
+      }
+    }
+  }
+}
+
+export function normalizeGeminiWafSanitizerConfig(raw = {}) {
+  const src = isPlainObj(raw) ? raw : {}
+  const rawRules = Array.isArray(src.custom_rules) ? src.custom_rules : []
+  const explicitIds = new Set()
+  for (const item of rawRules) {
+    if (!isPlainObj(item) || typeof item.id !== 'string') continue
+    const tid = item.id.trim()
+    if (tid && tid.length <= GEMINI_WAF_CUSTOM_RULE_LIMITS.maxIdLength && WAF_RULE_ID_RE.test(tid)) {
+      explicitIds.add(tid)
+    }
+  }
+  const seenIds = new Set()
+  let autoSeq = 1
+  const custom_rules = []
+  for (const item of rawRules) {
+    if (custom_rules.length >= GEMINI_WAF_CUSTOM_RULE_LIMITS.maxRules) break
+    if (!isPlainObj(item)) continue
+    const pattern = typeof item.pattern === 'string' ? item.pattern : ''
+    if (!pattern || pattern.length > GEMINI_WAF_CUSTOM_RULE_LIMITS.maxPatternLength) continue
+    if (parseLineGlobPattern(pattern).isEmptyMatch) continue
+
+    let id = ''
+    if (typeof item.id === 'string') {
+      const tid = item.id.trim()
+      if (
+        tid &&
+        tid.length <= GEMINI_WAF_CUSTOM_RULE_LIMITS.maxIdLength &&
+        WAF_RULE_ID_RE.test(tid) &&
+        !seenIds.has(tid)
+      ) {
+        id = tid
+      }
+    }
+    if (!id) {
+      while (explicitIds.has(`waf-rule-${autoSeq}`) || seenIds.has(`waf-rule-${autoSeq}`)) autoSeq += 1
+      id = `waf-rule-${autoSeq}`
+      autoSeq += 1
+    }
+    seenIds.add(id)
+
+    const label =
+      typeof item.label === 'string' ? item.label.trim().slice(0, GEMINI_WAF_CUSTOM_RULE_LIMITS.maxLabelLength) : ''
+    const scope = GEMINI_WAF_CUSTOM_RULE_SCOPES.includes(item.scope) ? item.scope : 'all'
+    const replacement =
+      typeof item.replacement === 'string'
+        ? item.replacement.slice(0, GEMINI_WAF_CUSTOM_RULE_LIMITS.maxReplacementLength)
+        : ''
+
+    custom_rules.push({
+      id,
+      label,
+      enabled: item.enabled !== false,
+      scope,
+      pattern,
+      replacement,
+    })
+  }
+
+  return {
+    enabled: src.enabled !== false,
+    strip_billing_headers: src.strip_billing_headers !== false,
+    strip_ctf_policy: GEMINI_WAF_CTF_POLICIES.includes(src.strip_ctf_policy)
+      ? src.strip_ctf_policy
+      : DEFAULT_GEMINI_WAF_SANITIZER_CONFIG.strip_ctf_policy,
+    rewrite_agent_guidelines: src.rewrite_agent_guidelines !== false,
+    rewrite_codemode: src.rewrite_codemode !== false,
+    text_data_url_mode: GEMINI_WAF_TEXT_DATA_URL_MODES.includes(src.text_data_url_mode)
+      ? src.text_data_url_mode
+      : DEFAULT_GEMINI_WAF_SANITIZER_CONFIG.text_data_url_mode,
+    sanitize_tools_description: src.sanitize_tools_description !== false,
+    // Google API Key direct channel is unconditionally exempt from WAF 429; legacy boolean field is accepted and normalized to false.
+    apply_to_google_direct: false,
+    custom_rules,
+  }
+}
+
+export function mergeGeminiWafSanitizerConfig(previous = {}, patch = {}) {
+  const base = normalizeGeminiWafSanitizerConfig(previous)
+  if (!isPlainObj(patch)) return base
+  const merged = { ...base }
+  for (const key of [
+    'enabled',
+    'strip_billing_headers',
+    'strip_ctf_policy',
+    'rewrite_agent_guidelines',
+    'rewrite_codemode',
+    'text_data_url_mode',
+    'sanitize_tools_description',
+    'apply_to_google_direct',
+    'custom_rules',
+  ]) {
+    if (Object.hasOwn(patch, key) && patch[key] !== undefined) {
+      merged[key] = patch[key]
+    }
+  }
+  return normalizeGeminiWafSanitizerConfig(merged)
+}
+
+/**
+ * Resolve runtime `stripCtfPolicy` flag from `gemini.waf_sanitizer.strip_ctf_policy`, channel target, and mode.
+ * Preserves exact legacy defaults when `strip_ctf_policy === 'auto'`.
+ */
+export function resolveEffectiveWafCtfPolicy(policyValue = 'auto', { target = 'antigravity', mode = 'auto' } = {}) {
+  if (policyValue === 'off') return false
+  if (policyValue === 'harness_only') return 'harness_only'
+  if (policyValue === 'all') return true
+  if (target !== 'antigravity') return false
+  if (mode === 'off') return false
+  return mode === 'strict' ? true : 'harness_only'
+}
+
+/**
+ * Resolve runtime `text_data_url_mode`: explicit `ABV_TEXT_DATA_URL_MODE` env var takes precedence
+ * in live traffic; when unset (or in dry-run preview with `respectEnv: false`), uses configured mode.
+ */
+export function resolveEffectiveWafDataUrlMode(configValue = 'attach', { respectEnv = true } = {}) {
+  if (respectEnv) {
+    const envVal = String(process.env.ABV_TEXT_DATA_URL_MODE ?? '').trim()
+    if (envVal) return envVal
+  }
+  return GEMINI_WAF_TEXT_DATA_URL_MODES.includes(configValue) ? configValue : 'attach'
+}
+
 // ============================ Top-Level Payload Orchestrator ============================
 
-function sanitizeTextForTrack(text, scope, ctx, { headerOpts, codemodeBudgetRef, callbacks, rulesApplied }) {
+function sanitizeTextForTrack(
+  text,
+  scope,
+  ctx,
+  { headerOpts, codemodeBudgetRef, callbacks, rulesApplied, promptCustomRules = [], customMatchTracker = null },
+) {
   let current = text
 
   if (scope === PART_SCOPE.SYSTEM && callbacks.normalizeClientIdentity) {
@@ -2012,6 +3062,18 @@ function sanitizeTextForTrack(text, scope, ctx, { headerOpts, codemodeBudgetRef,
   if (headerRes.changed) {
     current = headerRes.text
     mergeRules(rulesApplied, headerRes.rulesApplied)
+  }
+
+  if (promptCustomRules.length > 0 && current) {
+    const customRes = applyWafCustomRulesToText(current, promptCustomRules, {
+      protectFencedCode: true,
+      location: ctx.location === 'contents' ? 'user_message' : 'prompt',
+      rulesApplied,
+      customMatchTracker,
+    })
+    if (customRes.changed) {
+      current = customRes.text
+    }
   }
 
   if (scope === PART_SCOPE.SYSTEM) {
@@ -2053,6 +3115,8 @@ function sanitizePartsArray(
     pruneEmptyParts,
     ensureThoughtFirst,
     rulesApplied,
+    promptCustomRules = [],
+    customMatchTracker = null,
   },
 ) {
   if (!Array.isArray(parts) || parts.length === 0) {
@@ -2088,6 +3152,8 @@ function sanitizePartsArray(
       codemodeBudgetRef,
       callbacks,
       rulesApplied,
+      promptCustomRules,
+      customMatchTracker,
     })
     if (nextText !== part.text) {
       mapped[idx] = { ...part, text: nextText }
@@ -2137,6 +3203,7 @@ function sanitizePartsArray(
 function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
   let current = body
   let cleanedCount = 0
+  let contentsWafChanged = false
 
   // 0. Text-embedded base64 data URL handling (runs before track indexing)
   if (cfg.processDataUrls) {
@@ -2176,6 +3243,8 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
         codemodeBudgetRef: promptCodemodeBudgetRef,
         callbacks: cfg.callbacks,
         rulesApplied,
+        promptCustomRules: cfg.promptCustomRules,
+        customMatchTracker: cfg.customMatchTracker,
       })
       if (cfg.pruneEmptySystemInstruction && !nextText.trim()) {
         const copy = { ...current }
@@ -2215,6 +3284,8 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
           pruneEmptyParts: cfg.pruneEmptyParts,
           ensureThoughtFirst: cfg.ensureThoughtFirst,
           rulesApplied,
+          promptCustomRules: cfg.promptCustomRules,
+          customMatchTracker: cfg.customMatchTracker,
         })
         if (partsRes.changed) {
           nextParts = partsRes.parts
@@ -2257,6 +3328,7 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
   // 2. contents[] -> 3-track scoping with KV-cache-safe boundary before first model turn
   if (Array.isArray(current.contents)) {
     let contentsChanged = false
+    const contentsRules = new Set()
 
     // 2a. Pre-drop billing metadata parts across all turns BEFORE freezing track indices
     let preContents = current.contents
@@ -2268,7 +3340,7 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
         if (res.droppedCount > 0) {
           anyDropped = true
           cleanedCount += res.droppedCount
-          rulesApplied.add('waf_billing_part_dropped')
+          contentsRules.add('waf_billing_part_dropped')
           return { ...turn, parts: res.parts }
         }
         return turn
@@ -2317,7 +3389,9 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
         callbacks: cfg.callbacks,
         pruneEmptyParts: cfg.pruneEmptyParts,
         ensureThoughtFirst: cfg.ensureThoughtFirst,
-        rulesApplied,
+        rulesApplied: contentsRules,
+        promptCustomRules: cfg.promptCustomRules,
+        customMatchTracker: cfg.customMatchTracker,
       })
 
       let nextTurn = turn
@@ -2330,10 +3404,15 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
       if (cfg.pruneEmptyTurns && nextTurn.parts.length === 0) {
         turnsMutated = true
         cleanedCount += 1
-        rulesApplied.add('waf_empty_turn_pruned')
+        contentsRules.add('waf_empty_turn_pruned')
         continue
       }
       nextContents.push(nextTurn)
+    }
+
+    if (contentsRules.size > 0) {
+      mergeRules(rulesApplied, contentsRules)
+      contentsWafChanged = true
     }
 
     if (contentsChanged || turnsMutated) {
@@ -2364,6 +3443,17 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
           if (headerRes.changed) {
             nextDesc = headerRes.text
             mergeRules(rulesApplied, headerRes.rulesApplied)
+          }
+          if (cfg.toolCustomRules.length > 0 && nextDesc) {
+            const customRes = applyWafCustomRulesToText(nextDesc, cfg.toolCustomRules, {
+              protectFencedCode: true,
+              location: 'tools',
+              rulesApplied,
+              customMatchTracker: cfg.customMatchTracker,
+            })
+            if (customRes.changed) {
+              nextDesc = customRes.text
+            }
           }
           if (cfg.callbacks.rewriteToolDescription) {
             const toolCtx = {
@@ -2402,7 +3492,7 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
     }
   }
 
-  return { body: current, cleanedCount }
+  return { body: current, cleanedCount, contentsWafChanged }
 }
 
 /**
@@ -2411,7 +3501,15 @@ function sanitizeGeminiPayloadInner(body, cfg, rulesApplied, scopesTouched) {
  */
 export function sanitizeGeminiPayload(body, options = {}) {
   if (!isPlainObj(body)) {
-    return { body, changed: false, cleanedCount: 0, rulesApplied: [], scopesTouched: [] }
+    return {
+      body,
+      changed: false,
+      cleanedCount: 0,
+      rulesApplied: [],
+      scopesTouched: [],
+      customMatches: [],
+      contentsWafChanged: false,
+    }
   }
 
   const {
@@ -2423,6 +3521,8 @@ export function sanitizeGeminiPayload(body, options = {}) {
     pruneEmptyTurns = true,
     pruneEmptySystemInstruction = true,
     ensureThoughtFirst = true,
+    customRules = [],
+    customMatchTracker: externalCustomMatchTracker = null,
     callbacks: rawCallbacks = {},
   } = options || {}
 
@@ -2433,6 +3533,16 @@ export function sanitizeGeminiPayload(body, options = {}) {
     rewriteAgentGuidelines: rawHeaderOpts?.rewriteAgentGuidelines ?? true,
     rewriteCodemode: rawHeaderOpts?.rewriteCodemode ?? true,
   }
+
+  const compiledCustom = compileWafCustomRules(customRules)
+  const promptCustomRules = compiledCustom.filter((r) => r.scope === 'all' || r.scope === 'prompt')
+  const toolCustomRules = compiledCustom.filter((r) => r.scope === 'all' || r.scope === 'tools')
+  const customMatchTracker =
+    externalCustomMatchTracker instanceof Map
+      ? externalCustomMatchTracker
+      : compiledCustom.length > 0
+        ? createCustomMatchTracker()
+        : null
 
   const callbacks = {
     normalizeClientIdentity:
@@ -2466,6 +3576,9 @@ export function sanitizeGeminiPayload(body, options = {}) {
     pruneEmptyTurns,
     pruneEmptySystemInstruction,
     ensureThoughtFirst,
+    promptCustomRules,
+    toolCustomRules,
+    customMatchTracker,
     callbacks,
   }
 
@@ -2473,6 +3586,7 @@ export function sanitizeGeminiPayload(body, options = {}) {
   const scopesTouched = new Set()
   let current = body
   let totalCleaned = 0
+  let contentsWafChanged = false
 
   // Step 0: Deep-clean "[undefined]" placeholder keys across the full payload tree
   if (cleanUndefined) {
@@ -2488,6 +3602,7 @@ export function sanitizeGeminiPayload(body, options = {}) {
   // Wrapped `{ request: { ... } }` envelope support
   if (isPlainObj(current.request)) {
     const innerRes = sanitizeGeminiPayloadInner(current.request, cfg, rulesApplied, scopesTouched)
+    if (innerRes.contentsWafChanged) contentsWafChanged = true
     if (innerRes.body !== current.request) {
       current = { ...current, request: innerRes.body }
       totalCleaned += innerRes.cleanedCount
@@ -2496,6 +3611,7 @@ export function sanitizeGeminiPayload(body, options = {}) {
 
   // Top-level payload
   const topRes = sanitizeGeminiPayloadInner(current, cfg, rulesApplied, scopesTouched)
+  if (topRes.contentsWafChanged) contentsWafChanged = true
   if (topRes.body !== current) {
     current = topRes.body
     totalCleaned += topRes.cleanedCount
@@ -2507,5 +3623,7 @@ export function sanitizeGeminiPayload(body, options = {}) {
     cleanedCount: totalCleaned,
     rulesApplied: [...rulesApplied],
     scopesTouched: [...scopesTouched],
+    customMatches: finalizeCustomMatches(customMatchTracker),
+    contentsWafChanged,
   }
 }

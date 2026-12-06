@@ -120,6 +120,9 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 GEMINI_PAYLOAD_TAG = re.compile(
     r"\Apayload-\d{4}\.\d{2}\.\d{2}-gemini-(\d+\.\d+\.\d+(?:-rc\.\d+)?)\Z"
 )
+BUNDLE_DIR_VERSION = re.compile(
+    r"\Abundle-v?(\d{1,9}\.\d{1,9}\.\d{1,9}(?:-rc\.\d{1,9})?)(?:\.[A-Za-z0-9_-]+)?\Z"
+)
 MAX_MEMBER = 512 * 1024 * 1024
 DEFAULT_MIN_AGY_VERSION = "1.5.20"
 
@@ -390,7 +393,7 @@ def durable_rename(source, target):
         fsync_dir(source.parent)
 
 
-def command(argv, timeout, code, *, capture=False, success=(0,)):
+def command(argv, timeout, code, *, capture=False, success=(0,), purchase_required_exit=None):
     # Only fixed commands against root-owned paths reach here. Kill a fetcher's
     # verifier too if the outer timeout expires. Nothing in child output is logged.
     try:
@@ -413,6 +416,8 @@ def command(argv, timeout, code, *, capture=False, success=(0,)):
                     pass
                 child.wait()
                 raise fail(code + "_timeout") from None
+            if purchase_required_exit is not None and result == purchase_required_exit:
+                raise Failure(403, "gemini_purchase_required")
             if result not in success:
                 raise fail(code)
             if capture:
@@ -633,6 +638,15 @@ def version_order(value):
     return int(major), int(minor), int(patch), rc is None, int(rc or 0)
 
 
+def _normalize_release_version(value):
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if cleaned.startswith("v"):
+        cleaned = cleaned[1:]
+    return cleaned if version_order(cleaned) is not None else None
+
+
 def read_verifier(path):
     result = parse_json(read_root(path, 1024))
     if (
@@ -732,6 +746,14 @@ class Maintenance:
         if default is None:
             if catalog:
                 raise ValueError("local-only Gemini bundle must have an empty release catalog")
+            pub_pin_block = descriptor.get("geminiPublicKeyPin")
+            pub_pin = (
+                pub_pin_block.get("crag-license-public.pem")
+                if isinstance(pub_pin_block, dict)
+                else None
+            )
+            if valid_pin(pub_pin):
+                pins = {"crag-license-public.pem": pub_pin}
         else:
             if (
                 len(catalog) != 1
@@ -762,7 +784,9 @@ class Maintenance:
                 or not all(map(valid_pin, pins.values()))
             ):
                 raise ValueError("invalid Gemini asset pins")
-        self.crag_bundle = set(pins) == set(CRAG_ASSETS)
+        self.crag_bundle = set(pins) == set(CRAG_ASSETS) or (
+            default is None and "crag-license-public.pem" in pins
+        )
         files = descriptor.get("files")
         if not isinstance(files, list):
             raise ValueError("missing egress pin")
@@ -802,9 +826,11 @@ class Maintenance:
             os.close(fd)
 
     def resolve_release(self, release_id):
-        if self.release is None:
-            raise fail("local_payload_source_required", 409)
-        if release_id is None or release_id == self.release["id"]:
+        if release_id is None:
+            if self.release is None:
+                raise fail("local_payload_source_required", 409)
+            return {**self.release, "pinned": True}
+        if self.release is not None and release_id == self.release["id"]:
             return {**self.release, "pinned": True}
         if self.crag_bundle:
             match = GEMINI_PAYLOAD_TAG.fullmatch(release_id)
@@ -812,9 +838,11 @@ class Maintenance:
                 return {
                     "id": release_id,
                     "version": match.group(1),
-                    "cli_version": self.release["cli_version"],
+                    "cli_version": self.release["cli_version"] if self.release else "1.5.20",
                     "pinned": False,
                 }
+        if self.release is None:
+            raise fail("local_payload_source_required", 409)
         raise fail("unknown_release", 400)
 
     def start_job(self, action, release_id):
@@ -945,6 +973,17 @@ class Maintenance:
             "fail" if pending else "pass",
             "gemini_maintenance_incomplete" if pending else None,
         )
+        host_bundle_ver = self.bundle_version()
+        control_ver = self.control_plane_version()
+        if host_bundle_ver is not None and control_ver is not None:
+            bundle_outdated = version_order(host_bundle_ver) < version_order(
+                control_ver
+            )
+            check(
+                "host_bundle",
+                "warning" if bundle_outdated else "pass",
+                "gemini_host_bundle_outdated" if bundle_outdated else None,
+            )
         payload = self.payload_status(pending)
         assessment = {
             "installed": "pass",
@@ -1059,15 +1098,18 @@ class Maintenance:
             "checks": checks,
             "job": job,
             **({"supports_remote_releases": True} if self.crag_bundle else {}),
+            **({"host_bundle_version": host_bundle_ver} if host_bundle_ver else {}),
+            **({"control_plane_version": control_ver} if control_ver else {}),
         }
 
     def can_update(self, version, cli_version, target_version=None, target_cli_version=None):
-        if self.release is None:
+        effective_target = target_version or (self.release["version"] if self.release else None)
+        if effective_target is None:
             return False
         installed = version_order(version)
-        target = version_order(target_version or self.release["version"])
+        target = version_order(effective_target)
         cli = version_order(cli_version)
-        target_cli = version_order(target_cli_version or self.release["cli_version"])
+        target_cli = version_order(target_cli_version or (self.release["cli_version"] if self.release else None))
         return (
             installed is not None
             and target is not None
@@ -1084,6 +1126,43 @@ class Maintenance:
             ).hexdigest()
         except (OSError, ValueError):
             return None
+
+    def bundle_version(self):
+        try:
+            raw = read_optional(self.bundle / "VERSION", 128)
+            if raw is not None:
+                parsed = _normalize_release_version(raw.decode("utf-8"))
+                if parsed is not None:
+                    return parsed
+        except (OSError, ValueError, UnicodeDecodeError):
+            pass
+        match = BUNDLE_DIR_VERSION.fullmatch(self.bundle.name)
+        return _normalize_release_version(match[1]) if match else None
+
+    def control_plane_version(self):
+        dir_fd = -1
+        fd = -1
+        try:
+            dir_fd = os.open(
+                self.install, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            )
+            fd = os.open(
+                "VERSION", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd
+            )
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 128:
+                return None
+            raw = os.read(fd, 129)
+            if not 0 < len(raw) <= 128:
+                return None
+            return _normalize_release_version(raw.decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if dir_fd >= 0:
+                os.close(dir_fd)
 
     def unit_bytes(self):
         return read_optional(self.unit, 65536)
@@ -1920,6 +1999,17 @@ class Maintenance:
         except (OSError, ValueError):
             return False
 
+    def subscription_directory(self):
+        unit = self.unit_bytes()
+        if unit is not None:
+            configured = self.unit_args(unit).get("--crag-host-dir")
+            if configured:
+                return canonical(configured).parent
+        data = self.install / "data"
+        if not data.is_dir() and (self.install / "src/data").is_dir():
+            data = self.install / "src/data"
+        return data / "crag-gemini-subscription"
+
     def stage_pinned(self):
         if self.release is None:
             raise fail("local_payload_source_required", 409)
@@ -1942,6 +2032,8 @@ class Maintenance:
             str(self.descriptor),
             "--dest",
             str(source),
+            "--subscription-dir",
+            str(self.subscription_directory()),
         ]
         existing_agy = self.current / "agy"
         try:
@@ -1949,7 +2041,7 @@ class Maintenance:
             argv.extend(["--reuse-agy", str(existing_agy)])
         except (OSError, ValueError):
             pass
-        command(argv, 600, "fetch_failed")
+        command(argv, 600, "fetch_failed", purchase_required_exit=3)
         self.phase("verifying")
         expected_assets = CRAG_ASSETS if self.crag_bundle else ASSETS
         if not all(hash_pin(source / name, self.pins[name]) for name in expected_assets):
@@ -2031,6 +2123,8 @@ class Maintenance:
             str(source),
             "--tag",
             target["id"],
+            "--subscription-dir",
+            str(self.subscription_directory()),
         ]
         existing_agy = self.current / "agy"
         try:
@@ -2038,7 +2132,7 @@ class Maintenance:
             argv.extend(["--reuse-agy", str(existing_agy)])
         except (OSError, ValueError):
             pass
-        command(argv, 600, "fetch_failed")
+        command(argv, 600, "fetch_failed", purchase_required_exit=3)
         self.phase("verifying")
         pubkey_pin = self.pins["crag-license-public.pem"]
         if not hash_pin(source / "crag-license-public.pem", pubkey_pin):

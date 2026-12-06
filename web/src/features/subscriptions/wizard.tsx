@@ -173,6 +173,7 @@ export function SubscriptionWizard({
         )}
         {loading && <p>正在加载方案、槽位和用户…</p>}
         <form
+          autoComplete='off'
           className='space-y-4'
           onSubmit={(e) => {
             e.preventDefault()

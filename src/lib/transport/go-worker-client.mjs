@@ -2694,7 +2694,16 @@ export function probeWorkerAttemptGuard(exec, opts = {}) {
   return probeAttemptGuard(exec, opts)
 }
 
-export async function ensureWorkerCredential(exec, { force = false, skewMs = REFRESH_SKEW_MS } = {}) {
+export async function ensureWorkerCredential(
+  exec,
+  { force = false, skewMs = REFRESH_SKEW_MS, signal, negativeCacheMs, bypassNegativeCache = false } = {},
+) {
+  if (signal?.aborted) {
+    const err = new Error('OAuth credential refresh aborted')
+    err.name = 'AbortError'
+    err.code = 'ABORT_ERR'
+    throw err
+  }
   if (isCrsMock()) {
     return {
       ok: true,
@@ -2735,46 +2744,58 @@ export async function ensureWorkerCredential(exec, { force = false, skewMs = REF
 
   const snapshotRefresh = String(credential.refresh_token || '')
   const lockKey = String(exec.homeDir || exec.vm?.id || 'credential')
-  return withCredentialRefreshLock(lockKey, async () => {
-    if (exec?.homeDir) relinkPanelCredential(exec.homeDir)
-    const live = readWorkerCredentialFile(exec.homeDir) || credential
-    const liveRefresh = String(live?.refresh_token || '')
-    if (snapshotRefresh && liveRefresh && snapshotRefresh !== liveRefresh) {
-      return {
-        ok: true,
-        status: 200,
-        refreshed: false,
-        refresh_class: 'already_fresh',
-        credential: credentialSummary(live, Date.now()),
+  const readStamp = () => String(readWorkerCredentialFile(exec.homeDir)?.refresh_token || '')
+  return withCredentialRefreshLock(
+    lockKey,
+    async () => {
+      if (exec?.homeDir) relinkPanelCredential(exec.homeDir)
+      const live = readWorkerCredentialFile(exec.homeDir) || credential
+      const liveRefresh = String(live?.refresh_token || '')
+      if (snapshotRefresh && liveRefresh && snapshotRefresh !== liveRefresh) {
+        return {
+          ok: true,
+          status: 200,
+          refreshed: false,
+          refresh_class: 'already_fresh',
+          credential: credentialSummary(live, Date.now()),
+        }
       }
-    }
-    const liveNow = Date.now()
-    if (!force && !needsRefresh(live.expires_at, liveNow, skewMs) && !isApiKeyMode(live.type || live.mode)) {
-      return {
-        ok: true,
-        status: 200,
-        refreshed: false,
-        refresh_class: 'already_fresh',
-        credential: credentialSummary(live, liveNow),
+      const liveNow = Date.now()
+      if (!force && !needsRefresh(live.expires_at, liveNow, skewMs) && !isApiKeyMode(live.type || live.mode)) {
+        return {
+          ok: true,
+          status: 200,
+          refreshed: false,
+          refresh_class: 'already_fresh',
+          credential: credentialSummary(live, liveNow),
+        }
       }
-    }
-    // The panel worker only refreshes inside its own 5-minute window; an early
-    // scheduled refresh has to force it.
-    const result = await runSlotOauth(exec, 'refresh', { force: !!force || skewMs > REFRESH_SKEW_MS })
-    const body = result?.body || {}
-    const refreshedCredential = readWorkerCredentialFile(exec.homeDir)
-    const mapped = {
-      ok: !!result?.ok,
-      status: result?.status || 0,
-      refreshed: !!body.refreshed,
-      refresh_class: result?.ok ? (body.refreshed ? 'rotated' : 'already_fresh') : undefined,
-      credential: result?.ok ? credentialSummary({ ...(refreshedCredential || {}), ...body }, Date.now()) : undefined,
-      error: result?.ok ? undefined : body.error,
-      attempt_guard: result?.attempt_guard,
-    }
-    if (!mapped.ok) mapped.refresh_class = classifyCredentialRefresh(mapped)
-    return mapped
-  })
+      // The panel worker only refreshes inside its own 5-minute window; an early
+      // scheduled refresh has to force it.
+      const result = await runSlotOauth(exec, 'refresh', { force: !!force || skewMs > REFRESH_SKEW_MS })
+      const body = result?.body || {}
+      const refreshedCredential = readWorkerCredentialFile(exec.homeDir)
+      const mapped = {
+        ok: !!result?.ok,
+        status: result?.status || 0,
+        refreshed: !!body.refreshed,
+        refresh_class: result?.ok ? (body.refreshed ? 'rotated' : 'already_fresh') : undefined,
+        credential: result?.ok ? credentialSummary({ ...(refreshedCredential || {}), ...body }, Date.now()) : undefined,
+        error: result?.ok ? undefined : body.error,
+        attempt_guard: result?.attempt_guard,
+      }
+      if (!mapped.ok) mapped.refresh_class = classifyCredentialRefresh(mapped)
+      return mapped
+    },
+    {
+      singleflight: true,
+      signal,
+      ...(negativeCacheMs !== undefined ? { negativeCacheMs } : {}),
+      bypassNegativeCache,
+      negativeCacheStamp: readStamp,
+      isNegativeCacheValid: (stamp) => !stamp || readStamp() === stamp,
+    },
+  )
 }
 
 export function credentialSummary(credential, now = Date.now()) {
@@ -2990,7 +3011,11 @@ export async function callWorkerPost(
   }
 }
 
-export async function callWorkerGet(exec, requestPath, { timeoutMs = 30000, signal } = {}) {
+export async function callWorkerGet(
+  exec,
+  requestPath,
+  { timeoutMs = 30000, signal, requireInternalToken = false, maxResponseBytes } = {},
+) {
   if (isCrsMock()) {
     if (requestPath === '/internal/v1/models') {
       return {
@@ -3059,8 +3084,8 @@ export async function callWorkerGet(exec, requestPath, { timeoutMs = 30000, sign
     return runSlotOauth(exec, 'usage', { timeoutMs })
   }
   try {
-    const response = await workerRequest(exec, { requestPath, timeoutMs, signal })
-    const data = await readAll(response)
+    const response = await workerRequest(exec, { requestPath, timeoutMs, signal, requireInternalToken })
+    const data = maxResponseBytes != null ? await readAll(response, maxResponseBytes) : await readAll(response)
     return {
       ok: response.statusCode >= 200 && response.statusCode < 300,
       status: response.statusCode || 0,

@@ -226,6 +226,7 @@ export function LoginPage() {
               <Label htmlFor='password'>密码</Label>
               <PasswordInput
                 id='password'
+                allowAutofill
                 className='bg-background [&_input]:h-11'
                 placeholder='请输入密码'
                 required
