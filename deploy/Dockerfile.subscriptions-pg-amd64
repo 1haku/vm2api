@@ -1,0 +1,34 @@
+# Assemble the home x86 release from a digest-pinned official base, tested web output
+# and the approved fork worker. Rebuild the worker whenever its source tree changes.
+ARG WEB_IMAGE
+ARG OFFICIAL_IMAGE
+ARG WORKER_IMAGE
+FROM ${WEB_IMAGE} AS ui
+FROM ${WORKER_IMAGE} AS worker
+FROM postgres:18-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35 AS pgtools
+RUN mkdir -p /out/lib && cp /usr/lib/postgresql/18/bin/pg_dump /usr/lib/postgresql/18/bin/pg_restore /out/ \
+    && cp -L "$(ldd /out/pg_dump | awk '/libpq.so.5/ {print $3}')" /out/lib/libpq.so.5
+
+FROM ${OFFICIAL_IMAGE}
+ARG CUSTOM_REVISION
+ARG WORKER_SHA256
+WORKDIR /opt/vm2api
+COPY --from=pgtools /out /opt/vm2api-pg18
+COPY scripts/pg18-tool.sh /usr/local/bin/pg_dump
+RUN chmod 755 /usr/local/bin/pg_dump && ln -sf pg_dump /usr/local/bin/pg_restore \
+    && pg_dump --version | grep -E ' 18\.' && pg_restore --version | grep -E ' 18\.'
+RUN rm -rf src scripts web/dist image-config
+COPY --from=worker /opt/vm2api/image-bin/kin-worker image-bin/kin-worker
+RUN test -n "$WORKER_SHA256" && echo "$WORKER_SHA256  image-bin/kin-worker" | sha256sum -c -
+COPY --from=worker /opt/vm2api/node_modules/tiktoken node_modules/tiktoken
+COPY package.json package-lock.json VERSION CHANGELOG.md ./
+COPY src src
+COPY scripts scripts
+COPY --from=ui /build/web/dist web/dist
+COPY deploy/payload.json deploy/payload.json
+COPY scripts/docker-entrypoint.sh /usr/local/bin/vm2api-entrypoint
+RUN chmod 755 /usr/local/bin/vm2api-entrypoint && rm -f src/lib/oauth/auth.js && cp -a src/config image-config \
+    && node -e 'require("tiktoken"); const fs=require("fs"), l=require("./package-lock.json"); for(const n of Object.keys(require("./package.json").dependencies)){ const k="node_modules/"+n; if(JSON.parse(fs.readFileSync(k+"/package.json")).version!==l.packages[k].version)throw Error("dependency version: "+n) }' \
+    && test -n "$CUSTOM_REVISION" && node scripts/subscriptions-manifest.mjs "$CUSTOM_REVISION"
+ENV VM2API_CUSTOM_BUILD=subscriptions-v8
+LABEL org.opencontainers.image.revision=$CUSTOM_REVISION
