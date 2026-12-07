@@ -72,7 +72,7 @@ export function usageRecords(db, params, userId, admin = false) {
     .all(...values, size, (page - 1) * size)
   const trend = db
     .prepare(
-      `SELECT strftime('%Y-%m-%d',l.created_at,'+8 hours') AS day,${select} FROM usage_logs l ${cond} GROUP BY day ORDER BY day`,
+      `SELECT to_char(l.created_at::timestamptz AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD') AS day,${select} FROM usage_logs l ${cond} GROUP BY day ORDER BY day`,
     )
     .all(...values)
   const models = db

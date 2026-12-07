@@ -1,9 +1,8 @@
 /**
- * Backup pipeline primitives (supports both SQLite and PostgreSQL).
+ * PostgreSQL 18 backup pipeline primitives.
  *
- * SQLite mode: VACUUM INTO online-consistent snapshot + tar.gz.
- * PostgreSQL mode: `pg_dump --format=custom` (preferred) with a streaming
- * pure-JS NDJSON.gz logical snapshot fallback when `pg_dump` is not installed.
+ * Uses `pg_dump --format=custom` (preferred) with a streaming pure-JS NDJSON.gz
+ * logical snapshot fallback when `pg_dump` is not installed.
  *
  * Always runs in `backup-worker.mjs` off the main event loop.
  */
@@ -14,7 +13,7 @@ import crypto from 'node:crypto'
 import readline from 'node:readline'
 import zlib from 'node:zlib'
 import { spawnSync } from 'node:child_process'
-import { getDb, getPgConfig, getPgPool, vacuumInto } from '../db/database.mjs'
+import { getDb, getPgConfig, getPgPool } from '../db/database.mjs'
 import { buildPgConnectionString } from '../db/pg/config.mjs'
 import { BackupRepo } from '../db/repos/backup-repo.mjs'
 
@@ -405,11 +404,16 @@ async function dumpPgLogicalNdjsonGz(pool, outFile) {
   try {
     await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
     const orderedTables = await orderTablesByFk(client, validTables)
+    const sequenceRows = await client.query(
+      'SELECT sequencename,last_value::text AS value FROM pg_sequences WHERE schemaname=current_schema()',
+    )
+    const sequenceValues = Object.fromEntries(sequenceRows.rows.map((r) => [r.sequencename, r.value]))
     await writeLine({
       type: 'meta',
       engine: 'postgres',
       format: 'pg_logical_ndjson_gz',
       fk_ordered: true,
+      sequences: sequenceValues,
       tables: orderedTables,
       created_at: new Date().toISOString(),
     })
@@ -509,6 +513,7 @@ export async function restorePgSnapshotJob({
     await client.query("SET LOCAL lock_timeout = '30s'")
     await client.query('SET LOCAL synchronous_commit = off')
 
+    let savedSequences = {}
     const gunzip = zlib.createGunzip()
     const stream = fs.createReadStream(dbFile).pipe(gunzip)
     const rl = readline.createInterface({ input: stream, crlfDelay: Infinity })
@@ -523,6 +528,8 @@ export async function restorePgSnapshotJob({
       if (!line) continue
       const rec = JSON.parse(line)
       if (rec.type === 'meta' && rec.fk_ordered === true && Array.isArray(rec.tables)) {
+        savedSequences = rec.sequences ?? {}
+
         const safeTables = rec.tables.filter(
           (t) => typeof t === 'string' && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(t) && t !== 'schema_migrations',
         )
@@ -572,14 +579,19 @@ export async function restorePgSnapshotJob({
     `)
     for (const { table_name: t, column_name: c, seq_name: seq } of seqRes.rows) {
       if (!seq || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(t) || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(c)) continue
-      const maxRes = await client.query(`SELECT MAX("${c}") AS max_id, COUNT(*) AS cnt FROM "${t}"`)
-      const cnt = Number(maxRes.rows[0]?.cnt || 0)
-      const maxId = Number(maxRes.rows[0]?.max_id || 1)
-      if (cnt > 0) {
-        await client.query('SELECT setval($1::regclass, $2, true)', [seq, Math.max(1, maxId)])
-      } else {
-        await client.query('SELECT setval($1::regclass, 1, false)', [seq])
+      const maxRes = await client.query(`SELECT MAX("${c}")::text AS max_id FROM "${t}"`)
+      const sequenceName = seq.split('.').at(-1).replaceAll('"', '')
+      const candidates = [maxRes.rows[0]?.max_id, savedSequences[sequenceName]]
+      if (t === 'custom_subscription_ledger' && c === 'sequence') {
+        const reset = await client.query('SELECT GREATEST(MAX(reset_ledger_rowid), MAX(daily_reset_ledger_rowid))::text AS boundary FROM custom_user_subscriptions')
+        candidates.push(reset.rows[0]?.boundary)
       }
+      let high = 0n
+      for (const value of candidates) {
+        if (value != null && BigInt(value) > high) high = BigInt(value)
+      }
+      await client.query('SELECT setval($1::regclass, $2::bigint, $3)', [seq, high > 0n ? high.toString() : '1', high > 0n])
+
     }
 
     await client.query('COMMIT')
@@ -690,107 +702,6 @@ export async function runPgBackupJob(ctx, { id, createdAt, kind = 'manual', note
       filePath = path.join(ctx.backupDir, fileName)
       fs.copyFileSync(dbSnap, filePath)
       noteOut = [note, 'tar unavailable — db-only PostgreSQL snapshot'].filter(Boolean).join(' | ')
-    }
-    try {
-      fs.chmodSync(filePath, 0o600)
-    } catch {}
-
-    const rec = repo.insert({
-      id,
-      created_at: createdAt,
-      kind,
-      status: 'ok',
-      file_path: filePath,
-      file_name: fileName,
-      size_bytes: fs.statSync(filePath).size,
-      sha256: sha256File(filePath),
-      db_bytes: dbBytes,
-      includes,
-      error: null,
-      note: noteOut,
-    })
-    applyRetention(repo, retention)
-    return rec
-  } catch (e) {
-    try {
-      repo.insert({
-        id,
-        created_at: createdAt,
-        kind,
-        status: 'failed',
-        file_path: null,
-        file_name: null,
-        size_bytes: null,
-        sha256: null,
-        db_bytes: null,
-        includes: null,
-        error: String(e.message || e).slice(0, 500),
-        note,
-      })
-    } catch {}
-    throw e
-  } finally {
-    if (tmp) {
-      try {
-        fs.rmSync(tmp, { recursive: true, force: true })
-      } catch {}
-    }
-  }
-}
-
-/**
- * Run one SQLite backup job end to end. Blocking by design — call it from a worker
- * thread (or the test process), never from the gateway's main thread.
- */
-export function runBackupJob(ctx, { id, createdAt, kind = 'manual', note = null, retention = 7 }) {
-  const repo = new BackupRepo(getDb())
-  let tmp = null
-  try {
-    fs.mkdirSync(ctx.backupDir, { recursive: true, mode: 0o700 })
-    try {
-      fs.chmodSync(ctx.backupDir, 0o700)
-    } catch {}
-    tmp = mkdtempOnDataVolume(ctx)
-
-    // 1. online-consistent DB snapshot (WAL-safe)
-    const dbSnap = path.join(tmp, 'db', 'kin.db')
-    vacuumInto(getDb(), dbSnap)
-    const dbBytes = fs.statSync(dbSnap).size
-
-    // 2. vm files + config files
-    const includes = { db: true, vms: 0, config: 0 }
-    const sha256s = { 'db/kin.db': sha256File(dbSnap) }
-    stageVmsAndConfig(ctx, tmp, includes, sha256s)
-
-    // 3. manifest
-    const manifest = {
-      version: 1,
-      tool: 'kin-gateway',
-      created_at: createdAt,
-      kind,
-      includes,
-      sha256s,
-    }
-    fs.writeFileSync(path.join(tmp, 'manifest.json'), JSON.stringify(manifest, null, 2))
-
-    // 4. archive (tar.gz preferred; gzipped db fallback)
-    let filePath
-    let fileName
-    let noteOut = note
-    if (tarAvailable()) {
-      fileName = `kin-backup-${stamp(new Date(createdAt))}.tar.gz`
-      filePath = path.join(ctx.backupDir, fileName)
-      const r = spawnSync('tar', ['-czf', filePath, '-C', tmp, '.'], { stdio: 'pipe' })
-      if (r.status !== 0) {
-        throw new Error(`tar failed: ${String(r.stderr || '').slice(0, 300)}`)
-      }
-    } else {
-      fileName = `kin-backup-${stamp(new Date(createdAt))}.db.gz`
-      filePath = path.join(ctx.backupDir, fileName)
-      fs.writeFileSync(filePath, zlib.gzipSync(fs.readFileSync(dbSnap)))
-      noteOut = [note, 'tar unavailable — db-only gzip snapshot (vm files rebuilt from DB on restore)']
-        .filter(Boolean)
-        .join(' | ')
     }
     try {
       fs.chmodSync(filePath, 0o600)

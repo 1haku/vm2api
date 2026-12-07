@@ -2,7 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
+import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
 import { AccountsRepo } from '../../src/lib/db/repos/accounts-repo.mjs'
 import { VmsRepo } from '../../src/lib/db/repos/vms-repo.mjs'
 import { observeCodexWeekly } from '../../src/lib/protocol/codex-weekly-reset.mjs'
@@ -12,8 +13,7 @@ test('admin can enable official weekly reset for a token-only Claude Max slot', 
   const gw = await startGateway()
   let db
   try {
-    db = new DatabaseSync(path.join(gw.project, 'data', 'kin.db'))
-    db.exec('PRAGMA busy_timeout=5000')
+    db = await createPgSyncDb(resolvePgConfig({ connectionString: gw.pgUrl }))
     const vm = { id: 'ClaudeMain', claude: { has_access: true, account_tier: 'max' } }
     fs.writeFileSync(path.join(gw.project, 'vms', vm.id + '.json'), JSON.stringify(vm))
     new VmsRepo(db).upsertFromVmJson(vm)
@@ -46,8 +46,7 @@ test('Codex plan follows a same-deadline early reset through real panel routes w
   const gw = await startGateway()
   let db
   try {
-    db = new DatabaseSync(path.join(gw.project, 'data', 'kin.db'))
-    db.exec('PRAGMA busy_timeout=5000')
+    db = await createPgSyncDb(resolvePgConfig({ connectionString: gw.pgUrl }))
     const now = Date.now(),
       end = new Date(now + 86400000).toISOString()
     const vm = {
@@ -133,8 +132,7 @@ test('official weekly plan is configurable by admins only and user views hide th
   let db
   try {
     const vm = JSON.parse(fs.readFileSync(path.join(gw.project, 'vms', 'vm-sim-01.json'), 'utf8'))
-    db = new DatabaseSync(path.join(gw.project, 'data', 'kin.db'))
-    db.exec('PRAGMA busy_timeout=5000')
+    db = await createPgSyncDb(resolvePgConfig({ connectionString: gw.pgUrl }))
     const accounts = new AccountsRepo(db),
       id = vm.claude.account_uuid
     const account = accounts.get(id) || accounts.insert({ account_id: id, vm_id: vm.id })

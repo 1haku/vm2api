@@ -23,6 +23,7 @@
  */
 
 import crypto from 'node:crypto'
+import { normalizeRequestBodyMetrics } from '../../core/request-size.mjs'
 import {
   archiveReferencedRefusalEvidencePgAsync,
   pruneOrphanedRefusalEvidencePgAsync,
@@ -43,6 +44,10 @@ const USAGE_LOG_COLUMN_SPECS = Object.freeze([
   ['duration_ms', 'bigint'],
   ['api_key_kind', 'text'],
   ['api_key_id', 'text'],
+  ['subscription_id', 'text'],
+  ['custom_request_body_metrics', 'text'],
+  ['custom_resource_kind', 'text'],
+  ['custom_resource_name', 'text'],
   ['vm_id', 'text'],
   ['account_id', 'text'],
   ['workspace', 'text'],
@@ -346,6 +351,10 @@ export function usageLogToRow(rec = {}) {
   return USAGE_LOG_COLUMNS.map((c) => {
     if (c === 'id') return stripNul(rec.id ?? rec.request_id ?? crypto.randomUUID())
     if (c === 'created_at') return stripNul(rec.created_at ?? rec.ts ?? new Date().toISOString())
+    if (c === 'custom_request_body_metrics') {
+      const metrics = normalizeRequestBodyMetrics(rec[c])
+      return metrics ? safeJsonStringify(metrics) : null
+    }
     if (c === 'ip_address') return stripNul(rec.ip_address ?? rec.ip ?? null)
     if (c === 'stream') return rec.stream ? 1 : 0
     if (c === 'has_tools') return rec.has_tools == null ? null : rec.has_tools ? 1 : 0

@@ -469,24 +469,8 @@ export function getRefusalEvidenceAttempts(db = getDb(), requestId) {
   return getRefusalEvidence(db, requestId)?.attempts || []
 }
 
-/**
- * Check whether an archived `usage_logs` summary row belongs to `ownerUserId`
- * using the exact same ownership semantics as `ownerPred` in `usage-log-preds.mjs`:
- * own `user_id`, one of their live (`deleted_at IS NULL`) API keys, or `vm_owner_user_id`.
- */
-export function evidenceSummaryBelongsToOwner(db, summaryRow, ownerUserId) {
+// An archived row belongs to its recorded caller, including after a key transfer.
+export function evidenceSummaryBelongsToOwner(_db, summaryRow, ownerUserId) {
   if (!summaryRow || typeof summaryRow !== 'object') return false
-  const owner = String(ownerUserId || '').trim()
-  if (!owner) return true
-  if (summaryRow.user_id != null && String(summaryRow.user_id) === owner) return true
-  if (summaryRow.vm_owner_user_id != null && String(summaryRow.vm_owner_user_id) === owner) return true
-  if (summaryRow.api_key_id && db && typeof db.prepare === 'function') {
-    try {
-      const hit = db
-        .prepare('SELECT 1 AS ok FROM api_keys WHERE id = ? AND user_id = ? AND deleted_at IS NULL LIMIT 1')
-        .get(summaryRow.api_key_id, owner)
-      if (hit) return true
-    } catch {}
-  }
-  return false
+  return !ownerUserId || String(summaryRow.user_id ?? '') === String(ownerUserId)
 }

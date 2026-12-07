@@ -533,6 +533,7 @@ export function CragGeminiKernelRow({
           enabled={canEdit}
           tag={resolvedTarget?.tag || geminiPin?.tag}
           showVersionPicker
+          showSystemInstall={false}
         />
 
         {payload?.issue && !payloadReady ? (

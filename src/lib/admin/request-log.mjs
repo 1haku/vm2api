@@ -19,17 +19,8 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { redactSecrets } from '../core/security.mjs'
 import { sanitizeErrorDetailsForLog, sanitizeErrorToken } from '../core/errors.mjs'
-import {
-  DB_INSTANCE_ID,
-  getDb,
-  getDbPath,
-  getPgPool,
-  isDbOpen,
-  resolveStoreDb,
-  withSavepoint,
-  withTransaction,
-} from '../db/database.mjs'
-import { runSqliteRetentionCleanup, usagePoolEnabled, usageRead } from '../db/sqlite-pool.mjs'
+import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen, resolveStoreDb, withSavepoint, withTransaction } from '../db/database.mjs'
+import { usagePoolEnabled, usageRead } from '../db/sqlite-pool.mjs'
 import { enqueueWrite, writeBehindArmed } from '../db/write-behind.mjs'
 import { getPgLogWriter, runRetentionCleanupAsync } from '../db/pg/pg-log-writer.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
@@ -1660,19 +1651,12 @@ export class RequestLogStore {
   }
 
   _dashboardCacheScope() {
-    if (this.db?.engine === 'postgres') return 'pg'
-    if (isDbOpen() && this.db === getDb()) return 'sqlite'
-    return String(this.db?.[DB_INSTANCE_ID] || 'isolated')
+    if (isDbOpen() && this.db === getDb()) return 'pg'
+    return String(this.db?.[DB_INSTANCE_ID] || 'pg')
   }
 
   _canUseReadPool() {
     return usagePoolEnabled() && isDbOpen() && this.db === getDb()
-  }
-
-  _canUseSqliteCleanupWorker() {
-    if (!this._canUseReadPool()) return false
-    const dbPath = getDbPath()
-    return typeof dbPath === 'string' && dbPath.length > 0 && dbPath !== ':memory:'
   }
 
   totals() {
@@ -1798,7 +1782,7 @@ export class RequestLogStore {
       params.push(ownerId)
       const p = `$${params.length}`
       condParts.push(
-        `(user_id = ${p} OR COALESCE(api_key_id, '') IN (SELECT id FROM api_keys WHERE user_id = ${p} AND deleted_at IS NULL) OR vm_owner_user_id = ${p})`,
+        `user_id = ${p}`,
       )
     }
     const where = condParts.length ? `WHERE ${condParts.join(' AND ')}` : ''
@@ -1821,7 +1805,7 @@ export class RequestLogStore {
       attParams.push(ownerId)
       const p = `$${attParams.length}`
       attConds.push(
-        `request_id IN (SELECT request_id FROM usage_logs WHERE (user_id = ${p} OR COALESCE(api_key_id, '') IN (SELECT id FROM api_keys WHERE user_id = ${p} AND deleted_at IS NULL) OR vm_owner_user_id = ${p}))`,
+        `request_id IN (SELECT request_id FROM usage_logs WHERE user_id = ${p})`,
       )
     }
     const attWhere = attConds.length ? `WHERE ${attConds.join(' AND ')}` : ''
@@ -2131,7 +2115,7 @@ export class RequestLogStore {
       max_mb: this.maxMb,
       muted_error_classes: this.mutedErrorClasses.slice(),
       recent_normal: this._recentNormalCount,
-      backend: this.db?.engine === 'postgres' ? 'postgres' : 'sqlite',
+      backend: 'postgres',
       jsonl_mirror: this.jsonlMirror,
       total_rows: this._snapshotTotalRows(),
       inflight_count: this._snapshotInflightCount(),
@@ -2155,7 +2139,7 @@ export class RequestLogStore {
         }
         this._cleanupLegacyFiles(this.retainDays, this.root)
         this._cleanupLegacyFiles(this.debugRetainDays, path.join(this.root, 'debug'))
-        this._cleanupEvidence()
+        await this._cleanupEvidenceAsync()
         return result
       } catch (err) {
         console.warn('[request-log] async retention cleanup failed:', err?.message || err)
@@ -2170,9 +2154,7 @@ export class RequestLogStore {
 
   /**
    * Retention: delete rows older than retain windows, then enforce max_mb.
-   * On PostgreSQL with an async pool, runs non-blocking ctid-batched cleanup off
-   * the main thread; on pooled file-backed SQLite, runs in a writable worker
-   * thread so DELETEs/WAL checkpointing never stall the main event loop.
+   * Runs non-blocking ctid-batched cleanup on PostgreSQL when an async pool is available.
    */
   cleanup() {
     const opts = {
@@ -2183,15 +2165,11 @@ export class RequestLogStore {
     this._invalidateTotalRowsCache()
 
     const pool = this._resolvePgPool()
-    if (this.db?.engine === 'postgres' && pool && typeof pool.query === 'function') {
+    if (pool && typeof pool.query === 'function') {
       return this._runAsyncCleanup(() => runRetentionCleanupAsync(pool, opts))
     }
 
     const attemptsCutoff = new Date(Date.now() - Math.max(1, Number(this.retainDays) || 7) * 86400_000).toISOString()
-    if (this._canUseSqliteCleanupWorker()) {
-      const dbPath = getDbPath()
-      return this._runAsyncCleanup(() => runSqliteRetentionCleanup({ dbPath, opts, attemptsCutoff }))
-    }
 
     let result = null
     try {
@@ -2220,6 +2198,16 @@ export class RequestLogStore {
   _cleanupEvidence() {
     try {
       this._evidenceStore?.cleanup?.()
+    } catch {}
+  }
+
+  async _cleanupEvidenceAsync() {
+    try {
+      if (typeof this._evidenceStore?.cleanupAsync === 'function') {
+        await this._evidenceStore.cleanupAsync()
+      } else {
+        this._evidenceStore?.cleanup?.()
+      }
     } catch {}
   }
 

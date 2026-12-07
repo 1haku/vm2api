@@ -2,9 +2,11 @@ import { estimateSubscriptionInput } from '../../src/lib/admin/subscription-esti
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { fork } from 'node:child_process'
+import { once } from 'node:events'
 import os from 'node:os'
 import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { SubscriptionsRepo } from '../../src/lib/db/repos/subscriptions-repo.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
@@ -19,11 +21,12 @@ import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { setPriceCatalogTestHooks } from '../../src/lib/admin/price-catalog.mjs'
 import { calculateCost } from '../../src/lib/admin/pricing.mjs'
 
-function setup(t, config = {}) {
+async function setup(t, config = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'subscription-test-'))
-  const db = createDatabase({ dataDir: dir })
-  t.after(() => {
-    db.close()
+  const fixture = await openTestDatabase()
+  const { db } = fixture
+  t.after(async () => {
+    await fixture.close()
     fs.rmSync(dir, { recursive: true, force: true })
   })
   for (const id of ['a', 'b', 'c'])
@@ -44,12 +47,12 @@ function setup(t, config = {}) {
   repo.assign({ group_id: plan.id, user_ids: ['a', 'b'] }, 'admin')
   const a = { id: 'key-a', user_id: 'a', group_id: plan.id }
   const b = { id: 'key-b', user_id: 'b', group_id: plan.id }
-  return { dir, db, repo, plan, a, b }
+  return { dir, db, repo, plan, a, b, schemaUrl: fixture.schemaUrl }
 }
 const body = { model: 'claude-sonnet-4-6', max_tokens: 100, messages: [{ role: 'user', content: 'hello' }] }
 
-test('image admission reserves image output rates and settles actual cost once with normal quota enforcement', (t) => {
-  const { repo, db, a } = setup(t, { daily_limit_usd: 2, weekly_limit_usd: 3, subscription_concurrency: 3 })
+test('image admission reserves image output rates and settles actual cost once with normal quota enforcement', async (t) => {
+  const { repo, db, a } = await setup(t, { daily_limit_usd: 2, weekly_limit_usd: 3, subscription_concurrency: 3 })
   const input = { model: 'gpt-image-2.5-flare', prompt: 'a square', n: 2 }
   const admitted = repo.reserve(a, 'images', input, { imageOnly: true })
   assert.ok(admitted.reserved >= 0.98304, 'two images must reserve image-output cost, not zero text-output cost')
@@ -62,8 +65,8 @@ test('image admission reserves image output rates and settles actual cost once w
   assert.equal(db.prepare('SELECT COUNT(*) n FROM custom_subscription_reservations').get().n, 0)
 })
 
-test('long history reservation is bounded by catalog context while pending, balance and settlement stay enforced', (t) => {
-  const { repo, db, a } = setup(t, { daily_limit_usd: 150, weekly_limit_usd: 375, subscription_concurrency: 10 })
+test('long history reservation is bounded by catalog context while pending, balance and settlement stay enforced', async (t) => {
+  const { repo, db, a } = await setup(t, { daily_limit_usd: 150, weekly_limit_usd: 375, subscription_concurrency: 10 })
   const settings = new SettingsRepo(db)
   settings.set('price_catalog_modelsdev', { openai: { 'gpt-6-astra': { context: 1_050_000 } } })
   setPriceCatalogTestHooks({ settings, backgroundRefresh: false })
@@ -110,8 +113,8 @@ test('long history reservation is bounded by catalog context while pending, bala
   assert.equal(db.prepare('SELECT COUNT(*) n FROM custom_subscription_reservations').get().n, 0)
 })
 
-test('eight long-replay requests fit the remaining quota without inflating short reasoning into the long-context tier', (t) => {
-  const { repo, db, a } = setup(t, { daily_limit_usd: 150, weekly_limit_usd: 375, subscription_concurrency: 8 })
+test('eight long-replay requests fit the remaining quota without inflating short reasoning into the long-context tier', async (t) => {
+  const { repo, db, a } = await setup(t, { daily_limit_usd: 150, weekly_limit_usd: 375, subscription_concurrency: 8 })
   const sub = repo.entitlement(a)
   repo.settle('spent', sub.id, 76.7532)
   const input = Array.from({ length: 120 }, () => ({
@@ -147,8 +150,8 @@ test('eight long-replay requests fit the remaining quota without inflating short
   assert.equal(JSON.stringify(request), original)
 })
 
-test('2.6MB long history can use a $21.9264 remaining balance while real costs and parallel reservations stay enforced', (t) => {
-  const { repo, db, a } = setup(t, { daily_limit_usd: 150, weekly_limit_usd: 375, subscription_concurrency: 8 })
+test('2.6MB long history can use a $21.9264 remaining balance while real costs and parallel reservations stay enforced', async (t) => {
+  const { repo, db, a } = await setup(t, { daily_limit_usd: 150, weekly_limit_usd: 375, subscription_concurrency: 8 })
   const sub = repo.entitlement(a)
   repo.settle('prior-spend', sub.id, 128.0736371)
   const input = Array.from({ length: 108 }, () => ({
@@ -183,8 +186,8 @@ test('2.6MB long history can use a $21.9264 remaining balance while real costs a
   )
 })
 
-test('large encoded requests no longer exhaust healthy balances; real output and pending costs remain gated', (t) => {
-  const { repo, db, a } = setup(t, { daily_limit_usd: 150, weekly_limit_usd: 375, subscription_concurrency: 3 })
+test('large encoded requests no longer exhaust healthy balances; real output and pending costs remain gated', async (t) => {
+  const { repo, db, a } = await setup(t, { daily_limit_usd: 150, weekly_limit_usd: 375, subscription_concurrency: 3 })
   const initial = repo.entitlement(a)
   repo.settle('prior-spend', initial.id, 44.07762688)
   const request = {
@@ -228,8 +231,8 @@ test('large encoded requests no longer exhaust healthy balances; real output and
   )
 })
 
-test('mapped approval reserves target-model cost and enforces concurrency and revocation', (t) => {
-  const { repo, db, a } = setup(t, { subscription_concurrency: 1 })
+test('mapped approval reserves target-model cost and enforces concurrency and revocation', async (t) => {
+  const { repo, db, a } = await setup(t, { subscription_concurrency: 1 })
   const request = { model: 'gpt-6-luna', input: 'review', max_output_tokens: 100 }
   const sub = repo.reserve(a, 'free-review', request)
   assert.ok(sub.reserved > 0)
@@ -246,11 +249,11 @@ test('mapped approval reserves target-model cost and enforces concurrency and re
   assert.throws(() => repo.reserve(a, 'revoked', request), /订阅/)
 })
 
-test('reassigning revoked subscriptions replaces remaining time without resetting usage or other users', (t) => {
+test('reassigning revoked subscriptions replaces remaining time without resetting usage or other users', async (t) => {
   const now = Date.now(),
     day = 86400000
   t.mock.timers.enable({ apis: ['Date'], now })
-  const { db, repo, plan, a, b } = setup(t)
+  const { db, repo, plan, a, b } = await setup(t)
   const initial = repo.entitlement(a),
     other = repo.entitlement(b)
   repo.settle('prior-cost', initial.id, 3.5)
@@ -277,11 +280,11 @@ test('reassigning revoked subscriptions replaces remaining time without resettin
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM custom_subscription_ledger').get().n, 1)
 })
 
-test('assignment renews active and paused subscriptions, and starts expired terms from now', (t) => {
+test('assignment renews active and paused subscriptions, and starts expired terms from now', async (t) => {
   const now = Date.now(),
     day = 86400000
   t.mock.timers.enable({ apis: ['Date'], now })
-  const { db, repo, plan, a } = setup(t)
+  const { db, repo, plan, a } = await setup(t)
   const initial = repo.entitlement(a)
   repo.assign({ group_id: plan.id, user_ids: ['a'], validity_days: 7 }, 'admin')
   assert.equal(Date.parse(repo.entitlement(a).expires_at), Date.parse(initial.expires_at) + 7 * day)
@@ -296,8 +299,8 @@ test('assignment renews active and paused subscriptions, and starts expired term
   assert.equal(Date.parse(repo.entitlement(a).expires_at), now + 2 * day)
 })
 
-test('plans sharing one slot keep quota, reservations, RPM and revocation independent', (t) => {
-  const { db, repo, plan, a } = setup(t, { subscription_concurrency: 1, group_rpm_limit: 1 })
+test('plans sharing one slot keep quota, reservations, RPM and revocation independent', async (t) => {
+  const { db, repo, plan, a } = await setup(t, { subscription_concurrency: 1, group_rpm_limit: 1 })
   const second = repo.savePlan(
     { name: 'Premium', vm_ids: ['vm-1', 'vm-1'], daily_limit_usd: 80, group_rpm_limit: 2 },
     'admin',
@@ -329,13 +332,13 @@ test('plans sharing one slot keep quota, reservations, RPM and revocation indepe
   repo.savePlan({ status: 'disabled', vm_ids: [] }, 'admin', plan.id)
   assert.deepEqual(repo.entitlement(premiumKey).vmIds, ['vm-1'])
   assert.equal(subscriptionOverview(db, [{ id: 'vm-1' }]).slots[0].subscribed_users, 2)
-  assert.throws(() => db.prepare('INSERT INTO custom_subscription_slots VALUES(?,?)').run(second.id, 'vm-1'), /UNIQUE/)
+  assert.throws(() => db.prepare('INSERT INTO custom_subscription_slots VALUES(?,?)').run(second.id, 'vm-1'), (err) => err.code === '23505')
   db.prepare("UPDATE vms SET owner_user_id='a' WHERE id='vm-2'").run()
   assert.throws(() => repo.savePlan({ name: 'Private', vm_ids: ['vm-2'] }, 'admin'), /个人/)
 })
 
-test('key aggregates cover the whole selected range, retain deleted key history, and never cross user ownership', (t) => {
-  const { db, plan } = setup(t)
+test('key aggregates cover the whole selected range, retain deleted key history, and never cross user ownership', async (t) => {
+  const { db, plan } = await setup(t)
   db.prepare('INSERT INTO api_keys(id,key,user_id,name) VALUES(?,?,?,?)').run(
     'first-key',
     'never-used-test-key',
@@ -403,8 +406,8 @@ test('key aggregates cover the whole selected range, retain deleted key history,
   assert.equal(usageRecords(db, params, 'a', false).keys[0].api_key_id, 'deleted-key')
 })
 
-test('shared slot grants separate entitlements and rejects unassigned, paused, expired users', (t) => {
-  const { db, repo, plan, a, b } = setup(t)
+test('shared slot grants separate entitlements and rejects unassigned, paused, expired users', async (t) => {
+  const { db, repo, plan, a, b } = await setup(t)
   assert.deepEqual(repo.entitlement(a).vmIds, ['vm-1'])
   assert.deepEqual(repo.entitlement(b).vmIds, ['vm-1'])
   assert.throws(() => repo.entitlement({ ...a, user_id: 'c' }), /订阅/)
@@ -420,9 +423,9 @@ test('shared slot grants separate entitlements and rejects unassigned, paused, e
   assert.equal(repo.plans().find((p) => p.id === plan.id).members, 0)
 })
 
-test('multiple keys share quota and concurrency; settlement is idempotent; reset retains history', (t) => {
+test('multiple keys share quota and concurrency; settlement is idempotent; reset retains history', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
-  const { repo, db, a, b } = setup(t, { subscription_concurrency: 1 })
+  const { repo, db, a, b } = await setup(t, { subscription_concurrency: 1 })
   const admitted = repo.reserve(a, 'request-a', body)
   assert.throws(() => repo.reserve({ ...a, id: 'second-key' }, 'request-a2', body), /并发/)
   assert.ok(repo.reserve(b, 'request-b', body))
@@ -440,15 +443,15 @@ test('multiple keys share quota and concurrency; settlement is idempotent; reset
   assert.equal(repo.list('a')[0].daily_used, 1.25)
 })
 
-test('daily-only reset preserves weekly spending, deadlines, other users, pending requests and history', (t) => {
+test('daily-only reset preserves weekly spending, deadlines, other users, pending requests and history', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-01T04:00:00Z') })
-  const { repo, db, a, b } = setup(t)
+  const { repo, db, a, b } = await setup(t)
   const sub = repo.entitlement(a)
   repo.settle('daily-before', sub.id, 25)
   repo.settle('other-user', repo.entitlement(b).id, 3)
   repo.reserve(a, 'in-flight', body)
   const before = repo.list('a')[0]
-  const ledger = db.prepare('SELECT rowid,* FROM custom_subscription_ledger').all()
+  const ledger = db.prepare('SELECT * FROM custom_subscription_ledger ORDER BY sequence').all()
   const pending = db.prepare('SELECT * FROM custom_subscription_reservations').all()
   const other = repo.list('b')[0]
   const after = repo.update(sub.id, { action: 'reset_daily' }, 'admin')
@@ -463,7 +466,7 @@ test('daily-only reset preserves weekly spending, deadlines, other users, pendin
     'expires_at',
   ])
     assert.equal(after[field], before[field], field)
-  assert.deepEqual(db.prepare('SELECT rowid,* FROM custom_subscription_ledger').all(), ledger)
+  assert.deepEqual(db.prepare('SELECT * FROM custom_subscription_ledger ORDER BY sequence').all(), ledger)
   assert.deepEqual(db.prepare('SELECT * FROM custom_subscription_reservations').all(), pending)
   assert.deepEqual(repo.list('b')[0], other)
   assert.equal(
@@ -487,9 +490,9 @@ test('daily-only reset preserves weekly spending, deadlines, other users, pendin
   assert.equal(repo.list('a')[0].weekly_used, 1)
 })
 
-test('daily-only reset cannot bypass the weekly limit', (t) => {
+test('daily-only reset cannot bypass the weekly limit', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
-  const { repo, a } = setup(t, { weekly_limit_usd: 10 })
+  const { repo, a } = await setup(t, { weekly_limit_usd: 10 })
   const sub = repo.entitlement(a)
   repo.settle('weekly-exhausted', sub.id, 10)
   repo.update(sub.id, { action: 'reset_daily' }, 'admin')
@@ -497,11 +500,11 @@ test('daily-only reset cannot bypass the weekly limit', (t) => {
   assert.throws(() => repo.reserve(a, 'still-blocked', body), /额度/)
 })
 
-test('manual quota reset restarts the weekly window, enforces it past the old boundary and keeps history', (t) => {
+test('manual quota reset restarts the weekly window, enforces it past the old boundary and keeps history', async (t) => {
   const start = Date.parse('2026-10-01T04:00:00.000Z'),
     day = 86400000
   t.mock.timers.enable({ apis: ['Date'], now: start })
-  const { db, repo, a, b } = setup(t, { daily_limit_usd: 0, weekly_limit_usd: 10 })
+  const { db, repo, a, b } = await setup(t, { daily_limit_usd: 0, weekly_limit_usd: 10 })
   const original = repo.entitlement(a),
     other = repo.entitlement(b)
   repo.settle('before-reset', original.id, 7)
@@ -547,11 +550,11 @@ test('manual quota reset restarts the weekly window, enforces it past the old bo
   assert.equal(repo.progress({ ...raw, reset_at: undefined }).weekly_reset_at, new Date(start + 14 * day).toISOString())
 })
 
-test('independent weekly rollover restores daily and weekly quota before calendar midnight', (t) => {
+test('independent weekly rollover restores daily and weekly quota before calendar midnight', async (t) => {
   const start = Date.parse('2026-10-01T04:00:00Z'),
     day = 86400000
   t.mock.timers.enable({ apis: ['Date'], now: start })
-  const { db, repo, a } = setup(t, { daily_limit_usd: 100, weekly_limit_usd: 100 })
+  const { db, repo, a } = await setup(t, { daily_limit_usd: 100, weekly_limit_usd: 100 })
   const id = repo.entitlement(a).id,
     boundary = start + 7 * day
   t.mock.timers.setTime(boundary - 60000)
@@ -570,8 +573,8 @@ test('independent weekly rollover restores daily and weekly quota before calenda
   assert.equal(db.prepare('SELECT COUNT(*) n FROM custom_subscription_ledger WHERE subscription_id=?').get(id).n, 2)
 })
 
-test('batch updates validate all members before modifying and retain quota history', (t) => {
-  const { repo, db, a, plan } = setup(t)
+test('batch updates validate all members before modifying and retain quota history', async (t) => {
+  const { repo, db, a, plan } = await setup(t)
   const subs = repo.list(),
     ids = subs.map((s) => s.id)
   repo.settle('settled', subs[0].id, 3)
@@ -596,8 +599,8 @@ test('batch updates validate all members before modifying and retain quota histo
   )
 })
 
-test('admin overview attributes usage to original caller and aggregates slots without credentials', (t) => {
-  const { db, repo, plan } = setup(t)
+test('admin overview attributes usage to original caller and aggregates slots without credentials', async (t) => {
+  const { db, repo, plan } = await setup(t)
   const logs = new UsageLogsRepo(db)
   for (const [id, user, status, cost] of [
     ['one', 'a', 200, 1],
@@ -636,8 +639,8 @@ test('admin overview attributes usage to original caller and aggregates slots wi
   assert.equal(subscriptionOverview(db, [{ id: 'vm-1' }]).slots[0].subscribed_users, 1)
 })
 
-test('usage stays attached to caller after VM/key transfer, including totals and export source', (t) => {
-  const { db } = setup(t)
+test('usage stays attached to caller after VM/key transfer, including totals and export source', async (t) => {
+  const { db } = await setup(t)
   const logs = new UsageLogsRepo(db)
   for (const [id, user, cost] of [
     ['ra', 'a', 1],
@@ -677,8 +680,8 @@ test('usage stays attached to caller after VM/key transfer, including totals and
   assert.equal(usageRecords(db, new URLSearchParams(), null, true).total, 3)
 })
 
-test('log off still records subscription usage and settles reservation exactly once', (t) => {
-  const { db, dir, repo, a } = setup(t)
+test('log off still records subscription usage and settles reservation exactly once', async (t) => {
+  const { db, dir, repo, a } = await setup(t)
   const log = new RequestLogStore({ db, dataDir: dir, mode: 'off' })
   const ctx = log.start({ headers: {}, method: 'POST', url: '/v1/messages' })
   const sub = repo.reserve(a, ctx.request_id, body)
@@ -699,8 +702,8 @@ test('log off still records subscription usage and settles reservation exactly o
   assert.ok(repo.progress(sub).daily_used > 0)
 })
 
-test('upstream deferred logging cannot delay subscription billing or release an unsettled reservation', (t) => {
-  const { db, dir, repo, a } = setup(t)
+test('upstream deferred logging cannot delay subscription billing or release an unsettled reservation', async (t) => {
+  const { db, dir, repo, a } = await setup(t)
   const log = new RequestLogStore({ db, dataDir: dir, mode: 'debug' })
   armWriteBehind(db)
   try {
@@ -728,8 +731,8 @@ test('upstream deferred logging cannot delay subscription billing or release an 
   }
 })
 
-test('shared client session identifiers remain isolated by user', (t) => {
-  const { db, a, b } = setup(t)
+test('shared client session identifiers remain isolated by user', async (t) => {
+  const { db, a, b } = await setup(t)
   const router = new StickyRouter({ db })
   const ra = { apiKeyRecord: a },
     rb = { apiKeyRecord: b }
@@ -741,8 +744,8 @@ test('shared client session identifiers remain isolated by user', (t) => {
   )
 })
 
-test('stored Codex responses belong to one user and one subscription', (t) => {
-  const { repo, a, b } = setup(t)
+test('stored Codex responses belong to one user and one subscription', async (t) => {
+  const { repo, a, b } = await setup(t)
   repo.rememberResponse('resp_a', a, 'vm-1')
   assert.equal(repo.responseOwner('resp_a', a).vm_id, 'vm-1')
   assert.equal(repo.responseOwner('resp_a', b), undefined)
@@ -751,8 +754,8 @@ test('stored Codex responses belong to one user and one subscription', (t) => {
   assert.equal(repo.responseOwner('resp_a', b), undefined)
 })
 
-test('restart releases unknown reservations without inventing actual costs', (t) => {
-  const { repo, db, a } = setup(t)
+test('restart releases unknown reservations without inventing actual costs', async (t) => {
+  const { repo, db, a } = await setup(t)
   const sub = repo.reserve(a, 'interrupted', body)
   assert.equal(repo.recoverReservations(), 1)
   assert.equal(repo.recoverReservations(), 0)
@@ -761,4 +764,54 @@ test('restart releases unknown reservations without inventing actual costs', (t)
     db.prepare('SELECT action FROM custom_subscription_events ORDER BY id DESC LIMIT 1').get().action,
     'interrupted_reservation_released',
   )
+})
+
+test('independent PostgreSQL connections serialize the final seat, final quota, RPM, replay and reset', { timeout: 45000 }, async (t) => {
+  const { schemaUrl, db, repo, a, plan } = await setup(t, { subscription_concurrency: 1, group_rpm_limit: 1 })
+  const sub = repo.entitlement(a)
+  const workers = []
+  try {
+    for (let i = 0; i < 2; i++) {
+      const worker = fork(new URL('../fixtures/subscription-pg-worker.mjs', import.meta.url), {
+        env: { ...process.env, VM2API_TEST_PG_URL: schemaUrl }, stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+      })
+      workers.push(worker)
+      assert.equal((await once(worker, 'message'))[0].ready, true)
+    }
+    function run(i, op, ...args) {
+      const result = once(workers[i], 'message')
+      workers[i].send({ op, args })
+      return result.then(([msg]) => msg)
+    }
+    const race = (tag) => Promise.all(workers.map((_, i) => run(i, 'reserve', a, tag + i, body)))
+    const seat = await race('seat')
+    assert.equal(seat.filter(r => r.ok).length, 1)
+    assert.equal(seat.find(r => !r.ok).code, 'subscription_concurrency')
+    const id = 'seat' + seat.findIndex(r => r.ok)
+    await Promise.all(workers.map((_, i) => run(i, 'settle', id, sub.id, 0.01)))
+    assert.equal(repo.progress(sub).daily_used, 0.01)
+    const reserved = repo.reserve(a, 'estimate', body).reserved
+    repo.settle('estimate', sub.id, 0)
+    db.prepare('UPDATE custom_subscription_plans SET subscription_concurrency=8,daily_limit_usd=? WHERE group_id=?').run(0.01 + reserved * 1.5, plan.id)
+    const quota = await race('quota')
+    assert.equal(quota.filter(r => r.ok).length, 1)
+    assert.equal(quota.find(r => !r.ok).code, 'subscription_quota')
+    const admitted = 'quota' + quota.findIndex(r => r.ok)
+    const interleaved = await Promise.all([run(0, 'settle', admitted, sub.id, 0.02), run(1, 'update', sub.id, { action: 'reset_daily' }, 'test')])
+    assert.ok(interleaved.every(r => r.ok))
+    const fresh = repo.list('a')[0]
+    const row = db.prepare('SELECT sequence FROM custom_subscription_ledger WHERE request_id=?').get(admitted)
+    assert.equal(fresh.daily_used, row.sequence > fresh.daily_reset_ledger_rowid ? 0.02 : 0)
+    assert.equal(fresh.weekly_used, 0.03)
+    const now = Date.now()
+    const rpm = await Promise.all(workers.map((_, i) => run(i, 'rpm', a, now, 'rpm' + i)))
+    assert.equal(rpm.filter(r => r.code === 'group_rpm_limit').length, 1)
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM custom_subscription_reservations').get().n, 0)
+  } finally {
+    await Promise.all(workers.filter(w => w.connected).map(async (w) => {
+      const done = once(w, 'exit')
+      w.send({ op: 'close', args: [] })
+      await done
+    }))
+  }
 })

@@ -29,9 +29,11 @@ RUN cd api-kernel && go build -buildvcs=false -trimpath -o /out/kin-api-kernel .
 FROM --platform=linux/amd64 ${RUST_IMAGE} AS scheduler
 WORKDIR /src/scheduler
 COPY scheduler/ ./
-RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler \
+COPY src/config/claude-code-spec.json /src/src/config/claude-code-spec.json
+RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
   && mkdir -p /out \
-  && cp target/release/kin-scheduler /out/kin-scheduler
+  && cp target/release/kin-scheduler /out/kin-scheduler \
+  && cp target/release/kin-gateway /out/kin-gateway
 
 FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS payload
 WORKDIR /src
@@ -39,11 +41,19 @@ COPY deploy/payload.json deploy/payload.json
 COPY scripts/fetch-payload.mjs scripts/fetch-payload.mjs
 RUN node scripts/fetch-payload.mjs --dest /payload --skip-os
 
+FROM postgres:18-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35 AS pgtools
+RUN mkdir -p /opt/tools/lib && cp /usr/lib/postgresql/18/bin/pg_dump /usr/lib/postgresql/18/bin/pg_restore /opt/tools/ \
+    && cp -L "$(ldd /opt/tools/pg_dump | awk '/libpq.so.5/ {print $3}')" /opt/tools/lib/libpq.so.5
+
 FROM node:22-bookworm-slim
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 postgresql-client \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=pgtools /opt/tools /opt/vm2api-pg18
+COPY scripts/pg18-tool.sh /usr/local/bin/pg_dump
+RUN chmod 755 /usr/local/bin/pg_dump && ln -s pg_dump /usr/local/bin/pg_restore \
+    && pg_dump --version | grep -E ' 18\.' && pg_restore --version | grep -E ' 18\.'
 WORKDIR /opt/vm2api
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
@@ -57,6 +67,7 @@ COPY --from=web /src/web/dist ./web/dist
 COPY --from=payload /payload/bin/ /opt/vm2api/image-bin/
 COPY --from=helpers /out/ /opt/vm2api/image-bin/
 COPY --from=scheduler /out/kin-scheduler /opt/vm2api/image-bin/kin-scheduler
+COPY --from=scheduler /out/kin-gateway /opt/vm2api/image-bin/kin-gateway
 COPY share/wrap-cli /opt/vm2api/image-wrap-cli
 COPY --from=payload /payload/share/wrap-cli/ /opt/vm2api/image-wrap-cli/
 COPY --from=payload /payload/share/crag/ /opt/vm2api/image-crag/
@@ -78,6 +89,7 @@ ENV NODE_ENV=production \
     KIN_COMPUTER_BIN=/opt/vm2api/bin/kin-computer \
     KIN_API_KERNEL_BIN=/opt/vm2api/bin/kin-api-kernel \
     KIN_REDACT_BIN=/opt/vm2api/bin/kin-redact \
-    KIN_SCHEDULER_BIN=/opt/vm2api/bin/kin-scheduler
+    KIN_SCHEDULER_BIN=/opt/vm2api/bin/kin-scheduler \
+    KIN_GATEWAY_BIN=/opt/vm2api/bin/kin-gateway
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/vm2api-entrypoint"]

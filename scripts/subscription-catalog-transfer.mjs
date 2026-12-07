@@ -5,7 +5,7 @@ import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { createDatabase, withTransaction } from '../src/lib/db/database.mjs'
+import { openDatabaseAsync, closeDatabaseAsync, withTransaction } from '../src/lib/db/database.mjs'
 import { UsersRepo } from '../src/lib/db/repos/users-repo.mjs'
 import { RequestLimitsRepo } from '../src/lib/db/repos/request-limits-repo.mjs'
 import { ImagePermissionsRepo } from '../src/lib/db/repos/image-permissions-repo.mjs'
@@ -125,7 +125,7 @@ export function importCatalog(db, data) {
         requires_weekly_reference: p.requires_weekly_reference === true,
       })
     }
-    requireValue(db.prepare('PRAGMA foreign_key_check').all().length === 0, 'Foreign key check failed')
+    db.exec('SET CONSTRAINTS ALL IMMEDIATE')
     for (const table of [
       'vms',
       'accounts',
@@ -154,7 +154,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     ['export', 'import'].includes(action) && database && file,
     'Usage: subscription-catalog-transfer.mjs export|import DATABASE FILE',
   )
-  const db = action === 'export' ? new DatabaseSync(database, { readOnly: true }) : createDatabase({ dbPath: database })
+  const isPg = database === '--postgres'
+  requireValue(action === 'export' || isPg, 'Import requires --postgres and a configured empty PostgreSQL database')
+  const db = isPg ? await openDatabaseAsync({ enableAggregator: false }) : new DatabaseSync(database, { readOnly: true })
   try {
     if (action === 'export') {
       db.exec('BEGIN')
@@ -173,6 +175,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       console.log(JSON.stringify({ ...importCatalog(db, data), catalogDigest: hash(data) }))
     }
   } finally {
-    db.close()
+    if (isPg) await closeDatabaseAsync()
+    else db.close()
   }
 }

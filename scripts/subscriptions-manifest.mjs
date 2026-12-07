@@ -17,7 +17,8 @@ for (const file of [
   'image-crag',
   'deploy/payload.json',
   'web/dist',
-  'src/lib/db/custom-migrations',
+  'src',
+  'scripts',
 ])
   scan(file)
 for (const file of ['image-native-cli', 'cluster-bin-amd64', 'deploy/arm64-cli.json', 'dist', 'docker/kin-kvm'])

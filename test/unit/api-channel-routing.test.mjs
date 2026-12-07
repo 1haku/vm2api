@@ -10,9 +10,9 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { ApiScheduler } from '../../src/lib/pool/api-scheduler.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
 import { ImagePermissionsRepo } from '../../src/lib/db/repos/image-permissions-repo.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../..')
@@ -143,7 +143,8 @@ for (const [protocol, model, upstreamProtocol, modelOverride, review = {}] of [
 ]) {
   test(`API key routes ${protocol} ${model}, review=${review.enabled ?? 'default'}, risky=${!!review.risky}, decision=${!!review.model}, subscription=${!!review.subscription}, fallback=${!!review.fallback}, block=${!!review.block}, route=${review.route || '-'}, upstream=${review.upstream || '-'}, input=${JSON.stringify(review.unsafe || review.stateless || null)}`, async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'api-channel-'))
-    const db = createDatabase({ dataDir: root })
+    const fixture = await openTestDatabase({ prefix: 'api_channel' })
+    const { db } = fixture
     db.prepare('INSERT INTO users(id,email,username,password_hash,role,status) VALUES(?,?,?,?,?,?)').run(
       'api-admin',
       'api-admin@example.test',
@@ -561,7 +562,7 @@ for (const [protocol, model, upstreamProtocol, modelOverride, review = {}] of [
     } finally {
       if (audit.listening) await new Promise((resolve) => audit.close(resolve))
       await new Promise((resolve) => kernel.close(resolve))
-      db.close()
+      await fixture.close()
       fs.rmSync(root, { recursive: true, force: true })
     }
   })
@@ -785,7 +786,8 @@ async function runCloseScenario({
   scheduler.reload(activeEndpoints)
   await sharedSchedulerRuntime.syncConfigNow('close_case')
   await sharedSchedulerRuntime.pushTelemetryNow()
-  const store = new RequestLogStore({ dataDir: root, mode: 'normal' })
+  const testDb = await openTestDatabase({ dataDir: root, prefix: 'api_chan_close' })
+  const store = new RequestLogStore({ dataDir: root, db: testDb.db, mode: 'normal' })
   const handler = createHandleProtocol({
     json: (res, status, payload) => {
       if (!res.headersSent) res.writeHead(status, { 'content-type': 'application/json' })
@@ -877,6 +879,8 @@ async function runCloseScenario({
       .all()
     return { rows: rows.map((row) => ({ ...row })), thrown, upstreamRequests }
   } finally {
+    store.close()
+    await testDb.close()
     await new Promise((resolve) => server.close(resolve))
     await new Promise((resolve) => kernel.close(resolve))
     fs.rmSync(root, { recursive: true, force: true })
@@ -996,8 +1000,12 @@ test('handleProtocol persists one verified usage_logs row without abort wipe whe
   await sharedSchedulerRuntime.syncConfigNow('post_end_close_case')
   await sharedSchedulerRuntime.pushTelemetryNow()
 
-  const store = new RequestLogStore({ dataDir: root, mode: 'normal' })
-  t.after(() => store.close())
+  const testDb = await openTestDatabase({ dataDir: root, prefix: 'api_chan_post' })
+  const store = new RequestLogStore({ dataDir: root, db: testDb.db, mode: 'normal' })
+  t.after(async () => {
+    store.close()
+    await testDb.close()
+  })
   const liveFinishes = []
   store._getCache = () => ({
     liveLogs: {

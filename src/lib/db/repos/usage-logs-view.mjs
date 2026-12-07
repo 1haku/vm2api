@@ -10,6 +10,7 @@
  */
 
 import { getDb, getPgPool, isDbOpen } from '../database.mjs'
+import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 import { getCacheRuntime } from '../../cache/index.mjs'
 import {
   DEFAULT_MUTED_ERROR_CLASSES,
@@ -164,20 +165,18 @@ function dbLoadEntityNames(db, table, ids) {
   return map
 }
 
-async function dbLoadEntityNamesAsync(db, table, ids) {
+async function dbLoadEntityNamesAsync(db, table, ids, { pgPool = null } = {}) {
   const cfg = NAME_TABLE_QUERIES[table]
   const list = uniq(ids)
   if (!cfg || !list.length) return new Map()
-  if (db?.engine === 'postgres') {
-    const pgPool = getPgPool()
-    if (pgPool && typeof pgPool.query === 'function') {
-      const map = new Map()
-      const res = await pgPool.query(cfg.pgSql, [list.map(String)])
-      for (const r of res?.rows || []) {
-        map.set(String(r.id), cfg.nameOf(r))
-      }
-      return map
+  const pool = resolveRepoPgPool(db, pgPool)
+  if (pool) {
+    const map = new Map()
+    const res = await pool.query(cfg.pgSql, [list.map(String)])
+    for (const r of res?.rows || []) {
+      map.set(String(r.id), cfg.nameOf(r))
     }
+    return map
   }
   return dbLoadEntityNames(db, table, list)
 }
@@ -235,17 +234,15 @@ export function loadSlotIdentitiesMap(db, ids = []) {
   return map
 }
 
-export async function loadSlotIdentitiesMapAsync(db, ids = []) {
+export async function loadSlotIdentitiesMapAsync(db, ids = [], { pgPool = null } = {}) {
   const list = expandSlotLookupIds(ids)
   if (!list.length) return new Map()
-  if (db?.engine === 'postgres') {
-    const pgPool = getPgPool()
-    if (pgPool && typeof pgPool.query === 'function') {
-      try {
-        return await listSlotIdentitiesByIdsPgAsync(pgPool, list)
-      } catch {
-        return new Map()
-      }
+  const pool = resolveRepoPgPool(db, pgPool)
+  if (pool) {
+    try {
+      return await listSlotIdentitiesByIdsPgAsync(pool, list)
+    } catch {
+      return new Map()
     }
   }
   return loadSlotIdentitiesMap(db, list)
@@ -391,7 +388,7 @@ export function lookupNames(
 export async function lookupNamesAsync(
   db,
   { userIds = [], keyIds = [], vmIds = [], accountIds = [] } = {},
-  { cache = null, bypass = false } = {},
+  { cache = null, bypass = false, pgPool = null } = {},
 ) {
   const useCache = !bypass && shouldUseSharedCache(db, cache)
   const entity = useCache ? resolveCacheRuntime(cache)?.entity : null
@@ -399,11 +396,11 @@ export async function lookupNamesAsync(
     const list = uniq(ids)
     if (!list.length) return new Map()
     if (entity && typeof entity.getEntityNames === 'function') {
-      return entity.getEntityNames(table, list, (missing) => dbLoadEntityNamesAsync(db, table, missing), {
+      return entity.getEntityNames(table, list, (missing) => dbLoadEntityNamesAsync(db, table, missing, { pgPool }), {
         ttlMs: ENTITY_NAMES_TTL_MS,
       })
     }
-    return dbLoadEntityNamesAsync(db, table, list)
+    return dbLoadEntityNamesAsync(db, table, list, { pgPool })
   }
   const slotQueryIds = [...(vmIds || []), ...(accountIds || []).filter(isGeminiRawId)]
   const [users, keys, vms, accounts, slots] = await Promise.all([
@@ -411,7 +408,7 @@ export async function lookupNamesAsync(
     resolve('api_keys', keyIds),
     resolve('vms', vmIds),
     resolve('accounts', accountIds),
-    loadSlotIdentitiesMapAsync(db, slotQueryIds),
+    loadSlotIdentitiesMapAsync(db, slotQueryIds, { pgPool }),
   ])
   return { users, keys, vms, accounts, slots }
 }
@@ -901,42 +898,6 @@ async function queryOwnerKeyIdsAsync(db, owner) {
  * (30s L2 / 15s L1) under the `entity:names:api_keys:` invalidation prefix so any
  * structural `api_keys` write invalidates it immediately across instances.
  */
-function loadOwnerKeyIds(db, ownerUserId, { cache = null, bypass = false } = {}) {
-  const owner = String(ownerUserId || '').trim()
-  if (!owner) return new Set()
-  const useCache = !bypass && shouldUseSharedCache(db, cache)
-  const client = useCache ? resolveCacheRuntime(cache)?.client : null
-  const cacheKey = `${OWNER_KEYS_KEY_PREFIX}${owner}`
-  if (client?.enabled) {
-    const hit = client.getL1(cacheKey)
-    if (hit?.hit) {
-      const list = Array.isArray(hit.value?.v) ? hit.value.v : Array.isArray(hit.value) ? hit.value : []
-      return new Set(list)
-    }
-  }
-  const ids = queryOwnerKeyIdsSync(db, owner)
-  if (client?.enabled) {
-    const wrapped = { v: ids }
-    client.setL1(cacheKey, wrapped, OWNER_KEYS_L1_TTL_MS, 0, true)
-    if (client.hasRedis) {
-      client
-        .set(cacheKey, wrapped, {
-          ttlMs: OWNER_KEYS_TTL_MS,
-          l1TtlMs: OWNER_KEYS_L1_TTL_MS,
-          jitter: true,
-          prefixes: OWNER_KEYS_INVALIDATION_PREFIXES,
-        })
-        .catch(() => {})
-    }
-  }
-  return new Set(ids)
-}
-
-/**
- * Async L1 + Redis L2 cached owner API key IDs loader. Uses native async `pgPool`
- * on cache miss in PostgreSQL mode (0 main-thread `Atomics.wait`) and auto-invalidates
- * whenever `api_keys` is mutated (`entity.invalidateNames('api_keys')`).
- */
 export async function loadOwnerKeyIdsAsync(db, ownerUserId, { cache = null, bypass = false } = {}) {
   const owner = String(ownerUserId || '').trim()
   if (!owner) return new Set()
@@ -957,19 +918,8 @@ export async function loadOwnerKeyIdsAsync(db, ownerUserId, { cache = null, bypa
   return new Set(await queryOwnerKeyIdsAsync(db, owner))
 }
 
-function entryBelongsToOwner(entry, ownerUserId, getOwnerKeyIds) {
-  if (!ownerUserId) return true
-  const owner = String(ownerUserId).trim()
-  if (!owner) return true
-  if (!entry || typeof entry !== 'object') return false
-  if (entry.user_id != null && String(entry.user_id) === owner) return true
-  if (entry.owner_user_id != null && String(entry.owner_user_id) === owner) return true
-  if (entry.vm_owner_user_id != null && String(entry.vm_owner_user_id) === owner) return true
-  if (entry.api_key_id != null && entry.api_key_id !== '') {
-    const keyIds = typeof getOwnerKeyIds === 'function' ? getOwnerKeyIds() : null
-    if (keyIds && keyIds.has(String(entry.api_key_id))) return true
-  }
-  return false
+function entryBelongsToOwner(entry, ownerUserId) {
+  return !ownerUserId || (entry?.user_id != null && String(entry.user_id) === String(ownerUserId))
 }
 
 function normalizeLiveRawEntry(entry, now) {
@@ -1017,9 +967,9 @@ function normalizeLiveRawEntry(entry, now) {
  * Returns the normalized (and enriched) row on match so callers can reuse it without
  * running `normalizeLiveRawEntry` / `enrichLogRow` twice, or `null` when filtered out.
  */
-function matchAndNormalizeLiveEntry(rawEntry, filters, defaultMuted, { now = Date.now(), getOwnerKeyIds = null } = {}) {
+function matchAndNormalizeLiveEntry(rawEntry, filters, defaultMuted, { now = Date.now() } = {}) {
   if (!rawEntry || typeof rawEntry !== 'object' || !rawEntry.request_id) return null
-  if (!entryBelongsToOwner(rawEntry, filters.owner_user_id, getOwnerKeyIds)) return null
+  if (!entryBelongsToOwner(rawEntry, filters.owner_user_id)) return null
 
   const inFlight = rawEntry.in_flight === true
   const row = normalizeLiveRawEntry(rawEntry, now)
@@ -1219,7 +1169,7 @@ function mapRawActiveSessionRow(r, names) {
 
 export class UsageLogsView {
   /**
-   * @param {import('node:sqlite').DatabaseSync} db
+   * @param {import('../pg/pg-sync-db.mjs').PgSyncDb} db
    * @param {{ mutedErrorClasses?: string[], cache?: any }} [opts] settings default mute list
    */
   constructor(db = getDb(), { mutedErrorClasses = DEFAULT_MUTED_ERROR_CLASSES, cache = null } = {}) {
@@ -1386,15 +1336,13 @@ export class UsageLogsView {
     const loadLive = async () => {
       if (hasCursor || !liveLogs || typeof liveLogs.listLiveAndRecent !== 'function') return []
       try {
-        // Fetch unscoped live/recent rows and apply authoritative 4-way tenant isolation
-        // (`user_id` / `owner_user_id` / `vm_owner_user_id` / `ownerKeyIds`) below so
-        // tenant VM-owner and key-owner entries are never dropped by Redis pre-filtering.
+        // Apply the same recorded-caller predicate to persisted and live rows.
         const fetchLimit = ownerUserId
           ? Math.min(500, Math.max(limit * 4, 200))
           : Math.min(500, Math.max(limit * 2, 50))
         const entries = await liveLogs.listLiveAndRecent({
           limit: fetchLimit,
-          ownerUserId: null,
+          ownerUserId,
           includeRecent: true,
           now,
         })
@@ -1404,21 +1352,7 @@ export class UsageLogsView {
       }
     }
 
-    const [baseRes, rawLiveEntries, preloadedOwnerKeys] = await Promise.all([
-      loadBase(),
-      loadLive(),
-      ownerUserId && !hasCursor ? loadOwnerKeyIdsAsync(this.db, ownerUserId, { cache }) : Promise.resolve(null),
-    ])
-
-    let ownerKeyIdsLoaded = preloadedOwnerKeys != null
-    let ownerKeyIds = preloadedOwnerKeys
-    const getOwnerKeyIds = () => {
-      if (!ownerKeyIdsLoaded) {
-        ownerKeyIdsLoaded = true
-        ownerKeyIds = loadOwnerKeyIds(this.db, ownerUserId, { cache })
-      }
-      return ownerKeyIds
-    }
+    const [baseRes, rawLiveEntries] = await Promise.all([loadBase(), loadLive()])
 
     // Deduplicate against persisted PG page request_ids BEFORE filtering/normalizing live
     // entries, and keep each normalized row so `_mergeFirstPageWithLive` never enriches twice.
@@ -1443,7 +1377,6 @@ export class UsageLogsView {
         if (!reqId || pgRequestIds.has(reqId) || seenLive.has(reqId)) continue
         const normalizedRow = matchAndNormalizeLiveEntry(entry, filters, this.mutedErrorClasses, {
           now,
-          getOwnerKeyIds,
         })
         if (!normalizedRow) continue
         seenLive.add(reqId)
@@ -1923,70 +1856,17 @@ export class UsageLogsView {
       .map((r) => r.sid)
   }
 
-  _buildActiveSessionsSql({ sinceIso, ownerId, ownerKeyIds, pg = false }) {
+  _buildActiveSessionsSql({ sinceIso, ownerId, pg = false }) {
     const cols =
       'id, session_id, scheduler_session_id, outbound_session_id, created_at, has_tools, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost, user_id, api_key_id, vm_id, model, status, duration_ms, final_account_id, account_id'
-    let scopedSql
-    const params = []
-    let limitPlaceholder
-    if (ownerId) {
-      if (pg) {
-        // 3-way index-friendly UNION (each branch pushes `created_at >= $1` into its composite index:
-        // idx_usage_logs_user_created, idx_usage_logs_vm_owner, idx_reqlog_key) — eliminates OR + subquery seq_scan.
-        params.push(sinceIso, ownerId)
-        const branches = [
-          `SELECT ${cols} FROM usage_logs WHERE user_id = $2 AND created_at >= $1 AND outbound_session_id IS NOT NULL`,
-          `SELECT ${cols} FROM usage_logs WHERE vm_owner_user_id = $2 AND created_at >= $1 AND outbound_session_id IS NOT NULL`,
-        ]
-        if (ownerKeyIds.length > 0) {
-          params.push(ownerKeyIds)
-          branches.push(
-            `SELECT ${cols} FROM usage_logs WHERE api_key_id = ANY($3::text[]) AND created_at >= $1 AND outbound_session_id IS NOT NULL`,
-          )
-          limitPlaceholder = '$4'
-        } else {
-          limitPlaceholder = '$3'
-        }
-        scopedSql = branches.join('\n          UNION\n          ')
-      } else {
-        const branches = [
-          `SELECT ${cols} FROM usage_logs WHERE user_id = ? AND created_at >= ? AND outbound_session_id IS NOT NULL`,
-          `SELECT ${cols} FROM usage_logs WHERE vm_owner_user_id = ? AND created_at >= ? AND outbound_session_id IS NOT NULL`,
-        ]
-        params.push(ownerId, sinceIso, ownerId, sinceIso)
-        if (ownerKeyIds.length > 0) {
-          branches.push(
-            `SELECT ${cols} FROM usage_logs WHERE api_key_id IN (${placeholders(ownerKeyIds)}) AND created_at >= ? AND outbound_session_id IS NOT NULL`,
-          )
-          params.push(...ownerKeyIds, sinceIso)
-        }
-        scopedSql = branches.join('\n          UNION\n          ')
-        limitPlaceholder = '?'
-      }
-    } else if (pg) {
-      params.push(sinceIso)
-      scopedSql = `SELECT ${cols} FROM usage_logs WHERE created_at >= $1 AND outbound_session_id IS NOT NULL`
-      limitPlaceholder = '$2'
-    } else {
-      params.push(sinceIso)
-      scopedSql = `SELECT ${cols} FROM usage_logs WHERE created_at >= ? AND outbound_session_id IS NOT NULL`
-      limitPlaceholder = '?'
-    }
-
-    // One-off = a single tool-less request in the window from a session key that has
-    // no row before the window. Judging by the window alone flagged a long
-    // conversation whose only in-window turn happened to be a plain message.
-    // `sinceIso` is `$1` on every PG branch; SQLite binds `?` positionally, so the
-    // three probes below (after the scoped CTE, before LIMIT) take their own copies.
-    // They carry the same tenant restriction as `scoped`: another tenant's rows under
-    // the same session key are not this one's history.
     const sincePh = pg ? '$1' : '?'
     const userPh = pg ? '$2' : '?'
-    const keysSql = pg ? '= ANY($3::text[])' : `IN (${placeholders(ownerKeyIds || [])})`
-    const ownerSql = ownerId
-      ? ` AND (p.user_id = ${userPh} OR p.vm_owner_user_id = ${userPh}${ownerKeyIds.length > 0 ? ` OR p.api_key_id ${keysSql}` : ''})`
-      : ''
-    const probeParams = [sinceIso, ...(ownerId ? [ownerId, ownerId, ...ownerKeyIds] : [])]
+    const ownerSql = ownerId ? ` AND p.user_id = ${userPh}` : ''
+    const scope = ownerId ? ` AND user_id = ${userPh}` : ''
+    const scopedSql = `SELECT ${cols} FROM usage_logs WHERE created_at >= ${sincePh} AND outbound_session_id IS NOT NULL${scope}`
+    const params = ownerId ? [sinceIso, ownerId] : [sinceIso]
+    const probeParams = params
+    const limitPlaceholder = pg ? '$' + (params.length + 1) : '?'
 
     // Single-pass CTE: computes exact totals, one-off counts, per-session aggregates,
     // and latest row metadata via ROW_NUMBER(). The only correlated lookups are the
@@ -2077,8 +1957,7 @@ export class UsageLogsView {
     const n = clampInt(limit, 1, 200, 50)
     const ownerId = owner_user_id ? String(owner_user_id).trim() : null
     const sinceIso = new Date(now - mins * 60_000).toISOString()
-    const ownerKeyIds = ownerId ? [...(await loadOwnerKeyIdsAsync(this.db, ownerId, { cache }))] : []
-    const { sql, params } = this._buildActiveSessionsSql({ sinceIso, ownerId, ownerKeyIds, pg: true })
+    const { sql, params } = this._buildActiveSessionsSql({ sinceIso, ownerId, pg: true })
     const res = await pgPool.query(sql, [...params, n])
     const rows = res?.rows || []
     const total = rows.length ? num(rows[0]._total) : 0
@@ -2103,8 +1982,7 @@ export class UsageLogsView {
     const n = clampInt(limit, 1, 200, 50)
     const ownerId = owner_user_id ? String(owner_user_id).trim() : null
     const sinceIso = new Date(now - mins * 60_000).toISOString()
-    const ownerKeyIds = ownerId ? [...loadOwnerKeyIds(this.db, ownerId, { cache: this._cache })] : []
-    const { sql, params } = this._buildActiveSessionsSql({ sinceIso, ownerId, ownerKeyIds, pg: false })
+    const { sql, params } = this._buildActiveSessionsSql({ sinceIso, ownerId, pg: false })
     const rows = this.db.prepare(sql).all(...params, n)
     const total = rows.length ? num(rows[0]._total) : 0
     const oneOffTotal = rows.length ? num(rows[0]._one_off_total) : 0
@@ -2203,9 +2081,8 @@ export class UsageLogsView {
 
     let concMap = new Map()
     let rawLiveInflight = []
-    let preloadedOwnerKeys = null
     if (liveLogs) {
-      const [countsRes, liveRes, ownerKeysRes] = await Promise.all([
+      const [countsRes, liveRes] = await Promise.all([
         !ownerId && sessionKeys.length && typeof liveLogs.getActiveSessionCounts === 'function'
           ? liveLogs.getActiveSessionCounts(sessionKeys).catch(() => new Map())
           : Promise.resolve(new Map()),
@@ -2213,34 +2090,23 @@ export class UsageLogsView {
           ? liveLogs
               .listLiveAndRecent({
                 limit: Math.min(500, Math.max(n * 4, 200)),
-                ownerUserId: null,
+                ownerUserId: ownerId,
                 includeRecent: false,
                 now,
               })
               .catch(() => [])
           : Promise.resolve([]),
-        ownerId ? loadOwnerKeyIdsAsync(this.db, ownerId, { cache }) : Promise.resolve(null),
       ])
       if (countsRes instanceof Map) concMap = countsRes
       if (Array.isArray(liveRes)) rawLiveInflight = liveRes
-      preloadedOwnerKeys = ownerKeysRes
     }
 
-    let ownerKeyIdsLoaded = preloadedOwnerKeys != null
-    let ownerKeyIds = preloadedOwnerKeys
-    const getOwnerKeyIds = () => {
-      if (!ownerKeyIdsLoaded) {
-        ownerKeyIdsLoaded = true
-        ownerKeyIds = loadOwnerKeyIds(this.db, ownerId, { cache })
-      }
-      return ownerKeyIds
-    }
 
     const liveBySession = new Map()
     const windowCutoff = now - mins * 60_000
     for (const entry of rawLiveInflight) {
       if (entry?.in_flight !== true) continue
-      if (!entryBelongsToOwner(entry, ownerId, getOwnerKeyIds)) continue
+      if (!entryBelongsToOwner(entry, ownerId)) continue
       const sid = conversationKeyOf(entry)
       if (!sid) continue
       const startedMs = Number(entry._live?.started_at ?? entry.started_at) || Date.parse(entry.created_at || '') || now
@@ -2463,27 +2329,10 @@ export class UsageLogsView {
           return Math.max(0, Number(await liveLogs.getInflightCount({ now })) || 0)
         }
         if (typeof liveLogs.listLiveAndRecent === 'function') {
-          const [entries, preloadedOwnerKeys] = await Promise.all([
-            liveLogs.listLiveAndRecent({
-              limit: 500,
-              ownerUserId: null,
-              includeRecent: false,
-              now,
-            }),
-            ownerId ? loadOwnerKeyIdsAsync(this.db, ownerId, { cache }) : Promise.resolve(null),
-          ])
-          let ownerKeyIdsLoaded = preloadedOwnerKeys != null
-          let ownerKeyIds = preloadedOwnerKeys
-          const getOwnerKeyIds = () => {
-            if (!ownerKeyIdsLoaded) {
-              ownerKeyIdsLoaded = true
-              ownerKeyIds = loadOwnerKeyIds(this.db, ownerId, { cache })
-            }
-            return ownerKeyIds
-          }
+          const entries = await liveLogs.listLiveAndRecent({ limit: 500, ownerUserId: ownerId, includeRecent: false, now })
           let count = 0
           for (const e of entries || []) {
-            if (e?.in_flight === true && entryBelongsToOwner(e, ownerId, getOwnerKeyIds)) count += 1
+            if (e?.in_flight === true && entryBelongsToOwner(e, ownerId)) count += 1
           }
           return count
         }

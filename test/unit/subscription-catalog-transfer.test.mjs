@@ -1,23 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { PanelUserStore as PanelUsers } from '../../src/lib/admin/panel-users.mjs'
 import { SubscriptionsRepo } from '../../src/lib/db/repos/subscriptions-repo.mjs'
 import { ImagePermissionsRepo } from '../../src/lib/db/repos/image-permissions-repo.mjs'
 import { exportCatalog, importCatalog } from '../../scripts/subscription-catalog-transfer.mjs'
 
-test('catalog copy preserves login, user limits and plan terms without carrying slots, keys or assignments', (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catalog-transfer-'))
-  const source = createDatabase({ dbPath: path.join(dir, 'source.db') })
-  const target = createDatabase({ dbPath: path.join(dir, 'target.db') })
-  t.after(() => {
-    source.close()
-    target.close()
-    fs.rmSync(dir, { recursive: true, force: true })
-  })
+test('catalog copy preserves login, user limits and plan terms without carrying slots, keys or assignments', async (t) => {
+  const a = await openTestDatabase()
+  t.after(() => a.close())
+  const b = await openTestDatabase()
+  t.after(() => b.close())
+  const source = a.db
+  const target = b.db
   const users = new PanelUsers({ db: source })
   const admin = users.create({
     username: 'admin',
@@ -87,15 +82,13 @@ test('catalog copy preserves login, user limits and plan terms without carrying 
   assert.throws(() => importCatalog(target, catalog), /Destination is not empty/)
 })
 
-test('invalid plan rolls back imported users and does not alter the source', (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catalog-rollback-'))
-  const source = createDatabase({ dbPath: path.join(dir, 'source.db') })
-  const target = createDatabase({ dbPath: path.join(dir, 'target.db') })
-  t.after(() => {
-    source.close()
-    target.close()
-    fs.rmSync(dir, { recursive: true, force: true })
-  })
+test('invalid plan rolls back imported users and does not alter the source', async (t) => {
+  const a = await openTestDatabase()
+  t.after(() => a.close())
+  const b = await openTestDatabase()
+  t.after(() => b.close())
+  const source = a.db
+  const target = b.db
   new PanelUsers({ db: source }).create({ username: 'admin', password: 'fixture-admin-password', role: 'admin' })
   const catalog = exportCatalog(source)
   catalog.plans.push({ name: '', platform: 'claude' })

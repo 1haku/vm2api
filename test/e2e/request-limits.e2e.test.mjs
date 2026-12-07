@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import path from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
+import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
 import { startGateway, api } from '../harness.mjs'
 
 const message = { model: 'claude-haiku-4-5-20251001', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] }
@@ -50,8 +50,8 @@ async function setup(gw) {
 
 test('managed HTTP requests share user and group RPM; forbidden edits and rejections do not consume other quotas', async () => {
   const gw = await startGateway()
-  const db = new DatabaseSync(path.join(gw.project, 'data', 'kin.db'))
-  db.exec('PRAGMA busy_timeout=5000')
+  const db = await createPgSyncDb(resolvePgConfig({ connectionString: gw.pgUrl }))
+
   try {
     const { users, sessions, keys, group_id } = await setup(gw)
     const call = (key, body = message, route = '/v1/messages') =>
@@ -114,7 +114,7 @@ test('managed HTTP requests share user and group RPM; forbidden edits and reject
     assert.equal((await call(keys[1])).json.error.code, 'user_rpm_limit')
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM custom_subscription_reservations').get().n, 0)
   } finally {
-    db.close()
+    await db.close()
     await gw.stop()
   }
 })

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import path from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
+import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
 import { startGateway, api } from '../harness.mjs'
 
 test('new logs and statistics remain caller-scoped after key and slot ownership transfers', async () => {
@@ -46,9 +46,10 @@ test('new logs and statistics remain caller-scoped after key and slot ownership 
       })
       assert.equal(call.status, 200, call.text)
     }
-    db = new DatabaseSync(path.join(gw.project, 'data', 'kin.db'))
-    db.exec('PRAGMA busy_timeout=5000')
-    db.prepare('UPDATE api_keys SET user_id=? WHERE id=?').run(ids[1], keys[0].id)
+    db = await createPgSyncDb(resolvePgConfig({ connectionString: gw.pgUrl }))
+
+    const moved = await api(gw, 'PATCH', '/api/panel/api-keys/' + keys[0].id, { body: { user_id: ids[1] } })
+    assert.equal(moved.status, 200, moved.text)
     const transferredSelf = await api(gw, 'GET', `/v1/me/usage?user_id=${ids[0]}`, {
       headers: { authorization: `Bearer ${keys[0].key}` },
     })
@@ -136,7 +137,7 @@ test('new logs and statistics remain caller-scoped after key and slot ownership 
         now,
       )
     }
-    const ownStats = await api(gw, 'GET', `/api/panel/request-logs/stats?user_id=${ids[1]}`, { headers: sessions[0] })
+    const ownStats = await api(gw, 'GET', `/api/panel/request-logs/stats?refresh=1&user_id=${ids[1]}`, { headers: sessions[0] })
     assert.equal(ownStats.status, 200, ownStats.text)
     assert.equal(ownStats.json.totals, null)
     assert.equal(ownStats.json.config, null)
@@ -152,7 +153,7 @@ test('new logs and statistics remain caller-scoped after key and slot ownership 
     assert.ok(adminStatsAll.json.config)
     assert.equal(adminStatsAll.json.window.error_collection.ingress_hits.length, 3)
   } finally {
-    db?.close()
+    await db?.close()
     await gw.stop()
   }
 })

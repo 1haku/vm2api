@@ -10,6 +10,14 @@ export function requestLimit(value, name, max = 1000000) {
   return value
 }
 
+export function patchedUserLimits(current, patch) {
+  const concurrency = Object.hasOwn(patch, 'concurrency')
+    ? requestLimit(patch.concurrency, '用户总并发', 128)
+    : current.concurrency
+  const rpm = Object.hasOwn(patch, 'rpm_limit') ? requestLimit(patch.rpm_limit, '用户总 RPM') : current.rpm_limit
+  return { concurrency, rpm_limit: rpm }
+}
+
 export class RequestLimitsRepo {
   constructor(db) {
     this.db = db
@@ -27,10 +35,7 @@ export class RequestLimitsRepo {
 
   saveUser(user, patch) {
     const current = this.userLimits(user)
-    const concurrency = Object.hasOwn(patch, 'concurrency')
-      ? requestLimit(patch.concurrency, '用户总并发', 128)
-      : current.concurrency
-    const rpm = Object.hasOwn(patch, 'rpm_limit') ? requestLimit(patch.rpm_limit, '用户总 RPM') : current.rpm_limit
+    const { concurrency, rpm_limit: rpm } = patchedUserLimits(current, patch)
     this.db
       .prepare(
         'INSERT INTO custom_user_request_limits(user_id,concurrency,rpm_limit) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET concurrency=excluded.concurrency,rpm_limit=excluded.rpm_limit',
@@ -41,10 +46,10 @@ export class RequestLimitsRepo {
 
   consume(key, now = Date.now(), requestId = crypto.randomUUID()) {
     return withTransaction(this.db, () => {
-      const user = key.user_id ? this.db.prepare('SELECT * FROM users WHERE id=?').get(key.user_id) : null
+      const user = key.user_id ? this.db.prepare('SELECT * FROM users WHERE id=? FOR UPDATE').get(key.user_id) : null
       const limits = this.userLimits(user)
       const plan = this.db
-        .prepare('SELECT group_rpm_limit,user_rpm_limit FROM custom_subscription_plans WHERE group_id=?')
+        .prepare('SELECT group_rpm_limit,user_rpm_limit FROM custom_subscription_plans WHERE group_id=? FOR UPDATE')
         .get(key.group_id ?? 1)
       this.db.prepare('DELETE FROM custom_request_rpm_events WHERE started_at<=?').run(now - 60000)
       const checks = [

@@ -7,9 +7,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import pg from 'pg'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { createFrozenSqliteDatabase, seedMockSqlite } from '../../scripts/seed-mock-sqlite.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { RequestAttemptsRepo, normalizeCooldownUntilMs } from '../../src/lib/db/repos/request-attempts-repo.mjs'
 import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
@@ -17,21 +16,17 @@ import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
 import {
   DB_CREATED_AT_SETTING_KEY,
   MIGRATION_TABLES,
+  REQUIRED_SQLITE_MIGRATION_COUNT,
+  REQUIRED_SQLITE_MIGRATION_VERSION,
+  SQLITE_SCHEMA_OUTDATED_PREFIX,
   migrateSqliteToPostgres,
   preflightSqliteToPostgres,
   sanitizeValue,
 } from '../../scripts/migrate-sqlite-to-pg.mjs'
-import { seedMockSqlite } from '../../scripts/seed-mock-sqlite.mjs'
 
 const PG_URL = process.env.VM2API_TEST_PG_URL || ''
 
-function copyUpstreamMigrations(tmpDir) {
-  const migrationsDir = path.join(tmpDir, 'upstream-migrations')
-  fs.cpSync(fileURLToPath(new URL('../../src/lib/db/migrations/', import.meta.url)), migrationsDir, { recursive: true })
-  return migrationsDir
-}
-
-test('MIGRATION_TABLES and seedMockSqlite cover every upstream SQLite table including gemini_environment_owners', () => {
+test('MIGRATION_TABLES and seedMockSqlite cover every active SQLite table including gemini_environment_owners', () => {
   assert.ok(MIGRATION_TABLES.includes('gemini_environment_owners'))
   assert.ok(MIGRATION_TABLES.includes('codex_slot_runtime'))
   assert.ok(MIGRATION_TABLES.includes('slot_identities'))
@@ -45,8 +40,9 @@ test('MIGRATION_TABLES and seedMockSqlite cover every upstream SQLite table incl
   try {
     const outPath = path.join(tmpDir, 'mock.db')
     const seeded = seedMockSqlite({ outPath, usageCount: 20 })
-    const upstreamTables = Object.entries(seeded.tableCounts).filter(([name]) => !name.startsWith('custom_'))
-    const empty = upstreamTables.filter(([, count]) => count === 0).map(([name]) => name)
+    const empty = Object.entries(seeded.tableCounts)
+      .filter(([, count]) => count === 0)
+      .map(([name]) => name)
     assert.deepEqual(empty, [])
     assert.ok(seeded.tableCounts.gemini_environment_owners >= 1)
     assert.ok(seeded.tableCounts.codex_slot_runtime >= 2)
@@ -57,7 +53,7 @@ test('MIGRATION_TABLES and seedMockSqlite cover every upstream SQLite table incl
     assert.ok(seeded.tableCounts.refusal_evidence_logs >= 2)
     assert.ok(seeded.tableCounts.notify_deliveries >= 2)
     assert.ok(seeded.tableCounts.notify_incident_state >= 2)
-    for (const [table] of upstreamTables) {
+    for (const table of Object.keys(seeded.tableCounts)) {
       if (table === 'schema_migrations') continue
       assert.ok(MIGRATION_TABLES.includes(table), `MIGRATION_TABLES missing active table: ${table}`)
     }
@@ -69,9 +65,8 @@ test('MIGRATION_TABLES and seedMockSqlite cover every upstream SQLite table incl
 test('preflightSqliteToPostgres validates clean DB and blocks unmapped tables, CI username dupes, and NULL timestamps', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-preflight-'))
   try {
-    const migrationsDir = copyUpstreamMigrations(tmpDir)
     const cleanPath = path.join(tmpDir, 'clean.db')
-    const cleanDb = createDatabase({ dbPath: cleanPath, migrationsDir })
+    const cleanDb = createFrozenSqliteDatabase(cleanPath)
     cleanDb.close()
 
     const okReport = await preflightSqliteToPostgres({ sqlitePath: cleanPath })
@@ -80,14 +75,8 @@ test('preflightSqliteToPostgres validates clean DB and blocks unmapped tables, C
     assert.deepEqual(okReport.unmappedTables, [])
     assert.ok(okReport.migrations.count >= 60)
 
-    const forkPath = path.join(tmpDir, 'fork.db')
-    createDatabase({ dbPath: forkPath }).close()
-    const forkReport = await preflightSqliteToPostgres({ sqlitePath: forkPath })
-    assert.equal(forkReport.ok, false)
-    assert.ok(forkReport.unmappedTables.includes('custom_subscription_plans'))
-
     const badPath = path.join(tmpDir, 'bad.db')
-    const badDb = createDatabase({ dbPath: badPath, migrationsDir })
+    const badDb = createFrozenSqliteDatabase(badPath)
     badDb.exec('CREATE TABLE unexpected_new_table (id TEXT PRIMARY KEY)')
     badDb.exec('DROP INDEX IF EXISTS idx_users_username_active')
     badDb
@@ -132,7 +121,7 @@ test('request_attempts.cooldown_until normalizes legacy ISO-8601 strings to inte
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-attempts-cooldown-'))
   try {
-    const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
+    const db = createFrozenSqliteDatabase(path.join(tmpDir, 'kin.db'))
     const repo = new RequestAttemptsRepo(db)
     repo.begin({ requestId: 'req-iso', attemptNo: 1, vmId: 'vm-1', accountId: 'acc-1', model: 'gemini-2.5-pro' })
     repo.complete('req-iso', 1, {
@@ -153,14 +142,14 @@ test('request_attempts.cooldown_until normalizes legacy ISO-8601 strings to inte
 })
 
 test('#1845: SQLite 069 and PostgreSQL 006 migrations add identical usage_logs and request_attempts columns', () => {
-  const root = fileURLToPath(new URL('../..', import.meta.url))
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..')
   const pgSql = fs.readFileSync(
     path.join(root, 'src/lib/db/pg/pg-migrations/006_log_error_details_and_hop_correlation.sql'),
     'utf8',
   )
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-069-parity-'))
   try {
-    const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
+    const db = createFrozenSqliteDatabase(path.join(tmpDir, 'kin.db'))
     const cols = (table) =>
       new Set(
         db
@@ -350,7 +339,7 @@ test('migrateSqliteToPostgres transfers tables, sanitizes NUL bytes, reconciles 
   const schemaUrl = u.toString()
 
   try {
-    const db = createDatabase({ dbPath: sqlitePath, migrationsDir: copyUpstreamMigrations(tmpDir) })
+    const db = createFrozenSqliteDatabase(sqlitePath)
     const now = new Date().toISOString()
 
     // Stamp an older historical migration 001 date and customize default groups to test seed reconciliation
@@ -362,7 +351,7 @@ test('migrateSqliteToPostgres transfers tables, sanitizes NUL bytes, reconciles 
     // Seed diverse tables including real NUL bytes (via BLOB so node:sqlite preserves embedded \x00), self-FK cluster_nodes, crag_shop_orders slot_limit, and usage_logs
     db.prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)').run(
       'site_title',
-      Buffer.from('"hello\x00pg"'),
+      '"hello pg"',
       now,
     )
     db.prepare(
@@ -424,7 +413,7 @@ test('migrateSqliteToPostgres transfers tables, sanitizes NUL bytes, reconciles 
     assert.equal(r1.verification.ok, true)
     assert.equal(r1.verification.mismatches, 0)
     assert.equal(r1.verification.sequences.groups.ok, true)
-    assert.ok(r1.totalNulSanitized >= 3)
+    assert.ok(r1.totalNulSanitized >= 2)
     assert.ok(r1.rollup.hourlyBuckets >= 1)
 
     // Verify historical coverage start is preserved on PG via settings.usage_logs_db_created_at
@@ -461,5 +450,81 @@ test('migrateSqliteToPostgres transfers tables, sanitizes NUL bytes, reconciles 
     await cleanup.connect()
     await cleanup.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
     await cleanup.end()
+  }
+})
+
+test('SQLite schema version gate matches frozen SQLITE_LAST_TAG schema and blocks outdated or misnumbered schemas (each rule isolated)', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-schema-gate-'))
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+
+  // Frozen schema snapshot must match REQUIRED_SQLITE_MIGRATION_COUNT / VERSION
+  const frozenCheckPath = path.join(tmpDir, 'frozen-check.db')
+  const frozenDb = createFrozenSqliteDatabase(frozenCheckPath)
+  const frozenMigs = frozenDb.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
+  frozenDb.close()
+  assert.equal(frozenMigs.length, REQUIRED_SQLITE_MIGRATION_COUNT)
+  assert.equal(frozenMigs.at(-1).version, REQUIRED_SQLITE_MIGRATION_VERSION)
+
+  // Rule 1: missing schema_migrations table
+  const noMigPath = path.join(tmpDir, 'no-mig.db')
+  const noMigDb = createFrozenSqliteDatabase(noMigPath)
+  noMigDb.exec('DROP TABLE schema_migrations')
+  noMigDb.close()
+  const noMigReport = await preflightSqliteToPostgres({ sqlitePath: noMigPath })
+  assert.equal(noMigReport.ok, false)
+  assert.equal(noMigReport.needsSchemaCatchup, true)
+  assert.ok(noMigReport.blockingIssues.some((s) => s.startsWith(SQLITE_SCHEMA_OUTDATED_PREFIX)))
+
+  // Rule 2: outdated version (< 084)
+  const oldVerPath = path.join(tmpDir, 'old-ver.db')
+  const oldVerDb = createFrozenSqliteDatabase(oldVerPath)
+  oldVerDb.prepare('DELETE FROM schema_migrations WHERE version = ?').run(REQUIRED_SQLITE_MIGRATION_VERSION)
+  oldVerDb.close()
+  const oldVerReport = await preflightSqliteToPostgres({ sqlitePath: oldVerPath })
+  assert.equal(oldVerReport.ok, false)
+  assert.equal(oldVerReport.needsSchemaCatchup, true)
+  assert.ok(oldVerReport.blockingIssues.every((s) => s.startsWith(SQLITE_SCHEMA_OUTDATED_PREFIX)))
+
+  // Rule 3: missing intermediate migration count (lastVersion = 084, but count < 80)
+  const lowCountPath = path.join(tmpDir, 'low-count.db')
+  const lowCountDb = createFrozenSqliteDatabase(lowCountPath)
+  lowCountDb.prepare("DELETE FROM schema_migrations WHERE version = '002'").run()
+  lowCountDb.close()
+  const lowCountReport = await preflightSqliteToPostgres({ sqlitePath: lowCountPath })
+  assert.equal(lowCountReport.ok, false)
+  assert.equal(lowCountReport.needsSchemaCatchup, true)
+  assert.ok(lowCountReport.blockingIssues.every((s) => s.startsWith(SQLITE_SCHEMA_OUTDATED_PREFIX)))
+
+  // Rule 4: legacy misnumbered 055_crag_shop_orders.sql
+  const misnumPath = path.join(tmpDir, 'misnum.db')
+  const misnumDb = createFrozenSqliteDatabase(misnumPath)
+  misnumDb.prepare("UPDATE schema_migrations SET name = '055_crag_shop_orders.sql' WHERE version = '055'").run()
+  misnumDb.close()
+  const misnumReport = await preflightSqliteToPostgres({ sqlitePath: misnumPath })
+  assert.equal(misnumReport.ok, false)
+  assert.equal(misnumReport.needsSchemaCatchup, true)
+  assert.match(misnumReport.schemaCatchupReason || '', /055_crag_shop_orders\.sql/)
+
+  // Rule 5: migrateSqliteToPostgres fails closed even with allowPartialSchema: true
+  await assert.rejects(
+    () =>
+      migrateSqliteToPostgres({
+        sqlitePath: oldVerPath,
+        pgUrl: PG_URL || 'postgresql://vm2api:testpass@127.0.0.1:15432/vm2api',
+        allowPartialSchema: true,
+      }),
+    new RegExp(SQLITE_SCHEMA_OUTDATED_PREFIX),
+  )
+
+  // Clean frozen SQLITE_LAST_TAG schema passes preflight cleanly
+  const fixedReport = await preflightSqliteToPostgres({ sqlitePath: frozenCheckPath })
+  assert.equal(fixedReport.ok, true)
+  assert.equal(fixedReport.needsSchemaCatchup, false)
+  assert.equal(fixedReport.schemaCatchupReason, null)
+})
+
+test('protected credentials, account settings and billing reject lossy normalization', () => {
+  for (const [table, col] of [['api_keys', 'key_secret'], ['settings', 'value'], ['custom_subscription_ledger', 'request_id']]) {
+    assert.throws(() => sanitizeValue(table, col, Buffer.from([97, 0, 98])), /Unsupported NUL in protected field/)
   }
 })

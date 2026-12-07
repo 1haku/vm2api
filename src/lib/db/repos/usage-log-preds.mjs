@@ -20,9 +20,9 @@ export const SLA_ERROR_PRED = `(${ERROR_PRED} AND NOT (${SLA_OK_PRED}))`
 // After migration 037 every row stores disjoint input. Prompt (cache hit
 // denominator) is the input-side total; total tokens also include output.
 export const PROMPT_TOKENS_SQL =
-  'IFNULL(input_tokens, 0) + IFNULL(cache_read_tokens, 0) + IFNULL(cache_creation_tokens, 0)'
+  'COALESCE(input_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)'
 export const TOTAL_TOKENS_SQL =
-  'IFNULL(input_tokens, 0) + IFNULL(output_tokens, 0) + IFNULL(cache_read_tokens, 0) + IFNULL(cache_creation_tokens, 0)'
+  'COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)'
 
 export function totalTokens(row = {}) {
   return (
@@ -39,6 +39,17 @@ export function ownerPred(ownerUserId) {
   if (!id) return { sql: '', params: [] }
   return {
     sql: 'user_id = ?',
+    params: [id],
+  }
+}
+
+/** PostgreSQL `$N`-parameterized variant of `ownerPred` for native async `pg.Pool` queries. */
+export function ownerPredPg(ownerUserId, startIndex = 1) {
+  const id = String(ownerUserId || '').trim()
+  if (!id) return { sql: '', params: [] }
+  const p = `$${startIndex}`
+  return {
+    sql: `user_id = ${p}`,
     params: [id],
   }
 }

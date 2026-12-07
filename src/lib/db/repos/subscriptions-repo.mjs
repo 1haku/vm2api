@@ -171,9 +171,9 @@ export class SubscriptionsRepo {
         groupId = Number(
           this.db
             .prepare(
-              'INSERT INTO groups(name,description,platform,status,rate_multiplier,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
+              'INSERT INTO groups(name,description,platform,status,rate_multiplier,created_at,updated_at) VALUES(?,?,?,?,?,?,?) RETURNING id',
             )
-            .run(...values.slice(0, 4), values[8], iso(), iso()).lastInsertRowid,
+            .get(...values.slice(0, 4), values[8], iso(), iso()).id,
         )
       }
       this.db
@@ -316,23 +316,23 @@ export class SubscriptionsRepo {
   }
 
   update(id, input, actor) {
-    const sub = this.db.prepare('SELECT * FROM custom_user_subscriptions WHERE id=?').get(id)
-    if (!sub) throw subscriptionError('订阅不存在', 404)
+    return withTransaction(this.db, () => {
+      const sub = this.db.prepare('SELECT * FROM custom_user_subscriptions WHERE id=? FOR UPDATE').get(id)
+      if (!sub) throw subscriptionError('订阅不存在', 404)
     if (sub.status === 'revoked' && (input.action === 'renew' || ['active', 'suspended'].includes(input.status)))
       throw subscriptionError('已撤销的订阅需重新分配')
-    return withTransaction(this.db, () => {
       if (input.action === 'reset') {
         const resetAt = iso()
         this.db
           .prepare(
-            'UPDATE custom_user_subscriptions SET reset_at=?,reset_ledger_rowid=(SELECT COALESCE(MAX(rowid),0) FROM custom_subscription_ledger),updated_at=? WHERE id=?',
+            'UPDATE custom_user_subscriptions SET reset_at=?,reset_ledger_rowid=(SELECT COALESCE(MAX(sequence),0) FROM custom_subscription_ledger),updated_at=? WHERE id=?',
           )
           .run(resetAt, resetAt, id)
       } else if (input.action === 'reset_daily') {
         const resetAt = iso()
         this.db
           .prepare(
-            'UPDATE custom_user_subscriptions SET daily_quota_reset_at=?,daily_reset_ledger_rowid=(SELECT COALESCE(MAX(rowid),0) FROM custom_subscription_ledger),updated_at=? WHERE id=?',
+            'UPDATE custom_user_subscriptions SET daily_quota_reset_at=?,daily_reset_ledger_rowid=(SELECT COALESCE(MAX(sequence),0) FROM custom_subscription_ledger),updated_at=? WHERE id=?',
           )
           .run(resetAt, resetAt, id)
       } else if (input.action === 'renew') {
@@ -374,7 +374,7 @@ export class SubscriptionsRepo {
     const spent = (since, rowid = sub.reset_ledger_rowid || 0) =>
       this.db
         .prepare(
-          'SELECT COALESCE(SUM(amount),0) AS n FROM custom_subscription_ledger WHERE subscription_id=? AND created_at>=? AND rowid>?',
+          'SELECT COALESCE(SUM(amount),0) AS n FROM custom_subscription_ledger WHERE subscription_id=? AND created_at>=? AND sequence>?',
         )
         .get(sub.id, since, rowid).n
     return {
@@ -435,6 +435,8 @@ export class SubscriptionsRepo {
 
   reserve(key, requestId, body, { imageOnly = false, replace = false, requestedModel = body.model } = {}) {
     return withTransaction(this.db, () => {
+      // Serialize quota decisions and settlements for this user's membership.
+      this.db.prepare('SELECT id FROM custom_user_subscriptions WHERE user_id=? AND group_id=? FOR UPDATE').get(key.user_id, key.group_id ?? 1)
       const sub = this.entitlement(key)
       if (!sub) return null
       const models = JSON.parse(sub.group.resource_models || '[]')
@@ -548,12 +550,13 @@ export class SubscriptionsRepo {
 
   settle(requestId, subscriptionId, amount) {
     if (!subscriptionId) return
-    this.db
-      .prepare(
-        'INSERT OR IGNORE INTO custom_subscription_ledger(request_id,subscription_id,amount,created_at) VALUES(?,?,?,?)',
-      )
-      .run(requestId, subscriptionId, Math.max(0, Number(amount) || 0), iso())
-    this.db.prepare('DELETE FROM custom_subscription_reservations WHERE request_id=?').run(requestId)
+    return withTransaction(this.db, () => {
+      this.db.prepare('SELECT id FROM custom_user_subscriptions WHERE id=? FOR UPDATE').get(subscriptionId)
+      this.db.prepare(
+        'INSERT INTO custom_subscription_ledger(request_id,subscription_id,amount,created_at) VALUES(?,?,?,?) ON CONFLICT(request_id) DO NOTHING',
+      ).run(requestId, subscriptionId, Math.max(0, Number(amount) || 0), iso())
+      this.db.prepare('DELETE FROM custom_subscription_reservations WHERE request_id=? AND subscription_id=?').run(requestId, subscriptionId)
+    })
   }
 
   recoverReservations() {
@@ -584,7 +587,7 @@ export class SubscriptionsRepo {
     if (!responseId || !key?.user_id) return
     this.db
       .prepare(
-        'INSERT OR IGNORE INTO custom_response_owners(response_id,user_id,group_id,vm_id,created_at) VALUES(?,?,?,?,?)',
+        'INSERT INTO custom_response_owners(response_id,user_id,group_id,vm_id,created_at) VALUES(?,?,?,?,?) ON CONFLICT(response_id) DO NOTHING',
       )
       .run(responseId, key.user_id, key.group_id ?? 1, vmId, iso())
   }

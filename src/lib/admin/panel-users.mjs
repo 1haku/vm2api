@@ -7,13 +7,14 @@
 
 import crypto from 'node:crypto'
 import { resolveStoreDb, withTransaction } from '../db/database.mjs'
-import { RequestLimitsRepo, requestLimit } from '../db/repos/request-limits-repo.mjs'
+import { RequestLimitsRepo, requestLimit, patchedUserLimits } from '../db/repos/request-limits-repo.mjs'
 import { ImagePermissionsRepo } from '../db/repos/image-permissions-repo.mjs'
+import { resolveRepoPgPool, withPgTransaction } from '../db/pg/repo-helper.mjs'
 import { UsersRepo } from '../db/repos/users-repo.mjs'
 import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
 import { clampVmCreateQuota } from './resource-owner.mjs'
 import { reclaimAssignedVms } from '../vm/vm-registry.mjs'
-import { disableTwoFactor } from '../core/panel-2fa.mjs'
+import { disableTwoFactor, disableTwoFactorAsync } from '../core/panel-2fa.mjs'
 
 export const PANEL_ROLES = ['admin', 'super', 'user']
 
@@ -137,15 +138,17 @@ export function publicUserView(rec) {
 }
 
 export class PanelUserStore {
-  constructor({ dataDir, db, projectRoot = null } = {}) {
+  constructor({ dataDir, db, projectRoot = null, pgPool = null } = {}) {
     this.db = resolveStoreDb({ db, dataDir })
-    this.repo = new UsersRepo(this.db)
+    this._pgPool = pgPool || null
+    this.repo = new UsersRepo(this.db, this._pgPool ? { pgPool: this._pgPool } : undefined)
     this.projectRoot = projectRoot
   }
 
-  rebind(db) {
+  rebind(db, { pgPool = this._pgPool } = {}) {
     this.db = db
-    this.repo = new UsersRepo(db)
+    this._pgPool = pgPool || null
+    this.repo = new UsersRepo(db, this._pgPool ? { pgPool: this._pgPool } : undefined)
     getCacheRuntime()
       .entity.invalidateUsers()
       .catch(() => {})
@@ -166,24 +169,48 @@ export class PanelUserStore {
       : null
   }
 
+  async withLimitsAsync(records, client = resolveRepoPgPool(this.db, this._pgPool)) {
+    if (!client) return records.map((rec) => this.withLimits(rec))
+    if (!records.length) return []
+    const result = await client.query(
+      `SELECT u.id, COALESCE(l.concurrency, CASE WHEN u.role='admin' THEN 0 ELSE u.concurrency END) AS concurrency,
+              COALESCE(l.rpm_limit,0) AS rpm_limit, COALESCE(p.enabled,0)=1 AS image_generation_enabled
+         FROM users u LEFT JOIN custom_user_request_limits l ON l.user_id=u.id
+         LEFT JOIN custom_user_image_permissions p ON p.user_id=u.id WHERE u.id=ANY($1::text[])`,
+      [records.map((rec) => rec.id)],
+    )
+    const options = new Map(result.rows.map((row) => [row.id, row]))
+    return records.map((rec) => ({ ...rec, ...options.get(rec.id) }))
+  }
+
+  async listAsync() {
+    return (await this.withLimitsAsync(await this.repo.listAsync())).map(publicUserView)
+  }
+
   getById(id) {
     return this.withLimits(this.repo.getById(id))
   }
 
-  getByIdAsync(id) {
-    return this.repo.getByIdAsync(id)
+  async getByIdAsync(id) {
+    const rec = await this.repo.getByIdAsync(id)
+    return rec ? (await this.withLimitsAsync([rec]))[0] : null
   }
 
   getByUsername(username) {
     return this.withLimits(this.repo.getByUsername(username))
   }
 
-  getByUsernameAsync(username) {
-    return this.repo.getByUsernameAsync(username)
+  async getByUsernameAsync(username) {
+    const rec = await this.repo.getByUsernameAsync(username)
+    return rec ? (await this.withLimitsAsync([rec]))[0] : null
   }
 
   countEnabledAdmins() {
     return this.repo.countEnabledRole('admin')
+  }
+
+  countEnabledAdminsAsync() {
+    return this.repo.countEnabledRoleAsync('admin')
   }
 
   bootstrapFromEnv({ username, password } = {}) {
@@ -207,6 +234,26 @@ export class PanelUserStore {
     )
   }
 
+  async bootstrapFromEnvAsync({ username, password } = {}) {
+    const name = normalizeUsername(username)
+    if (!name || !password) return null
+    const existing = await this.repo.getByUsernameAsync(name)
+    if (existing) return publicUserView(existing)
+    return publicUserView(
+      await this.repo.insertAsync({
+        id: crypto.randomUUID(),
+        username: assertUsername(name),
+        password_hash: hashPassword(password),
+        role: 'admin',
+        enabled: true,
+        vm_create_quota: 0,
+        created_at: nowIso(),
+        updated_at: nowIso(),
+        last_login_at: null,
+      }),
+    )
+  }
+
   authenticate(username, password) {
     const rec = this.repo.getByUsername(username)
     if (!rec || rec.enabled === false) return null
@@ -216,16 +263,19 @@ export class PanelUserStore {
     return publicUserView(this.withLimits(next))
   }
 
-  create({ username, password, role = 'user', enabled = true, vm_create_quota = 0, concurrency, rpm_limit } = {}) {
+  async authenticateAsync(username, password) {
+    const rec = await this.repo.getByUsernameAsync(username)
+    if (!rec || rec.enabled === false) return null
+    if (!verifyPassword(password, rec.password_hash)) return null
+    const saved = await this.repo.recordLoginAsync(rec, nowIso())
+    return saved ? publicUserView((await this.withLimitsAsync([saved]))[0]) : null
+  }
+
+  _newRecord({ username, password, role = 'user', enabled = true, vm_create_quota = 0, concurrency, rpm_limit } = {}) {
     if (rpm_limit !== undefined) requestLimit(rpm_limit, '用户总 RPM')
     const name = assertUsername(username)
-    if (this.repo.getByUsername(name)) {
-      const err = new Error('用户名已存在')
-      err.code = 'username_exists'
-      throw err
-    }
     const limit = concurrency == null ? null : assertConcurrency(concurrency)
-    const rec = {
+    return {
       id: crypto.randomUUID(),
       username: name,
       password_hash: hashPassword(assertPassword(password)),
@@ -237,34 +287,71 @@ export class PanelUserStore {
       updated_at: nowIso(),
       last_login_at: null,
     }
+  }
+
+  create(input = {}) {
+    const rec = this._newRecord(input)
+    if (this.repo.getByUsername(rec.username)) throw Object.assign(new Error('用户名已存在'), { code: 'username_exists' })
     return withTransaction(this.db, () => {
       const saved = this.repo.insert(rec)
       new RequestLimitsRepo(this.db).saveUser(saved, {
-        concurrency: concurrency ?? (role === 'admin' ? 0 : 5),
-        rpm_limit: rpm_limit ?? 0,
+        concurrency: input.concurrency ?? (saved.role === 'admin' ? 0 : 5),
+        rpm_limit: input.rpm_limit ?? 0,
       })
       return this.withLimits(saved)
     })
   }
 
-  update(id, patch = {}, { actorId = null } = {}) {
-    const rec = this.repo.getById(id)
-    if (!rec) return null
-    const next = { ...rec }
+  async _saveOptions(client, user, patch) {
+    const [current] = await this.withLimitsAsync([user], client)
+    const options = patchedUserLimits(current, patch)
+    await client.query(
+      'INSERT INTO custom_user_request_limits(user_id,concurrency,rpm_limit) VALUES($1,$2,$3) ON CONFLICT(user_id) DO UPDATE SET concurrency=excluded.concurrency,rpm_limit=excluded.rpm_limit',
+      [user.id, options.concurrency, options.rpm_limit],
+    )
+    let image = current.image_generation_enabled
+    if (Object.hasOwn(patch, 'image_generation_enabled')) {
+      image = patch.image_generation_enabled
+      if (typeof image !== 'boolean') throw Object.assign(new Error('生图权限必须是布尔值'), { code: 'invalid_image_permission', status: 400 })
+      await client.query('INSERT INTO custom_user_image_permissions(user_id,enabled) VALUES($1,$2) ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled', [user.id, image ? 1 : 0])
+    }
+    return { ...user, ...options, image_generation_enabled: image }
+  }
 
+  async createAsync(input = {}) {
+    const pool = resolveRepoPgPool(this.db, this._pgPool)
+    if (!pool) return this.create(input)
+    const rec = this._newRecord(input)
+    let saved
+    try {
+      saved = await withPgTransaction(pool, async (client) => {
+        const user = await this.repo.insertOn(client, rec)
+        return this._saveOptions(client, user, {
+          concurrency: input.concurrency ?? (user.role === 'admin' ? 0 : 5), rpm_limit: input.rpm_limit ?? 0,
+        })
+      })
+    } catch (error) {
+      if (error.code === '23505') throw Object.assign(new Error('用户名已存在'), { code: 'username_exists' })
+      throw error
+    }
+    this.repo.invalidateUser(saved)
+    return saved
+  }
+
+  _buildUpdatedUser(rec, patch, { actorId = null, enabledAdmins = 0 } = {}) {
+    const next = { ...rec }
     if (patch.role != null) {
       const role = assertRole(patch.role)
-      if (rec.role === 'admin' && role !== 'admin' && this.countEnabledAdmins() <= 1) {
+      if (rec.role === 'admin' && role !== 'admin' && enabledAdmins <= 1) {
         const err = new Error('不能取消最后一个管理员')
         err.code = 'last_admin'
         throw err
       }
       next.role = role
     }
-
     if (patch.enabled != null) {
       const enabled = !!patch.enabled
-      if (rec.role === 'admin' && rec.enabled && !enabled && this.countEnabledAdmins() <= 1) {
+      if (rec.role === 'admin' && rec.enabled && !enabled && enabledAdmins <= 1) {
         const err = new Error('不能停用最后一个管理员')
         err.code = 'last_admin'
         throw err
@@ -276,20 +363,26 @@ export class PanelUserStore {
       }
       next.enabled = enabled
     }
-
     if (patch.password != null && String(patch.password) !== '') {
       next.password_hash = hashPassword(assertPassword(patch.password))
     }
-
     if (patch.vm_create_quota != null) {
       next.vm_create_quota = clampVmCreateQuota(patch.vm_create_quota, rec.vm_create_quota || 0)
     }
-
     if (patch.concurrency != null) {
       next.concurrency = assertConcurrency(patch.concurrency)
     }
-
     next.updated_at = nowIso()
+    return next
+  }
+
+  update(id, patch = {}, { actorId = null } = {}) {
+    const rec = this.repo.getById(id)
+    if (!rec) return null
+    const needsAdminCount =
+      (patch.role != null && rec.role === 'admin') || (patch.enabled != null && rec.role === 'admin' && rec.enabled)
+    const enabledAdmins = needsAdminCount ? this.countEnabledAdmins() : 2
+    const next = this._buildUpdatedUser(rec, patch, { actorId, enabledAdmins })
     return withTransaction(this.db, () => {
       const limitPatch = { ...patch }
       if (limitPatch.concurrency == null) delete limitPatch.concurrency
@@ -298,6 +391,26 @@ export class PanelUserStore {
         new ImagePermissionsRepo(this.db).save(next.id, patch.image_generation_enabled)
       return this.withLimits(this.repo.update(next))
     })
+  }
+
+  async updateAsync(id, patch = {}, options = {}) {
+    const pool = resolveRepoPgPool(this.db, this._pgPool)
+    if (!pool) return this.update(id, patch, options)
+    const saved = await withPgTransaction(pool, async (client) => {
+      if (patch.role != null || patch.enabled != null) await client.query('LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE')
+      const rec = await this.repo.currentForUpdate(client, id)
+      if (!rec) return null
+      const count = (patch.role != null || patch.enabled != null) && rec.role === 'admin'
+        ? Number((await client.query("SELECT count(*) AS n FROM users WHERE role='admin' AND status='active' AND deleted_at IS NULL")).rows[0].n)
+        : 2
+      const next = this._buildUpdatedUser(rec, patch, { ...options, enabledAdmins: count })
+      const user = await this.repo.updateOn(client, next)
+      const limitPatch = { ...patch }
+      if (limitPatch.concurrency == null) delete limitPatch.concurrency
+      return this._saveOptions(client, user, limitPatch)
+    })
+    if (saved) this.repo.invalidateUser(saved)
+    return saved
   }
 
   remove(id, { actorId = null } = {}) {
@@ -317,6 +430,25 @@ export class PanelUserStore {
     if (this.projectRoot) reclaimAssignedVms(this.projectRoot, new Set([rec.id]))
     const removed = this.repo.remove(id)
     if (removed) disableTwoFactor(rec.username, { db: this.db })
+    return removed
+  }
+
+  async removeAsync(id, { actorId = null } = {}) {
+    const rec = await this.repo.getByIdAsync(id)
+    if (!rec) return false
+    if (actorId && actorId === rec.id) {
+      const err = new Error('不能删除当前登录账号')
+      err.code = 'self_delete'
+      throw err
+    }
+    if (rec.role === 'admin' && rec.enabled && (await this.countEnabledAdminsAsync()) <= 1) {
+      const err = new Error('不能删除最后一个管理员')
+      err.code = 'last_admin'
+      throw err
+    }
+    if (this.projectRoot) reclaimAssignedVms(this.projectRoot, new Set([rec.id]))
+    const removed = await this.repo.removeAsync(id)
+    if (removed) await disableTwoFactorAsync(rec.username, { db: this.db, pgPool: this._pgPool })
     return removed
   }
 }
