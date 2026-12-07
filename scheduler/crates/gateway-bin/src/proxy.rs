@@ -54,7 +54,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tracing::{debug, warn};
 
-const MAX_ANTHROPIC_BODY_BYTES: usize = 64 * 1024 * 1024;
 const RATE_LIMITER_MAX_BUCKETS: usize = 10_000;
 
 #[derive(Clone, Debug)]
@@ -205,6 +204,7 @@ pub struct GatewayHttpState {
     pub stats: Option<GatewayStatsCollector>,
     pub spec_reload: Option<SpecReloadCoordinator>,
     pub rate_limiter: Option<GatewayRateLimiter>,
+    pub max_body_bytes: usize,
 }
 
 impl GatewayHttpState {
@@ -230,11 +230,17 @@ impl GatewayHttpState {
             stats: None,
             spec_reload: None,
             rate_limiter: None,
+            max_body_bytes: crate::config::DEFAULT_MAX_BODY_CEILING_BYTES,
         }
     }
 
     pub fn with_rate_limiter(mut self, rate_limiter: GatewayRateLimiter) -> Self {
         self.rate_limiter = Some(rate_limiter);
+        self
+    }
+
+    pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.max_body_bytes = max_body_bytes;
         self
     }
 
@@ -724,13 +730,13 @@ fn extract_device_id(
         .map(CompactString::from)
 }
 
-/// Resolve `origin_pool_id` for `/v1/messages`:
-/// Only trust `x-vm2api-pool` when the key has no pool restrictions (`allowed_pool_ids.is_empty()`)
-/// or when the requested pool is explicitly listed in `api_key.allowed_pool_ids`.
-/// Otherwise fall back to the key's first bound pool or `__virtual_claude__`.
+/// Resolve `origin_pool_id` for `/v1/agent/sessions`:
+/// Only master/admin-panel sessions (`api_key.is_master_session()`) may pick an arbitrary pool via
+/// `x-vm2api-pool` when unbound; managed keys may ONLY select pools explicitly authorized in
+/// `allowed_pool_ids` / `default_pool_id`, falling back to their bound default or `__virtual_claude__`.
 pub fn resolve_origin_pool_id(
     headers: &http::HeaderMap,
-    allowed_pool_ids: &[CompactString],
+    api_key: &ApiKeyAuthRecord,
 ) -> CompactString {
     let requested = headers
         .get("x-vm2api-pool")
@@ -738,18 +744,9 @@ pub fn resolve_origin_pool_id(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    match requested {
-        Some(pool)
-            if allowed_pool_ids.is_empty()
-                || allowed_pool_ids.iter().any(|p| p.as_str() == pool) =>
-        {
-            CompactString::from(pool)
-        }
-        _ => allowed_pool_ids
-            .first()
-            .cloned()
-            .unwrap_or_else(|| CompactString::const_new("__virtual_claude__")),
-    }
+    api_key
+        .resolve_requested_pool_id(requested)
+        .unwrap_or_else(|| CompactString::const_new("__virtual_claude__"))
 }
 
 fn flatten_headers_lowercase(headers: &http::HeaderMap) -> BTreeMap<String, String> {
@@ -983,8 +980,12 @@ async fn handle_unified_http(
         );
     };
 
+    let body_limit = crate::config::resolve_inbound_body_limit_bytes(
+        &dp.fleet_store.routing().raw,
+        state.max_body_bytes,
+    );
     let (mut parts, body) = req.into_parts();
-    let raw_bytes = match axum::body::to_bytes(body, MAX_ANTHROPIC_BODY_BYTES).await {
+    let raw_bytes = match axum::body::to_bytes(body, body_limit).await {
         Ok(b) => b,
         Err(e) => {
             return localized_error_response(
@@ -996,32 +997,34 @@ async fn handle_unified_http(
         }
     };
 
-    let plain_bytes = match decompress_request_body_if_encoded(
-        &mut parts.headers,
-        raw_bytes,
-        MAX_ANTHROPIC_BODY_BYTES,
-    ) {
-        Ok(b) => b,
-        Err(DecompressError::PayloadTooLarge(max_bytes)) => {
-            return localized_error_response(
-                proto,
-                413,
-                "payload_too_large",
-                format!("decompressed request body exceeds {max_bytes} bytes"),
-            );
-        }
-        Err(DecompressError::UnsupportedEncoding(enc)) => {
-            return localized_error_response(
-                proto,
-                415,
-                "unsupported_content_encoding",
-                format!("unsupported Content-Encoding `{enc}`"),
-            );
-        }
-        Err(e) => {
-            return localized_error_response(proto, 400, "invalid_compressed_body", e.to_string());
-        }
-    };
+    let plain_bytes =
+        match decompress_request_body_if_encoded(&mut parts.headers, raw_bytes, body_limit) {
+            Ok(b) => b,
+            Err(DecompressError::PayloadTooLarge(max_bytes)) => {
+                return localized_error_response(
+                    proto,
+                    413,
+                    "payload_too_large",
+                    format!("decompressed request body exceeds {max_bytes} bytes"),
+                );
+            }
+            Err(DecompressError::UnsupportedEncoding(enc)) => {
+                return localized_error_response(
+                    proto,
+                    415,
+                    "unsupported_content_encoding",
+                    format!("unsupported Content-Encoding `{enc}`"),
+                );
+            }
+            Err(e) => {
+                return localized_error_response(
+                    proto,
+                    400,
+                    "invalid_compressed_body",
+                    e.to_string(),
+                );
+            }
+        };
 
     // Quick pre-auth platform fallback check so disabled platforms cleanly proxy to hosted Node
     // even before API-key/inbound-gate evaluation on non-owned families.
@@ -1421,8 +1424,11 @@ async fn handle_agent_sessions_http(
     };
 
     let started_at = Instant::now();
+    let routing = dp.fleet_store.routing();
+    let body_limit =
+        crate::config::resolve_inbound_body_limit_bytes(&routing.raw, state.max_body_bytes);
     let (mut parts, body) = req.into_parts();
-    let raw_bytes = match axum::body::to_bytes(body, MAX_ANTHROPIC_BODY_BYTES).await {
+    let raw_bytes = match axum::body::to_bytes(body, body_limit).await {
         Ok(b) => b,
         Err(e) => {
             return localized_error_response(
@@ -1433,35 +1439,36 @@ async fn handle_agent_sessions_http(
             );
         }
     };
-    let plain_bytes = match decompress_request_body_if_encoded(
-        &mut parts.headers,
-        raw_bytes,
-        MAX_ANTHROPIC_BODY_BYTES,
-    ) {
-        Ok(b) => b,
-        Err(DecompressError::PayloadTooLarge(max_bytes)) => {
-            return localized_error_response(
-                proto,
-                413,
-                "payload_too_large",
-                format!("decompressed request body exceeds {max_bytes} bytes"),
-            );
-        }
-        Err(DecompressError::UnsupportedEncoding(enc)) => {
-            return localized_error_response(
-                proto,
-                415,
-                "unsupported_content_encoding",
-                format!("unsupported Content-Encoding `{enc}`"),
-            );
-        }
-        Err(e) => {
-            return localized_error_response(proto, 400, "invalid_compressed_body", e.to_string());
-        }
-    };
+    let plain_bytes =
+        match decompress_request_body_if_encoded(&mut parts.headers, raw_bytes, body_limit) {
+            Ok(b) => b,
+            Err(DecompressError::PayloadTooLarge(max_bytes)) => {
+                return localized_error_response(
+                    proto,
+                    413,
+                    "payload_too_large",
+                    format!("decompressed request body exceeds {max_bytes} bytes"),
+                );
+            }
+            Err(DecompressError::UnsupportedEncoding(enc)) => {
+                return localized_error_response(
+                    proto,
+                    415,
+                    "unsupported_content_encoding",
+                    format!("unsupported Content-Encoding `{enc}`"),
+                );
+            }
+            Err(e) => {
+                return localized_error_response(
+                    proto,
+                    400,
+                    "invalid_compressed_body",
+                    e.to_string(),
+                );
+            }
+        };
 
     // Routing opt-out check (`routing.agent_sessions.enabled === false`).
-    let routing = dp.fleet_store.routing();
     if routing
         .raw
         .get("agent_sessions")
@@ -1489,6 +1496,9 @@ async fn handle_agent_sessions_http(
         Ok(rec) => rec,
         Err(resp) => return resp,
     };
+    if let Err((err_code, err_msg)) = api_key.check_agent_sessions_access(&routing.raw) {
+        return localized_error_response(proto, 403, err_code, err_msg);
+    }
 
     let body_json: serde_json::Value =
         match serde_json::from_slice::<serde_json::Value>(&plain_bytes) {
@@ -1626,13 +1636,13 @@ async fn handle_agent_sessions_http(
             if !is_crag {
                 return false;
             }
-            if api_key.allowed_vms.is_empty() {
+            if api_key.has_pool_binding() {
                 true
             } else {
-                api_key
-                    .allowed_vms
-                    .iter()
-                    .any(|id| *id == vm.vm_id || *id == vm.node_key)
+                match api_key.constrained_vm_pins() {
+                    None => true,
+                    Some(pins) => pins.iter().any(|id| *id == vm.vm_id || *id == vm.node_key),
+                }
             }
         })
         .map(|vm| vm.node_key.clone())
@@ -1647,7 +1657,7 @@ async fn handle_agent_sessions_http(
         );
     }
 
-    let origin_pool_id = resolve_origin_pool_id(&parts.headers, &api_key.allowed_pool_ids);
+    let origin_pool_id = resolve_origin_pool_id(&parts.headers, &api_key);
     let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
         api_key.resolve_scheduler_pool_scope(&origin_pool_id);
     let (sched_owner_id, strict_tenant_only) = api_key.resolve_scheduler_owner_scope(false);
@@ -1767,7 +1777,7 @@ async fn handle_agent_sessions_http(
         }
     };
 
-    let guard = LeaseGuard::with_node(
+    let mut guard = LeaseGuard::with_node(
         Arc::clone(&dp.engine),
         acquired.lease_id.clone(),
         acquired.selected_node.node_key.clone(),
@@ -1786,6 +1796,8 @@ async fn handle_agent_sessions_http(
         );
     };
 
+    let vm_exit_id = vm.exit_id();
+    guard.set_exit_id(vm_exit_id.clone());
     let client_ip = extract_client_ip(&parts.headers).map(|s| s.to_string());
     let user_agent = parts
         .headers
@@ -1818,7 +1830,7 @@ async fn handle_agent_sessions_http(
         accept_header,
         body: body_json,
         timeout_ms,
-        max_request_bytes: MAX_ANTHROPIC_BODY_BYTES,
+        max_request_bytes: body_limit,
     };
 
     match dp.agent_sessions.dispatch(&vm, dispatch_req).await {
@@ -1848,6 +1860,7 @@ async fn handle_agent_sessions_http(
                         retry_after_sec: None,
                         quota_headers: None,
                         cooldown_scope: None,
+                        exit_id: vm_exit_id.clone(),
                     },
                     Some(ttft_ms),
                 );
@@ -1898,6 +1911,7 @@ async fn handle_agent_sessions_http(
             struct AgentStreamState {
                 rx: tokio::sync::mpsc::Receiver<AgentSessionStreamEvent>,
                 guard: Option<LeaseGuard>,
+                exit_id: Option<String>,
                 _inflight: InflightGuard,
                 _conc_permit: gateway_store::ConcurrencyPermit,
                 billing: AgentSessionBillingCtx,
@@ -1909,6 +1923,7 @@ async fn handle_agent_sessions_http(
             let init_state = AgentStreamState {
                 rx: stream_resp.rx,
                 guard: Some(guard),
+                exit_id: vm_exit_id.clone(),
                 _inflight: inflight,
                 _conc_permit: conc_permit,
                 billing: billing_ctx,
@@ -1944,6 +1959,7 @@ async fn handle_agent_sessions_http(
                                                 retry_after_sec: None,
                                                 quota_headers: None,
                                                 cooldown_scope: None,
+                                                exit_id: st.exit_id.clone(),
                                             },
                                             Some(ttft_ms),
                                         );
@@ -1984,6 +2000,7 @@ async fn handle_agent_sessions_http(
                                             retry_after_sec: None,
                                             quota_headers: None,
                                             cooldown_scope: None,
+                                            exit_id: st.exit_id.clone(),
                                         },
                                         None,
                                     );
@@ -2063,6 +2080,7 @@ async fn handle_agent_sessions_http(
                     retry_after_sec: None,
                     quota_headers: None,
                     cooldown_scope: None,
+                    exit_id: vm_exit_id.clone(),
                 },
                 None,
             );
@@ -2095,6 +2113,7 @@ async fn handle_agent_sessions_http(
                     retry_after_sec: None,
                     quota_headers: None,
                     cooldown_scope: None,
+                    exit_id: vm_exit_id,
                 },
                 None,
             );

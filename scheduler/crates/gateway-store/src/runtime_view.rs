@@ -352,6 +352,14 @@ impl FleetSnapshotStore for RuntimeViewStore {
             .map(|e| Arc::clone(e.value()))
     }
 
+    fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+        self.inner
+            .api_endpoints
+            .iter()
+            .map(|e| Arc::clone(e.value()))
+            .collect()
+    }
+
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
         self.read_file_cached(path)
     }
@@ -614,6 +622,15 @@ pub fn parse_vm_runtime_record(
             .map(CompactString::from)
     };
 
+    let proxy_id = obj
+        .get("proxy")
+        .and_then(|p| p.get("id"))
+        .or_else(|| obj.get("proxy_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from);
+
     let proxy_url = obj.get("proxy").and_then(|p| {
         p.get("url")
             .or_else(|| p.get("raw"))
@@ -693,6 +710,7 @@ pub fn parse_vm_runtime_record(
         credentials_file,
         account_id,
         plan_tier,
+        proxy_id,
         proxy_url,
         proxy_ready,
         owner_id,

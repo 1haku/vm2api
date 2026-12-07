@@ -1,10 +1,10 @@
 import { useEffect } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   createFileRoute,
   redirect,
   useNavigate,
-  useLocation,
+  useRouterState,
 } from '@tanstack/react-router'
 import { canOpenPath } from '@/config/nav'
 import { useAuthStore } from '@/stores/auth-store'
@@ -35,13 +35,14 @@ export const Route = createFileRoute('/_authenticated')({
 
 function Authenticated() {
   const navigate = useNavigate()
-  const location = useLocation()
-  const onKernelPage = location.pathname === '/wrap'
+  const queryClient = useQueryClient()
+  const pathname = useRouterState({ select: (state) => state.location.pathname })
+  const onKernelPage = pathname === '/wrap'
   const meQuery = useQuery(meQueryOptions())
   const setMe = useAuthStore((s) => s.setMe)
   const signOut = useAuthStore((s) => s.signOut)
   const userOutsideHome =
-    !!meQuery.data && !canOpenPath(meQuery.data.views, location.pathname)
+    !!meQuery.data && !canOpenPath(meQuery.data.views, pathname)
   useEffect(() => {
     if (meQuery.data) setMe(meQuery.data)
   }, [meQuery.data, setMe])
@@ -53,12 +54,13 @@ function Authenticated() {
   useEffect(() => {
     if (meQuery.error instanceof ApiError && meQuery.error.status === 401) {
       signOut()
-      navigate({
+      queryClient.removeQueries({ queryKey: meQueryOptions().queryKey })
+      void navigate({
         to: '/login',
         search: { redirect: undefined },
       })
     }
-  }, [meQuery.error, signOut, navigate])
+  }, [meQuery.error, signOut, queryClient, navigate])
   if (meQuery.error instanceof ApiError && meQuery.error.status === 401) {
     return null
   }

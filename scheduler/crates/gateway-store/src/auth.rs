@@ -363,10 +363,66 @@ pub enum QuotaCheckVerdict {
     },
 }
 
-/// Check static status, USD quota, and open 5h/1d/7d rolling spend windows.
+/// Extract `(quota_requests, quota_requests_used)` from `ApiKeyAuthRecord::tier_policy`.
+pub fn extract_request_quota(rec: &ApiKeyAuthRecord) -> (i64, i64) {
+    let Some(tp) = rec.tier_policy.as_ref().and_then(|v| v.as_object()) else {
+        return (0, 0);
+    };
+    let limit = tp
+        .get("quota_requests")
+        .and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)))
+        .unwrap_or(0)
+        .max(0);
+    let used = tp
+        .get("quota_requests_used")
+        .and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)))
+        .unwrap_or(0)
+        .max(0);
+    (limit, used)
+}
+
+fn add_request_quota_used(rec: &mut ApiKeyAuthRecord, delta: i64) -> (i64, i64) {
+    let (limit, base_used) = extract_request_quota(rec);
+    let next_used = base_used.saturating_add(delta).max(0);
+    if delta != 0 {
+        if let Some(obj) = rec.tier_policy.as_mut().and_then(|v| v.as_object_mut()) {
+            obj.insert(
+                "quota_requests_used".to_string(),
+                serde_json::Value::from(next_used),
+            );
+        }
+    }
+    (limit, next_used)
+}
+
+fn is_api_key_expired(rec: &ApiKeyAuthRecord, now_ms: u64) -> bool {
+    let Some(raw) = rec
+        .tier_policy
+        .as_ref()
+        .and_then(|v| v.get("expires_at"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    parse_iso_to_ms(raw).is_some_and(|exp_ms| exp_ms <= now_ms)
+}
+
+/// Check static status, expiration, request-count quota, USD quota, and open 5h/1d/7d rolling spend windows.
 pub fn check_api_key_quota(rec: &ApiKeyAuthRecord, now_ms: u64) -> QuotaCheckVerdict {
+    let (req_limit, req_used) = extract_request_quota(rec);
     if rec.status != "active" {
         if rec.status == "quota_exhausted" {
+            let usd_exhausted = rec
+                .quota_limit
+                .is_some_and(|lim| lim > 0.0 && rec.quota_used >= lim);
+            if !usd_exhausted && req_limit > 0 && req_used >= req_limit {
+                return QuotaCheckVerdict::UsdQuotaExhausted {
+                    limit: req_limit as f64,
+                    used: req_used as f64,
+                };
+            }
             return QuotaCheckVerdict::UsdQuotaExhausted {
                 limit: rec.quota_limit.unwrap_or(0.0),
                 used: rec.quota_used,
@@ -374,6 +430,17 @@ pub fn check_api_key_quota(rec: &ApiKeyAuthRecord, now_ms: u64) -> QuotaCheckVer
         }
         return QuotaCheckVerdict::StatusDisabled {
             status: rec.status.to_string(),
+        };
+    }
+    if is_api_key_expired(rec, now_ms) {
+        return QuotaCheckVerdict::StatusDisabled {
+            status: "expired".to_string(),
+        };
+    }
+    if req_limit > 0 && req_used >= req_limit {
+        return QuotaCheckVerdict::UsdQuotaExhausted {
+            limit: req_limit as f64,
+            used: req_used as f64,
         };
     }
     if let Some(limit) = rec.quota_limit {
@@ -740,6 +807,7 @@ impl GatewayAuthStore {
             .clone()
             .unwrap_or_else(|| ms_to_iso(now_ms));
         rec.quota_used += overlay.cost_usd;
+        add_request_quota_used(&mut rec, overlay.quota_requests_used);
         rec.window_5h = roll_spend_window(
             &rec.window_5h,
             WINDOW_5H_MS,
@@ -1514,6 +1582,7 @@ impl AuthStore for GatewayAuthStore {
         if let Some(base) = base_rec {
             let mut next = base.clone();
             next.quota_used += acc.cost_usd;
+            let (req_limit, req_used) = add_request_quota_used(&mut next, acc.quota_requests_used);
             next.window_5h = roll_spend_window(
                 &base.window_5h,
                 WINDOW_5H_MS,
@@ -1551,11 +1620,12 @@ impl AuthStore for GatewayAuthStore {
                     .map(|lim| lim > 0.0 && w.used >= lim)
                     .unwrap_or(false)
             });
+            let req_hit = req_limit > 0 && req_used >= req_limit;
 
             if usd_hit && next.status == "active" {
                 next.status = CompactString::const_new("quota_exhausted");
             }
-            if usd_hit || win_hit {
+            if usd_hit || req_hit || win_hit {
                 hit_cap = true;
             }
             projected = Some(next);
@@ -1867,9 +1937,18 @@ fn load_api_key_sqlite(
             }
         }
     }
+    let effective_vm_pool_id = if group_type.trim().eq_ignore_ascii_case("gemini") {
+        None
+    } else {
+        vm_pool_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
     if allowed_pool_ids.is_empty() {
-        if let Some(pid) = vm_pool_id.as_deref().filter(|s| !s.is_empty()) {
-            allowed_pool_ids.push(CompactString::from(pid));
+        if let Some(pid) = &effective_vm_pool_id {
+            allowed_pool_ids.push(CompactString::from(pid.as_str()));
         }
     }
 
@@ -1886,18 +1965,25 @@ fn load_api_key_sqlite(
         .filter(|s| !s.is_empty())
     };
     let key_owner_id = query_opt_text("owner_id");
-    let permission_tier = query_opt_text("permission_tier").unwrap_or_else(|| {
+    let raw_permission_tier = query_opt_text("permission_tier").unwrap_or_else(|| {
         if key_owner_id.is_some() {
             "tenant".to_owned()
         } else {
             "platform".to_owned()
         }
     });
+    let permission_tier =
+        if key_owner_id.is_some() && raw_permission_tier.eq_ignore_ascii_case("platform") {
+            "tenant".to_owned()
+        } else {
+            raw_permission_tier
+        };
     let pool_binding_mode =
         query_opt_text("pool_binding_mode").unwrap_or_else(|| "legacy_scope".to_owned());
     let default_pool_id = query_opt_text("default_pool_id")
         .or(default_binding_pool_id)
-        .or_else(|| vm_pool_id.clone().filter(|s| !s.is_empty()));
+        .or(effective_vm_pool_id);
+    let api_endpoint_id = query_opt_text("api_endpoint_id");
     let allowed_endpoints = parse_string_list(query_opt_text("allowed_endpoints").as_deref());
     let allowed_gemini_envs = parse_string_list(query_opt_text("allowed_gemini_envs").as_deref());
 
@@ -1913,6 +1999,7 @@ fn load_api_key_sqlite(
         "permission_tier": permission_tier,
         "pool_binding_mode": pool_binding_mode,
         "default_pool_id": default_pool_id,
+        "api_endpoint_id": api_endpoint_id,
         "allowed_endpoints": allowed_endpoints,
         "allowed_gemini_envs": allowed_gemini_envs,
     });
@@ -1988,7 +2075,8 @@ const LOAD_API_KEY_PG_BY_HASH_SQL: &str = r#"SELECT
     k.default_pool_id,
     COALESCE(k.pool_binding_mode, 'legacy_scope'),
     COALESCE(k.allowed_endpoints, '[]'),
-    COALESCE(k.allowed_gemini_envs, '[]')
+    COALESCE(k.allowed_gemini_envs, '[]'),
+    k.api_endpoint_id
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -2030,7 +2118,8 @@ const LOAD_API_KEY_PG_BY_ID_SQL: &str = r#"SELECT
     k.default_pool_id,
     COALESCE(k.pool_binding_mode, 'legacy_scope'),
     COALESCE(k.allowed_endpoints, '[]'),
-    COALESCE(k.allowed_gemini_envs, '[]')
+    COALESCE(k.allowed_gemini_envs, '[]'),
+    k.api_endpoint_id
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -2124,6 +2213,10 @@ async fn load_api_key_pg_with_client(
     let pool_binding_mode: String = row.get(32);
     let allowed_endpoints_raw: String = row.get(33);
     let allowed_gemini_envs_raw: String = row.get(34);
+    let api_endpoint_id: Option<String> = row
+        .get::<_, Option<String>>(35)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
 
     let mut allowed_pool_ids: Vec<PoolId> = Vec::new();
     let mut default_binding_pool_id: Option<String> = None;
@@ -2141,14 +2234,23 @@ async fn load_api_key_pg_with_client(
             }
         }
     }
+    let effective_vm_pool_id = if group_type.trim().eq_ignore_ascii_case("gemini") {
+        None
+    } else {
+        vm_pool_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
     if allowed_pool_ids.is_empty() {
-        if let Some(pid) = vm_pool_id.as_deref().filter(|s| !s.is_empty()) {
-            allowed_pool_ids.push(CompactString::from(pid));
+        if let Some(pid) = &effective_vm_pool_id {
+            allowed_pool_ids.push(CompactString::from(pid.as_str()));
         }
     }
     let default_pool_id = db_default_pool_id
         .or(default_binding_pool_id)
-        .or_else(|| vm_pool_id.clone().filter(|s| !s.is_empty()));
+        .or(effective_vm_pool_id);
 
     let tier_policy = serde_json::json!({
         "category": category,
@@ -2162,6 +2264,7 @@ async fn load_api_key_pg_with_client(
         "permission_tier": permission_tier,
         "pool_binding_mode": pool_binding_mode,
         "default_pool_id": default_pool_id,
+        "api_endpoint_id": api_endpoint_id,
         "allowed_endpoints": parse_string_list(Some(&allowed_endpoints_raw)),
         "allowed_gemini_envs": parse_string_list(Some(&allowed_gemini_envs_raw)),
     });
@@ -2509,9 +2612,19 @@ pub(crate) fn now_iso() -> String {
 }
 
 pub(crate) fn parse_iso_to_ms(s: &str) -> Option<u64> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|dt| dt.timestamp_millis().max(0) as u64)
+    let trimmed = s.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp_millis().max(0) as u64);
+    }
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        return Some(ndt.and_utc().timestamp_millis().max(0) as u64);
+    }
+    if let Ok(nd) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        if let Some(ndt) = nd.and_hms_opt(0, 0, 0) {
+            return Some(ndt.and_utc().timestamp_millis().max(0) as u64);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

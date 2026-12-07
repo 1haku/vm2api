@@ -26,6 +26,8 @@ export function SignOutDialog({ open, onOpenChange }: SignOutDialogProps) {
         await queryClient.cancelQueries()
         queryClient.clear()
         signOut()
+        // Matches meQueryOptions().queryKey without violating components -> features import boundary.
+        queryClient.removeQueries({ queryKey: ['panel', 'me'] })
         navigate({
           to: '/login',
           search: { redirect: undefined },

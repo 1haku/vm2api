@@ -569,7 +569,7 @@ impl<'de> Visitor<'de> for SingleGeminiPartFactsSeed<'_> {
                             .or_else(|| v.get("file_uri"))
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        if uri.starts_with("http://") || uri.starts_with("https://") {
+                        if gateway_ir::is_remote_http_url_str(uri) {
                             self.facts.has_remote_images = true;
                         }
                     }
@@ -1036,11 +1036,11 @@ fn parse_gemini_full(
     });
     facts.has_remote_images = req.items.iter().any(|item| match &item.block {
         FlatBlock::Media(m) => {
-            matches!(&m.source, MediaSource::Url { url } if url.starts_with("http://") || url.starts_with("https://"))
+            m.kind == gateway_ir::MediaKind::Image && m.source.is_remote_http_url()
         }
-        FlatBlock::ToolResult { attachments, .. } => attachments.iter().any(|m| {
-            matches!(&m.source, MediaSource::Url { url } if url.starts_with("http://") || url.starts_with("https://"))
-        }),
+        FlatBlock::ToolResult { attachments, .. } => attachments
+            .iter()
+            .any(|m| m.kind == gateway_ir::MediaKind::Image && m.source.is_remote_http_url()),
         _ => false,
     });
     facts.session_key = body_session.or_else(|| extract_header_session_key(headers));
@@ -2257,6 +2257,9 @@ fn encode_gemini_media_part(media: &FlatMedia) -> Option<Value> {
                 "mimeType": media.media_type.as_str(),
                 "data": data,
             }
+        })),
+        MediaSource::Text { data } => Some(json!({
+            "text": data,
         })),
         MediaSource::Url { url } => Some(json!({
             "fileData": {

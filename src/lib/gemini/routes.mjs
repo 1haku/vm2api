@@ -1128,14 +1128,10 @@ function environmentView(
     throw hostError(PROTOCOL_ERROR)
   }
   const normalizedOwner = normalizeOwnerId(ownerUserId)
-  let proxyUrl
-  if (proxyPool && (withProxyReady || value.last_inference != null || completionEvidence)) {
-    try {
-      proxyUrl = proxyFor(proxyPool(), value.proxy_id, { ownerUserId: normalizedOwner })
-    } catch (error) {
-      if (error?.code !== 'gemini_proxy_unavailable') throw error
-    }
-  }
+  const proxyUrl =
+    proxyPool && (withProxyReady || value.last_inference != null || completionEvidence)
+      ? inventoryProxyUrl(proxyPool, value.proxy_id, normalizedOwner)
+      : undefined
   // Compare with the current configured endpoint and credentials, not only the ID.
   // The digest is private to the host/control plane and is not projected out.
   const matchesProxy =
@@ -1689,6 +1685,17 @@ function proxyFor(proxyPool, proxyId, { allowUnhealthy = false, forBinding = fal
     throw hostError('gemini_proxy_unavailable', 409)
   }
   throw hostError('gemini_proxy_unavailable', 409)
+}
+
+// An unavailable bound proxy affects this row, not the host inventory.
+function inventoryProxyUrl(proxyPool, proxyId, ownerUserId) {
+  try {
+    const pool = typeof proxyPool === 'function' ? proxyPool() : proxyPool
+    return proxyFor(pool, proxyId, { ownerUserId })
+  } catch (error) {
+    if (error?.code !== 'gemini_proxy_unavailable') throw error
+    return undefined
+  }
 }
 
 async function readEnvironment(callHost, id) {
@@ -2455,6 +2462,7 @@ export function createGeminiPanelUsageProbeMonitor({
   getRoutingConfig = null,
   now = Date.now,
   logger = console,
+  onEnvironmentChecked = null,
 } = {}) {
   const hostClient = createGeminiHostClient({ callHost })
   // server.mjs passes the shared owners proxy, which exposes `getOwner` (same as the other call sites); `ownerOf` does not exist.
@@ -2518,6 +2526,11 @@ export function createGeminiPanelUsageProbeMonitor({
         })
       }
       geminiScheduler?.invalidateCatalogCache?.()
+      if (typeof onEnvironmentChecked === 'function') {
+        try {
+          onEnvironmentChecked(id)
+        } catch {}
+      }
       return {
         ok: true,
         id,
@@ -3662,6 +3675,7 @@ export function createGeminiPanelHandler({
       deadSlotReaper,
       getRoutingConfig,
       now,
+      onEnvironmentChecked: (id) => invalidateInventoryCache(id),
     })
   const respondUsageProbeFailure = (fail, outcome) => {
     const code = typeof outcome?.error === 'string' && outcome.error ? outcome.error : 'gemini_usage_probe_failed'
@@ -3749,6 +3763,7 @@ export function createGeminiPanelHandler({
     }
   }
   handleGeminiPanel.usageProbeMonitor = resolvedUsageProbeMonitor
+  handleGeminiPanel.invalidateInventoryCache = invalidateInventoryCache
   return handleGeminiPanel
   async function handleGeminiPanelUnlocked(req, res, pathname) {
     const ok = (data) => json(res, 200, { ok: true, data })
@@ -4016,6 +4031,66 @@ export function createGeminiPanelHandler({
         const filterSupplierRaw = reqUrl.searchParams.get('supplier_id')
         const filterSupplier =
           filterSupplierRaw != null && filterSupplierRaw !== '' ? String(filterSupplierRaw).trim() : null
+        const computeInventoryOverlayStamp = (rawEnvs) => {
+          const pool = typeof proxyPool === 'function' ? proxyPool() : proxyPool
+          const globalCfg = slotPrefs.getConfig()
+          const items = [Boolean(globalCfg?.telemetry_enabled)]
+          for (const rawEnv of Array.isArray(rawEnvs) ? rawEnvs : []) {
+            const id = rawEnv?.id
+            if (!id) continue
+            const owner = normalizeOwnerId(envOwnerOf(id))
+            const supplier = supplierTagStore != null ? (supplierTagStore.get('gemini', id) ?? null) : null
+            const resolvedPref = slotPrefs.resolved(id)
+            const storedPref = slotPrefs.get(id)
+            const runtimeState = restrictionFor(id)
+            const proxyUrl = pool ? inventoryProxyUrl(pool, rawEnv.proxy_id, owner) : undefined
+            // A credential or endpoint change invalidates inference evidence even if both proxies are ready.
+            const proxyDigest = proxyUrl ? crypto.createHash('sha256').update(proxyUrl).digest('hex') : null
+            items.push([
+              id,
+              owner,
+              supplier,
+              proxyDigest,
+              liveInflightOf(id),
+              resolvedPref,
+              storedPref?.subscription_expires_account ?? null,
+              runtimeState?.restriction ?? null,
+              runtimeState?.circuit ?? null,
+              runtimeState?.liveUnschedulable ?? null,
+              runtimeState?.liveNode ?? null,
+            ])
+          }
+          return JSON.stringify(items)
+        }
+        const projectInventoryEntry = ({ at, rawView, subscription, billingByEnvId, overlayStamp }) => {
+          syncEnvsForRead(rawView.environments, { fullList: true })
+          const envViews = rawView.environments.map((value) =>
+            toEnvView(value, {
+              withProxyReady: true,
+              usage: geminiUsageView(billingByEnvId.get(value?.id)),
+            }),
+          )
+          const fullInventory = {
+            available: true,
+            payload_state: PAYLOAD_STATES.has(rawView.payload_state) ? rawView.payload_state : 'unknown',
+            ...(rawView.payload_mode === 'crag_subscription' ? { payload_mode: 'crag_subscription' } : {}),
+            payload_issue: PAYLOAD_ISSUES.has(rawView.payload_issue) ? rawView.payload_issue : null,
+            release_activated: typeof rawView.release_activated === 'boolean' ? rawView.release_activated : null,
+            oauth_runtime_issue: OAUTH_ISSUES.has(rawView.oauth_runtime_issue) ? rawView.oauth_runtime_issue : null,
+            ...(subscription ? { crag_subscription: subscription } : {}),
+            environments: envViews,
+          }
+          const body = { ok: true, data: fullInventory }
+          return {
+            at,
+            rawView,
+            subscription,
+            billingByEnvId,
+            overlayStamp,
+            body,
+            etag: computeEtag(body),
+          }
+        }
         const loadBaseInventory = async (forceRefresh) => {
           const loadEpoch = inventoryEpoch
           if (cragSubscription?.hasSyncPending?.()) {
@@ -4036,25 +4111,13 @@ export function createGeminiPanelHandler({
             cragSubscription ? cragSubscription.status().catch(() => null) : null,
             indexGeminiBillingAccountsAsync(requestLog, { bypass: forceRefresh }),
           ])
-          syncEnvsForRead(view.environments, { fullList: true })
-          const envViews = view.environments.map((value) =>
-            toEnvView(value, {
-              withProxyReady: true,
-              usage: geminiUsageView(billingByEnvId.get(value?.id)),
-            }),
-          )
-          const fullInventory = {
-            available: true,
-            payload_state: PAYLOAD_STATES.has(view.payload_state) ? view.payload_state : 'unknown',
-            ...(view.payload_mode === 'crag_subscription' ? { payload_mode: 'crag_subscription' } : {}),
-            payload_issue: PAYLOAD_ISSUES.has(view.payload_issue) ? view.payload_issue : null,
-            release_activated: typeof view.release_activated === 'boolean' ? view.release_activated : null,
-            oauth_runtime_issue: OAUTH_ISSUES.has(view.oauth_runtime_issue) ? view.oauth_runtime_issue : null,
-            ...(subscription ? { crag_subscription: subscription } : {}),
-            environments: envViews,
-          }
-          const body = { ok: true, data: fullInventory }
-          const entry = { at: now(), body, etag: computeEtag(body) }
+          const entry = projectInventoryEntry({
+            at: now(),
+            rawView: view,
+            subscription,
+            billingByEnvId,
+            overlayStamp: computeInventoryOverlayStamp(view.environments),
+          })
           if (resolvedInventorySwrMs > 0 && loadEpoch === inventoryEpoch) inventoryCache = entry
           return entry
         }
@@ -4095,6 +4158,20 @@ export function createGeminiPanelHandler({
           }
           baseEntry = await loadBaseInventory(bypass)
           cacheStatus = bypass ? 'bypass' : 'miss'
+        }
+        if (baseEntry?.rawView?.environments && (cacheStatus === 'hit' || cacheStatus === 'stale')) {
+          const currentStamp = computeInventoryOverlayStamp(baseEntry.rawView.environments)
+          if (currentStamp !== baseEntry.overlayStamp) {
+            const reprojected = projectInventoryEntry({
+              at: baseEntry.at,
+              rawView: baseEntry.rawView,
+              subscription: baseEntry.subscription,
+              billingByEnvId: baseEntry.billingByEnvId,
+              overlayStamp: currentStamp,
+            })
+            if (inventoryCache === baseEntry) inventoryCache = reprojected
+            baseEntry = reprojected
+          }
         }
 
         const fullInventory = baseEntry.body.data

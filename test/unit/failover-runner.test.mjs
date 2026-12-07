@@ -3989,6 +3989,50 @@ test('503 CRAG runtime queue rejection is reported to Rust as kernel_busy', asyn
   assert.equal(failures[0].error_class, 'kernel_busy')
 })
 
+test('a CRAG host admission 403 before dispatch is reported to Rust as kernel_busy, not auth_error', async () => {
+  for (const code of ['license_crag_host_usage_unverified', 'license_crag_host_over_quota']) {
+    const scheduler = new Scheduler([candidate(1), candidate(2)])
+    const baseRuntime = makeMockFailoverRuntime({ scheduler })
+    const failures = []
+    const schedulerRuntime = {
+      ...baseRuntime,
+      async switchNode(params, opts) {
+        failures.push(params.failure)
+        return baseRuntime.switchNode(params, opts)
+      },
+    }
+    const runner = new FailoverRunner({ scheduler, schedulerRuntime, config: { same_account_retry_delay_ms: 0 } })
+    const result = await runner.run({
+      requestId: `req-${code}`,
+      canonicalBody: { model: 'claude-sonnet-test' },
+      model: 'claude-sonnet-test',
+      callAttempt: ({ candidate: selected }) =>
+        selected.accountId === 'account-1'
+          ? {
+              ok: false,
+              status: 403,
+              upstreamExecutions: 0,
+              committed: false,
+              terminalState: 'rejected',
+              // admitInference: the host lock outlived the 15 s wait budget.
+              retryAfterSec: 15,
+              body: {
+                type: 'error',
+                error: { type: 'permission_error', code, details: { retryable: true } },
+              },
+            }
+          : success(),
+    })
+    assert.equal(result.ok, true, code)
+    assert.equal(result.accountId, 'account-2', code)
+    assert.equal(failures.length, 1, code)
+    assert.equal(failures[0].http_status, 403, code)
+    assert.equal(failures[0].error_signature, code)
+    assert.equal(failures[0].error_class, 'kernel_busy', code)
+    assert.deepEqual(scheduler.cooldowns, [], code)
+  }
+})
+
 test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.json cooldowns and leaves current node clean', async (t) => {
   const { AccountRuntimeRepo } = await import('../../src/lib/db/repos/account-runtime-repo.mjs')
   const { PoolScheduler } = await import('../../src/lib/pool/pool-scheduler.mjs')
@@ -5009,4 +5053,61 @@ test('P0-2: recoverCredential respects AbortSignal (releases lease immediately) 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('FailoverRunner wires credential-free exit_id on switchNode and releaseLease for shared proxy slots', async () => {
+  const c1 = {
+    ...candidate(1),
+    vm: { id: 'vm-1', proxy: { id: 'px-shared', url: 'socks5://alice:topsecret@10.0.0.1:1080' } },
+  }
+  const c2 = {
+    ...candidate(2),
+    vm: { id: 'vm-2', proxy: { id: 'px-shared', url: 'socks5://alice:topsecret@10.0.0.1:1080' } },
+  }
+  const c3 = {
+    ...candidate(3),
+    vm: { id: 'vm-3', proxy: { url: 'http://bob:p@ssword@10.0.0.9:8080/path?token=xyz' } },
+  }
+  const scheduler = new Scheduler([c1, c2, c3])
+  const switches = []
+  const releases = []
+  const baseRt = makeMockFailoverRuntime({ scheduler })
+  const rt = {
+    ...baseRt,
+    async switchNode(req, opts) {
+      switches.push(req)
+      return baseRt.switchNode(req, opts)
+    },
+    async releaseLease(leaseId, payload) {
+      releases.push({ leaseId, payload })
+      return baseRt.releaseLease(leaseId, payload)
+    },
+  }
+  const runner = new FailoverRunner({
+    scheduler,
+    schedulerRuntime: rt,
+    config: { max_accounts_per_request: 3, max_account_switches: 3, max_same_account_retries: 0 },
+  })
+  const res = await runner.run({
+    requestId: 'req-exit-id-wiring',
+    model: 'claude-sonnet-4-6',
+    callAttempt: () => ({
+      ok: false,
+      status: 500,
+      terminalState: 'rejected',
+      body: { error: { type: 'api_error', message: 'upstream transient failure' } },
+    }),
+  })
+  assert.equal(res.ok, false)
+  assert.equal(switches.length, 2)
+  assert.equal(switches[0].failure.exit_id, 'px-shared')
+  assert.equal(switches[1].failure.exit_id, 'px-shared')
+  assert.equal(releases.length, 1)
+  assert.equal(
+    releases[0].payload.exit_id,
+    'http://10.0.0.9:8080',
+    'proxy_url fallback must strip userinfo, path, and query',
+  )
+  assert.equal(JSON.stringify({ switches, releases }).includes('topsecret'), false)
+  assert.equal(JSON.stringify({ switches, releases }).includes('p@ssword'), false)
 })
