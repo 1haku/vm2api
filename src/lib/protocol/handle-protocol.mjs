@@ -2233,15 +2233,15 @@ export function createHandleProtocol(deps) {
         }
       }
     }
-    let inferenceBackend = rawBackend === 'api' ? 'api' : 'oauth'
-    let apiScope = rawBackend === 'api' ? apiScheduleScope(req, keyScope.group_type, apiKeyStore?.users) : null
+    let inferenceBackend = rawBackend === 'api' && !pinVmId ? 'api' : 'oauth'
+    let apiScope = inferenceBackend === 'api' ? apiScheduleScope(req, keyScope.group_type, apiKeyStore?.users) : null
     if (!activePoolAccess.legacy && apiScope) {
       apiScope = {
         ...apiScope,
         allowedEndpointIds: intersectAllowedIds(apiScope.allowedEndpointIds, activePoolAccess.allowedEndpointIds || []),
       }
     }
-    if (rawBackend === 'api') {
+    if (inferenceBackend === 'api') {
       if (
         !req[subscriptionRoute] &&
         reqOwnerScope.type !== 'platform' &&
@@ -2258,7 +2258,7 @@ export function createHandleProtocol(deps) {
         logBag.error_message = errorResult.body?.error?.message || null
         return json(res, 403, errorResult.body)
       }
-    } else if (rawBackend === 'all') {
+    } else if (rawBackend === 'all' && !pinVmId) {
       let candidateApiScope = apiScheduleScope(req, keyScope.group_type, apiKeyStore?.users)
       if (!activePoolAccess.legacy) {
         candidateApiScope = {
@@ -3889,6 +3889,7 @@ export function createHandleProtocol(deps) {
       const rawApiUsage = result?.usage || result?.body?.usage || null
       const billedApiUsage =
         personaHideTokens && rawApiUsage ? hidePersonaUsage(rawApiUsage, personaHideTokens, cacheTtl) : rawApiUsage
+      if (personaHideTokens && rawApiUsage) logBag.raw_usage = rawApiUsage
       logBag.usage = usageForLog(billedApiUsage, { cacheTtl })
       logBag.upstream_model = result?.model || null
       // TTFT is generated content; the upstream window also includes hidden reasoning.
@@ -5640,6 +5641,7 @@ export function createHandleProtocol(deps) {
     }
     const billedPoolUsage =
       personaHideTokens && rawPoolUsage ? hidePersonaUsage(rawPoolUsage, personaHideTokens, cacheTtl) : rawPoolUsage
+    if (personaHideTokens && rawPoolUsage) logBag.raw_usage = rawPoolUsage
     logBag.usage = usageForLog(billedPoolUsage, {
       cacheTtl,
       requestedSpeed: wantsFastMode(ctx.body) ? 'fast' : null,
