@@ -1,17 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { AccountsRepo } from '../../src/lib/db/repos/accounts-repo.mjs'
 import { SubscriptionsRepo } from '../../src/lib/db/repos/subscriptions-repo.mjs'
 import { readClaudeWeeklyReset, WEEK_MS } from '../../src/lib/admin/subscription-weekly-window.mjs'
 import { VmsRepo } from '../../src/lib/db/repos/vms-repo.mjs'
 import { observeCodexWeekly } from '../../src/lib/protocol/codex-weekly-reset.mjs'
 
-test('Codex early official reset clears daily and weekly spend once while preserving ledger and reservations', (t) => {
-  const { db, repo, time } = setup(t)
+test('Codex early official reset clears daily and weekly spend once while preserving ledger and reservations', async (t) => {
+  const { db, repo, time } = await setup(t)
   const vms = new VmsRepo(db)
   const vm = { id: 'Codex', platform: 'openai', codex: { chatgpt_account_id: 'test-account' } }
   const sample = (at, used, end = boundary) => {
@@ -91,15 +88,12 @@ test('Codex early official reset clears daily and weekly spend once while preser
 
 const initial = Date.parse('2026-10-13T08:00:00Z')
 const boundary = Date.parse('2026-10-14T10:00:00Z')
-function setup(t) {
+async function setup(t) {
+  const fixture = await openTestDatabase()
+  const { db } = fixture
   let clock = initial
   t.mock.method(Date, 'now', () => clock)
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'official-week-'))
-  const db = createDatabase({ dataDir: dir })
-  t.after(() => {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
-  })
+  t.after(() => fixture.close())
   for (const id of ['a', 'b'])
     db.prepare('INSERT INTO users(id,email,username,password_hash,role,status) VALUES(?,?,?,?,?,?)').run(
       id,
@@ -157,8 +151,8 @@ function setup(t) {
   }
 }
 
-test('selected official 7d total boundary is shared, spend stays per user, manual reset preserves boundary', (t) => {
-  const { db, repo, plan, a, b, raw, time } = setup(t)
+test('selected official 7d total boundary is shared, spend stays per user, manual reset preserves boundary', async (t) => {
+  const { db, repo, plan, a, b, raw, time } = await setup(t)
   repo.settle('r1', a, 12)
   repo.settle('r2', b, 23)
   assert.equal(repo.progress(raw(a)).weekly_reset_at, new Date(boundary).toISOString())
@@ -191,8 +185,8 @@ test('selected official 7d total boundary is shared, spend stays per user, manua
   assert.equal(repo.progress(raw(a)).weekly_reset_at, new Date(initial + 1000 + WEEK_MS).toISOString())
 })
 
-test('expired or missing upstream reset never fabricates a new window; fresh snapshot resumes after restart', (t) => {
-  const { db, repo, plan, a, raw, time, setReset } = setup(t)
+test('expired or missing upstream reset never fabricates a new window; fresh snapshot resumes after restart', async (t) => {
+  const { db, repo, plan, a, raw, time, setReset } = await setup(t)
   time(boundary - 60000)
   repo.settle('before', a, 7)
   assert.equal(repo.progress(raw(a)).daily_used, 7)
@@ -222,8 +216,8 @@ test('expired or missing upstream reset never fabricates a new window; fresh sna
   assert.equal(restarted.progress(raw(a)).weekly_used, 3)
 })
 
-test('changing deadline within a current window never clears consumption', (t) => {
-  const { repo, a, raw, setReset } = setup(t)
+test('changing deadline within a current window never clears consumption', async (t) => {
+  const { repo, a, raw, setReset } = await setup(t)
   repo.settle('before', a, 12)
   setReset(new Date(boundary + 3600000).toISOString())
   const progress = repo.progress(raw(a))
@@ -232,8 +226,8 @@ test('changing deadline within a current window never clears consumption', (t) =
   assert.equal(progress.weekly_reset_at, new Date(boundary + 3600000).toISOString())
 })
 
-test('invalid reference, missing reset, wrong platform and changed account cannot silently grant quota', (t) => {
-  const { db, repo, plan, a, raw } = setup(t)
+test('invalid reference, missing reset, wrong platform and changed account cannot silently grant quota', async (t) => {
+  const { db, repo, plan, a, raw } = await setup(t)
   for (const patch of [
     { weekly_reset_mode: 'invalid' },
     { weekly_reset_vm_id: 'missing' },
@@ -251,8 +245,8 @@ test('invalid reference, missing reset, wrong platform and changed account canno
   assert.throws(() => repo.savePlan({ weekly_reset_vm_id: 'Claude' }, 'admin', plan.id))
 })
 
-test('source only uses current Claude account total weekly reset, accepts official ISO fallback', (t) => {
-  const { db } = setup(t)
+test('source only uses current Claude account total weekly reset, accepts official ISO fallback', async (t) => {
+  const { db } = await setup(t)
   const accounts = new AccountsRepo(db),
     acc = accounts.get('account-Claude')
   acc.unified = {
@@ -270,8 +264,8 @@ test('source only uses current Claude account total weekly reset, accepts offici
   assert.equal(readClaudeWeeklyReset(db, 'Claude').end, null)
 })
 
-test('token-only Claude Max follows the quota snapshot keyed by its slot ID', (t) => {
-  const { db, repo, plan, a, raw, time } = setup(t)
+test('token-only Claude Max follows the quota snapshot keyed by its slot ID', async (t) => {
+  const { db, repo, plan, a, raw, time } = await setup(t)
   new VmsRepo(db).upsertFromVmJson({ id: 'Claude', claude: { has_access: true, account_tier: 'max' } })
   const accounts = new AccountsRepo(db)
   accounts.insert({
@@ -297,8 +291,8 @@ test('token-only Claude Max follows the quota snapshot keyed by its slot ID', (t
   assert.equal(db.prepare('SELECT COUNT(*) n FROM custom_subscription_ledger').get().n, 1)
 })
 
-test('slot-ID fallback never uses a previous account or a snapshot bound to another slot', (t) => {
-  const { db } = setup(t)
+test('slot-ID fallback never uses a previous account or a snapshot bound to another slot', async (t) => {
+  const { db } = await setup(t)
   const vms = new VmsRepo(db)
   const accounts = new AccountsRepo(db)
   vms.upsertFromVmJson({ id: 'Claude', claude: { has_access: true } })

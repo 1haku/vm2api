@@ -77,8 +77,6 @@ fi
 # the only slot undeletable: DELETE refuses the active VM, and the next start
 # would recreate the files.
 
-# Validate existing inventory; an empty fleet stays empty.
-node /opt/vm2api/scripts/initialize-slot-inventory.mjs "$ROOT"
 
 ensure_bin() {
   name="$1"
@@ -173,6 +171,7 @@ if [ "$STANDBY" = 0 ]; then
   sync_shared
 fi
 if [ "$MODE" = sync ]; then
+  node /opt/vm2api/scripts/initialize-slot-inventory.mjs "$ROOT" --files-only
   echo "WRAP_CHANGED=$WRAP_CHANGED"
   exit 0
 fi
@@ -336,6 +335,9 @@ if [ -n "${DATABASE_URL:-}" ] || [ -n "${VM2API_DATABASE_URL:-}" ] || [ -n "${DA
     fi
   fi
 fi
+
+# Verify empty file inventories against the configured PG database after its readiness wait.
+node --env-file-if-exists="$ENVF" /opt/vm2api/scripts/initialize-slot-inventory.mjs "$ROOT"
 
 GATEWAY_ENABLED=0
 case "${KIN_GATEWAY_ENABLED:-}" in

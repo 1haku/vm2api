@@ -7,7 +7,7 @@ import pg from 'pg'
 import { DB_CREATED_AT_SETTING_KEY, MIGRATION_TABLES, sanitizeValue } from './migrate-sqlite-to-pg.mjs'
 
 const { values } = parseArgs({ options: { sqlite: { type: 'string' }, at: { type: 'string' } } })
-if (!values.sqlite || !values.at || !Number.isFinite(Date.parse(values.at)) || !process.env.DATABASE_URL) {
+if (!values.sqlite || !values.at || !/(Z|[+-]\d{2}:?\d{2})$/i.test(values.at) || !Number.isFinite(Date.parse(values.at)) || !process.env.DATABASE_URL) {
   throw new Error('Supply --sqlite <snapshot> --at <ISO timestamp> and DATABASE_URL')
 }
 const sqlite = new DatabaseSync(values.sqlite, { readOnly: true })
@@ -82,10 +82,10 @@ async function compareWindows(at) {
   const rows = sqlite.prepare('SELECT s.*,p.weekly_reset_mode,p.weekly_window_start,p.weekly_window_end FROM custom_user_subscriptions s JOIN custom_subscription_plans p ON p.group_id=s.group_id').all()
   const sinceMidnight = Math.floor((at + 8 * 3600000) / day) * day - 8 * 3600000
   for (const row of rows) {
-    const anchor = Math.max(Date.parse(row.starts_at), Date.parse(row.reset_at))
+    const anchor = Math.max(Date.parse(row.starts_at), Date.parse(row.reset_at) || 0)
     const independent = anchor + Math.max(0, Math.floor((at - anchor) / (7 * day))) * 7 * day
     const week = row.weekly_reset_mode === 'slot' && row.weekly_window_start ? Date.parse(row.weekly_window_start) : independent
-    const reset = Date.parse(row.reset_at)
+    const reset = Date.parse(row.reset_at) || 0
     const windows = [
       [Math.max(week, reset), row.reset_ledger_rowid],
       [Math.max(week, sinceMidnight, reset, Date.parse(row.daily_quota_reset_at) || 0), Math.max(row.daily_reset_ledger_rowid, row.reset_ledger_rowid)],

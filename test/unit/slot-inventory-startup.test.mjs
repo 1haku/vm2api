@@ -6,7 +6,7 @@ import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { initializeSlotInventory } from '../../src/lib/vm/initialize-inventory.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-inventory-'))
@@ -23,9 +23,6 @@ function fixture(t) {
 
 test('fresh installation and intentionally empty database never seed a placeholder', (t) => {
   const f = fixture(t)
-  assert.deepEqual(initializeSlotInventory(f.root), { action: 'empty', id: null })
-  const db = createDatabase({ dataDir: path.join(f.root, 'data') })
-  db.close()
   assert.deepEqual(initializeSlotInventory(f.root), { action: 'empty', id: null })
   assert.equal(f.hasDefault(), false)
 })
@@ -66,16 +63,6 @@ test('never replaces corrupt or empty existing inventory with a fresh default', 
   assert.equal(f.hasDefault(), false)
 })
 
-test('an existing database prevents treating lost slot files as a new installation', (t) => {
-  const f = fixture(t)
-  const db = path.join(f.root, 'custom.db')
-  const connection = createDatabase({ dbPath: db })
-  connection.prepare("INSERT INTO vms(id,name,vm_json) VALUES('lost','lost','{}')").run()
-  connection.close()
-  assert.throws(() => initializeSlotInventory(f.root, db), /No default slot was created/)
-  assert.equal(f.hasDefault(), false)
-})
-
 test('malformed active pointer fails without overwriting its contents', (t) => {
   const f = fixture(t)
   f.write('Codex.json', { id: 'Codex' })
@@ -91,21 +78,17 @@ test('container entrypoint delegates inventory initialization instead of recreat
   assert.doesNotMatch(script, /cat > "\$ROOT\/vms\/vm-01\.json"/)
 })
 
-test('startup CLI honors a custom data directory and fails without creating a slot', (t) => {
+test('startup CLI distinguishes a fresh PG inventory from missing slot files', async (t) => {
   const f = fixture(t)
-  const dataDir = path.join(f.root, 'custom-data')
-  fs.mkdirSync(dataDir)
-  const db = createDatabase({ dataDir })
-  db.prepare("INSERT INTO vms(id,name,vm_json) VALUES('lost','lost','{}')").run()
-  db.close()
-  const result = spawnSync(
-    process.execPath,
+  const pg = await openTestDatabase()
+  t.after(() => pg.close())
+  const run = () => spawnSync(process.execPath,
     [fileURLToPath(new URL('../../scripts/initialize-slot-inventory.mjs', import.meta.url)), f.root],
-    {
-      encoding: 'utf8',
-      env: { ...process.env, KIN_DB_PATH: '', KIN_DATA_DIR: dataDir },
-    },
+    { encoding: 'utf8', env: { ...process.env, VM2API_DATABASE_URL: pg.schemaUrl } },
   )
+  assert.equal(run().status, 0)
+  pg.db.prepare("INSERT INTO vms(id,name,vm_json) VALUES('lost','lost','{}')").run()
+  const result = run()
   assert.equal(result.status, 1)
   assert.match(result.stderr, /No default slot was created/)
   assert.equal(f.hasDefault(), false)

@@ -10,6 +10,7 @@ function scan(relative) {
   else files[relative] = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 }
 for (const file of [
+  'package.json',
   'package-lock.json',
   'VERSION',
   'image-bin',

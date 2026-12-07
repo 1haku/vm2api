@@ -378,7 +378,7 @@ async function insertPgRestoreRows(client, table, cols, rows, deferredJump) {
 }
 
 /** Pure-JS streaming logical dump fallback when `pg_dump` binary is not installed. */
-async function dumpPgLogicalNdjsonGz(pool, outFile) {
+export async function dumpPgLogicalNdjsonGz(pool, outFile) {
   fs.mkdirSync(path.dirname(outFile), { recursive: true })
   const gzip = zlib.createGzip({ level: 6 })
   const ws = fs.createWriteStream(outFile, { mode: 0o600 })
@@ -591,7 +591,6 @@ export async function restorePgSnapshotJob({
         if (value != null && BigInt(value) > high) high = BigInt(value)
       }
       await client.query('SELECT setval($1::regclass, $2::bigint, $3)', [seq, high > 0n ? high.toString() : '1', high > 0n])
-
     }
 
     await client.query('COMMIT')
