@@ -4281,9 +4281,9 @@ export function createGeminiScheduler({
     }
   }
 
-  function recordAccountUsage(apiKeyRecord, model, usage, { via = null } = {}) {
+  function recordAccountUsage(apiKeyRecord, model, usage, { via = null, rateMultiplier } = {}) {
     if (!apiKeyRecord || !apiKeyStore?.recordUsage) return
-    const multiplier = groupsRepo?.rateMultiplier?.(apiKeyRecord.group_id ?? 1) ?? 1
+    const multiplier = rateMultiplier ?? groupsRepo?.rateMultiplier?.(apiKeyRecord.group_id ?? 1) ?? 1
     const cacheRead = usage.cache_read_input_tokens ?? usage.cache_read_tokens ?? 0
     const cacheWrite = usage.cache_creation_input_tokens ?? usage.cache_creation_tokens ?? 0
     apiKeyStore.recordUsage(
@@ -7287,6 +7287,8 @@ export function createGeminiScheduler({
       allowedEnvIds = null,
       apiKeyKind = null,
       apiKeyRecord = null,
+      apiKeyPreAdmitted = false,
+      rateMultiplier,
       poolAccess = null,
       originPoolId = null,
       catalogSnapshot = null,
@@ -7301,7 +7303,8 @@ export function createGeminiScheduler({
           reason: 'runtime_missing',
         })
       }
-      const gate = apiKeyRecord
+      const acquireOwnKey = !!apiKeyRecord && !apiKeyPreAdmitted
+      const gate = acquireOwnKey
         ? typeof apiKeyStore?.acquireAsync === 'function'
           ? await apiKeyStore.acquireAsync(apiKeyRecord)
           : apiKeyStore?.acquire?.(apiKeyRecord)
@@ -7546,6 +7549,7 @@ export function createGeminiScheduler({
               await releaseLeaseSafe({ outcome: 'ok' })
               recordAccountUsage(apiKeyRecord, resolved.upstreamModel || effectiveModel, outcome.body?.usage || {}, {
                 via: 'gemini-images',
+                rateMultiplier,
               })
               return {
                 ok: true,
@@ -7621,7 +7625,7 @@ export function createGeminiScheduler({
         )
       } finally {
         await releaseLeaseSafe({ outcome: signal?.aborted ? 'aborted' : 'error' })
-        if (apiKeyRecord) {
+        if (acquireOwnKey) {
           try {
             apiKeyStore?.release?.(apiKeyRecord)
           } catch {}

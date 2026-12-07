@@ -122,6 +122,8 @@ export async function handleGeminiImages({
       allowedEnvIds,
       apiKeyKind: req?.apiKeyKind || null,
       apiKeyRecord: req?.apiKeyRecord || null,
+      apiKeyPreAdmitted: typeof req?.releaseManagedKey === 'function',
+      rateMultiplier: req?.subscriptionAdmission?.group.rate_multiplier,
       poolAccess,
       originPoolId,
       schedulerRuntime,

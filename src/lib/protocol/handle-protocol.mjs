@@ -6396,7 +6396,7 @@ export function createHandleProtocol(deps) {
       const dispatchGeminiImages =
         typeof deps.handleGeminiImages === 'function' ? deps.handleGeminiImages : handleGeminiImages
       if (!admitManagedRequest(req, res, logCtx, logBag, { ...body, model: effectiveGeminiImageModel }, { imageOnly: true })) return
-      const result = await dispatchGeminiImages({
+      return dispatchGeminiImages({
         req,
         res,
         kind,
@@ -6415,14 +6415,6 @@ export function createHandleProtocol(deps) {
         slotRegistry: deps.slotRegistry || null,
         lifecycleTracker: deps.lifecycleTracker || null,
       })
-      if (req.apiKeyRecord && logBag.usage) {
-        attachPricing(logBag, {
-          managedKey: req.apiKeyRecord,
-          rateMultiplier: req.subscriptionAdmission?.group.rate_multiplier ?? resolveGroupRate(req),
-          bill: true,
-        })
-      }
-      return result
     }
     if (parsedFromMultipart) {
       const hasGif =

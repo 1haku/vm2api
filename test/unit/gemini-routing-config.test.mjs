@@ -15,6 +15,9 @@ import { createGeminiPanelHandler, createGeminiPublicHandler } from '../../src/l
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiUsageProbeMonitor, isGeminiUsageProbeTarget } from '../../src/lib/gemini/usage-probe-monitor.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { ImagePermissionsRepo } from '../../src/lib/db/repos/image-permissions-repo.mjs'
+import { UsersRepo } from '../../src/lib/db/repos/users-repo.mjs'
 
 test('routing-config defaults, validation, merge, and protocol gating', () => {
   const def = normalizeGeminiRouting({})
@@ -901,10 +904,32 @@ test('IMG-1 / IMG-4 / IMG-6: shipped routing.json SSOT, geminiKeyAllowsPath, and
     compatibility: { materialize_remote_images: true },
   }
   const mockRt = createMockSchedulerRuntime({ getRoutingConfig: () => routing, maxConcurrency: 4 })
+  const testDb = await openTestDatabase({ prefix: 'gemini_image_admission' })
+  t.after(() => testDb.close())
+  const { db } = testDb
+  const users = new UsersRepo(db)
+  const user = users.insert({
+    id: 'image-admin',
+    username: 'image-admin',
+    password_hash: 'unused',
+    role: 'admin',
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  })
+  const permissions = new ImagePermissionsRepo(db)
   const recordedKeyUsages = []
+  const gatewayClaims = []
+  let gatewayReleases = 0
+  let schedulerReleases = 0
   const mockApiKeyStore = {
-    acquireAsync: async () => ({ ok: true }),
-    release: () => {},
+    repo: { db },
+    users,
+    acquire: (rec, _now, requestId) => {
+      gatewayClaims.push([rec.id, requestId])
+      return { ok: true, release: () => gatewayReleases++ }
+    },
+    acquireAsync: async () => assert.fail('the gateway already holds the key lease'),
+    release: () => schedulerReleases++,
     recordUsage: (rec, usage, opts) => {
       recordedKeyUsages.push({ keyId: rec?.id || null, usage, opts })
     },
@@ -940,6 +965,7 @@ test('IMG-1 / IMG-4 / IMG-6: shipped routing.json SSOT, geminiKeyAllowsPath, and
   const logs = []
   const routeStats = { errors: 0, requests: 0, by_route: {} }
   const { handleImages } = createHandleProtocol({
+    apiKeyStore: mockApiKeyStore,
     geminiScheduler,
     getSchedulerRuntime: () => mockRt,
     getRoutingConfig: () => routing,
@@ -983,7 +1009,7 @@ test('IMG-1 / IMG-4 / IMG-6: shipped routing.json SSOT, geminiKeyAllowsPath, and
     req.url = pathName
     req.headers = { 'content-type': contentType }
     req.apiKeyKind = keyKind
-    req.apiKeyRecord = keyRecord
+    req.apiKeyRecord = { user_id: user.id, ...keyRecord }
     const res = Object.assign(new EventEmitter(), {
       statusCode: 0,
       body: null,
@@ -1000,13 +1026,25 @@ test('IMG-1 / IMG-4 / IMG-6: shipped routing.json SSOT, geminiKeyAllowsPath, and
   }
 
   // 1. POST /v1/images/generations with gemini key + nano-banana-2 alias -> UDS /internal/v1/accounts/:id/images/generations
-  const genRes = await sendReq({
+  const generation = {
     kind: 'generations',
     pathName: '/v1/images/generations',
     keyRecord: { id: 'k-gem', group_id: 2, group_type: 'gemini' },
     rawBuf: Buffer.from(JSON.stringify({ model: 'nano-banana-2', prompt: 'a tiny star' })),
-  })
-  assert.equal(genRes.statusCode, 200)
+  }
+  const denied = await sendReq(generation)
+  assert.equal(denied.statusCode, 403)
+  assert.equal(denied.body.error.code, 'image_generation_disabled')
+  assert.equal(received.length, 0)
+  assert.equal(gatewayClaims.length, 0)
+  assert.equal(recordedKeyUsages.length, 0)
+
+  permissions.save(user.id, true)
+  const genRes = await sendReq(generation)
+  assert.equal(genRes.statusCode, 200, JSON.stringify(genRes.body))
+  assert.deepEqual(gatewayClaims, [['k-gem', 'req-img-test']])
+  assert.equal(gatewayReleases, 1)
+  assert.equal(schedulerReleases, 0)
   assert.equal(genRes.body.data[0].b64_json, 'iVBORw0KGgo=')
   assert.match(received[0].url, /^\/internal\/v1\/accounts\/gem-img-[12]\/images\/generations$/)
   assert.equal(received[0].headers['x-kin-internal-token'], token)
@@ -1118,6 +1156,7 @@ test('IMG-1 / IMG-4 / IMG-6: shipped routing.json SSOT, geminiKeyAllowsPath, and
   const pausedStats = { errors: 0, requests: 0, by_route: {} }
   const pausedRes = await (async () => {
     const { handleImages: handlePausedImages } = createHandleProtocol({
+      apiKeyStore: mockApiKeyStore,
       geminiScheduler: {
         catalog: async (opts) => {
           catalogCalls.push(opts)
@@ -1164,7 +1203,7 @@ test('IMG-1 / IMG-4 / IMG-6: shipped routing.json SSOT, geminiKeyAllowsPath, and
     req.url = '/v1/images/generations'
     req.headers = { 'content-type': 'application/json' }
     req.apiKeyKind = 'managed'
-    req.apiKeyRecord = { id: 'k-gem', group_type: 'gemini' }
+    req.apiKeyRecord = { id: 'k-gem', group_type: 'gemini', user_id: user.id }
     const res = Object.assign(new EventEmitter(), {
       statusCode: 0,
       body: null,
