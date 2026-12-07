@@ -10,6 +10,7 @@ import {
   importTypeFor,
   oauthFlavorFor,
   resolveImportMethod,
+  setupTokenAuthLinkHint,
 } from '@/lib/cred-type'
 
 describe('credential import defaults', () => {
@@ -47,6 +48,19 @@ describe('credential import defaults', () => {
     ])
     expect(importTypeFor('oauth')).toBe('')
     expect(oauthFlavorFor('oauth', 'cc')).toBe('claude_code')
+  })
+
+  it('explains 8-hour OAuth validity and Cookie / Token sk-ant-oat01 path in Setup Token auth-link hints (#3129)', () => {
+    const beforeGen = setupTokenAuthLinkHint(null, false)
+    expect(beforeGen).toContain('8 小时可自动刷新的 OAuth 票据（非 1 年期）')
+    expect(beforeGen).toContain('同一槽出口')
+    expect(beforeGen).toContain('「Cookie / Token」页签直接粘贴 sk-ant-oat01-…')
+
+    const afterGen = setupTokenAuthLinkHint('US-ISP #1', true)
+    expect(afterGen).toContain('8 小时可自动刷新的 OAuth 票据（非 1 年期）')
+    expect(afterGen).toContain('US-ISP #1')
+    expect(afterGen).toContain('不跑官方初装')
+    expect(afterGen).toContain('「Cookie / Token」页签直接粘贴 sk-ant-oat01-…')
   })
 
   it('routes OpenAI slots to Codex import, not Setup Token / Console', () => {

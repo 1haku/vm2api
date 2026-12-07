@@ -138,6 +138,17 @@ export function importMethodsFor(
   return methods
 }
 
+export function setupTokenAuthLinkHint(
+  proxyHint?: string | null,
+  generated = false
+): string {
+  const outlet = proxyHint || '同一槽出口'
+  if (generated) {
+    return `申请完整 OAuth 权限，经 platform 换票并开通身份权限；换回的是 8 小时可自动刷新的 OAuth 票据（非 1 年期）。浏览器须走 ${outlet}，支持粘贴 code#state 或完整回调链接。以 Setup Token 模式运行，不跑官方初装；如需导入 claude setup-token 的 1 年期长期票，请切到「Cookie / Token」页签直接粘贴 sk-ant-oat01-…。`
+  }
+  return `连接形式：生成完整 OAuth 权限授权链接，换回的是 8 小时可自动刷新的 OAuth 票据（非 1 年期）。浏览器须走 ${outlet}，拿到授权结果后经槽出口向 platform 换票并开通权限，落盘后以 Setup Token 模式运行；如需导入 claude setup-token 的 1 年期长期票，请切到「Cookie / Token」页签直接粘贴 sk-ant-oat01-…。`
+}
+
 export function defaultImportKind(): ImportKind {
   return 'oauth'
 }

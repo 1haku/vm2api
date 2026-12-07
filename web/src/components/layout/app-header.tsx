@@ -11,12 +11,12 @@ type AppHeaderProps = {
 
 export function AppHeader({ actions }: AppHeaderProps) {
   return (
-    <Header fixed>
-      <Search
-        placeholder='搜索页面…'
-        className='max-sm:w-8 max-sm:flex-none max-sm:border-0 max-sm:bg-transparent max-sm:p-0 max-sm:[&_.search-label]:hidden'
-      />
-      <div className='ms-auto flex shrink-0 items-center gap-1 sm:gap-2'>
+    <Header
+      fixed
+      className='md:h-auto md:min-h-16 xl:h-16 [&>div]:flex-nowrap md:[&>div]:flex-wrap xl:[&>div]:flex-nowrap'
+    >
+      <Search placeholder='搜索页面…' />
+      <div className='ms-auto flex min-w-0 shrink-0 items-center justify-end gap-1.5 md:shrink md:flex-wrap md:gap-2 md:[&>div]:flex-wrap'>
         {actions}
         <ConfigDrawer />
         <ThemeSwitch />
