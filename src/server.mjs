@@ -65,6 +65,10 @@ import {
   timingSafeEqualStr,
   createRateLimiter,
   verifyPanelSession,
+  verifyPanelSessionAsync,
+  resolveActivePanelSessionSubject,
+  configurePanelSessionStore,
+  flushPanelSessionsAsync,
   extractPanelToken,
   attachPanelAuth,
   getPanelAdmin,
@@ -859,6 +863,10 @@ attachPanelAuth({
   authenticate: (username, password) => panelUsers.authenticate(username, password),
   lookupRole: (username) => panelUsers.getByUsername(username)?.role || null,
 })
+configurePanelSessionStore({
+  getCacheRuntime,
+  getPgPool,
+})
 requestLog = new RequestLogStore({
   dataDir: cfg.paths.data,
   mode: process.env.KIN_REQUEST_LOG_MODE || routingConfig?.logging?.mode || 'normal',
@@ -1547,11 +1555,26 @@ function requireAuth(req, res, { keyGate = true, buyer = false, optionalBuyer = 
       )
     }
     const rec = panelUsers.getByUsername(session.user)
-    req.panelUser = session.user
-    req.panelRole = session.role || rec?.role || 'user'
-    req.panelUserId = rec?.id || null
-    req.panelVmCreateQuota = rec?.vm_create_quota ?? 0
-    if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, getPanelAdmin())
+    const configuredAdmin = getPanelAdmin()
+    const subject = resolveActivePanelSessionSubject(session, rec, configuredAdmin)
+    if (!subject) {
+      if (buyer && optionalBuyer) return false
+      return rejectAuth(
+        req,
+        res,
+        makeError({
+          type: ErrorType.AUTH,
+          code: ErrorCode.INVALID_API_KEY,
+          message: 'Invalid credentials',
+          status: 401,
+        }),
+      )
+    }
+    req.panelUser = subject.user
+    req.panelRole = subject.role
+    req.panelUserId = subject.userId
+    req.panelVmCreateQuota = subject.vmCreateQuota
+    if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, configuredAdmin)
     if (!buyer) {
       req._authVerified = true
       req._authVerifiedWithGate = Boolean(req._authVerifiedWithGate || keyGate)
@@ -1654,7 +1677,7 @@ async function requireAuthAsync(req, res, { keyGate = true, buyer = false, optio
       }),
     )
   }
-  const session = verifyPanelSession(token)
+  const session = await verifyPanelSessionAsync(token)
   if (session) {
     if (rejectPanelSessionOnProtocol(req, res)) return false
     if (!allowRate('panel:' + session.user)) {
@@ -1673,11 +1696,26 @@ async function requireAuthAsync(req, res, { keyGate = true, buyer = false, optio
       typeof panelUsers.getByUsernameAsync === 'function'
         ? await panelUsers.getByUsernameAsync(session.user)
         : panelUsers.getByUsername(session.user)
-    req.panelUser = session.user
-    req.panelRole = session.role || rec?.role || 'user'
-    req.panelUserId = rec?.id || null
-    req.panelVmCreateQuota = rec?.vm_create_quota ?? 0
-    if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, getPanelAdmin())
+    const configuredAdmin = getPanelAdmin()
+    const subject = resolveActivePanelSessionSubject(session, rec, configuredAdmin)
+    if (!subject) {
+      if (buyer && optionalBuyer) return false
+      return rejectAuth(
+        req,
+        res,
+        makeError({
+          type: ErrorType.AUTH,
+          code: ErrorCode.INVALID_API_KEY,
+          message: 'Invalid credentials',
+          status: 401,
+        }),
+      )
+    }
+    req.panelUser = subject.user
+    req.panelRole = subject.role
+    req.panelUserId = subject.userId
+    req.panelVmCreateQuota = subject.vmCreateQuota
+    if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, configuredAdmin)
     if (!buyer) {
       req._authVerified = true
       req._authVerifiedWithGate = Boolean(req._authVerifiedWithGate || keyGate)
@@ -2682,6 +2720,7 @@ const gracefulShutdown = createGracefulShutdown({
       { name: 'pg-log-writer', fn: () => stopPgLogWriter() },
       { name: 'write-behind', fn: () => flushWrites() },
       { name: 'issued-tool-replay', fn: () => issuedToolReplayStore?.flush?.() },
+      { name: 'panel-sessions', fn: () => flushPanelSessionsAsync() },
       {
         name: 'request-log',
         fn: async () => {
