@@ -52,8 +52,8 @@ use http::{HeaderMap, StatusCode};
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
     AcquireRequest, AcquireResponse, AffinityWhy, ApiKeyScope, ErrorClass, FailureReport,
-    ModelFamily, NodeKey, NodeType, PoolBindingMode, PoolId, QuotaHeaders, ReleaseOutcome,
-    ScheduleError,
+    HeartbeatRequest, ModelFamily, NodeKey, NodeType, PoolBindingMode, PoolId, QuotaHeaders,
+    ReleaseOutcome, ScheduleError,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -477,6 +477,7 @@ pub struct FailoverRunner {
     sticky_rejected_betas: DashMap<CompactString, HashSet<String>>,
     unfit_cache: Arc<gateway_platform::UnfitFeatureCache>,
     sanitizer_prefix_cache: Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>>,
+    conversation_cache_ttl_pin: Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>>,
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
     config: FailoverConfig,
 }
@@ -548,6 +549,9 @@ impl FailoverRunner {
             sanitizer_prefix_cache: Arc::new(std::sync::Mutex::new(
                 gateway_proto::SanitizerPrefixCache::new(),
             )),
+            conversation_cache_ttl_pin: Arc::new(std::sync::Mutex::new(
+                gateway_proto::ConversationCacheTtlPin::default(),
+            )),
             previous_responses: Arc::new(crate::unified::PreviousResponseStore::new()),
             config,
         }
@@ -579,6 +583,37 @@ impl FailoverRunner {
         &self,
     ) -> &Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>> {
         &self.sanitizer_prefix_cache
+    }
+
+    pub fn conversation_cache_ttl_pin(
+        &self,
+    ) -> &Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>> {
+        &self.conversation_cache_ttl_pin
+    }
+
+    /// Resolves prompt cache TTL following Node SSOT (`src/lib/protocol/cache-ttl.mjs`):
+    /// `x-kin-cache-ttl` header -> first explicit `5m`/`1h` in inbound body
+    /// (`tools -> system -> messages -> root`) -> `routing.compatibility.cache_ttl` -> `1h`,
+    /// then pins per-conversation via [`gateway_proto::ConversationCacheTtlPin`].
+    pub fn resolve_and_pin_cache_ttl(
+        &self,
+        headers: &HeaderMap,
+        body: Option<&serde_json::Value>,
+        routing_raw: &serde_json::Value,
+        conversation_key: &str,
+    ) -> CacheTtl {
+        let header_override = headers.get("x-kin-cache-ttl").and_then(|v| v.to_str().ok());
+        let empty = serde_json::Value::Object(serde_json::Map::new());
+        let wanted = gateway_proto::resolve_cache_ttl(
+            header_override,
+            body.unwrap_or(&empty),
+            Some(routing_raw),
+        );
+        let now_ms = self.engine.now_ms();
+        self.conversation_cache_ttl_pin
+            .lock()
+            .unwrap()
+            .pin(conversation_key, wanted, now_ms)
     }
 
     pub fn previous_responses(&self) -> &Arc<crate::unified::PreviousResponseStore> {
@@ -2198,7 +2233,7 @@ impl FailoverRunner {
             .effective_scheduler_allowed_models(req.model.as_str());
         let lower_model = req.model.to_ascii_lowercase();
 
-        let resolved_session = gateway_proto::resolve_scheduler_session_identity(
+        let resolved_session = gateway_proto::resolve_scheduler_session_identity_with_model(
             &gateway_proto::SessionIdentityInput {
                 request_id: ctx.request_id.as_str(),
                 pool_id: ctx.origin_pool_id.as_str(),
@@ -2209,11 +2244,20 @@ impl FailoverRunner {
                 headers: &ctx.headers,
                 body_json: &req.body_json,
             },
+            Some(req.model.as_str()),
         );
         let parent_session_id = resolved_session
             .parent_session_id
             .or_else(|| req.parent_session_id.clone());
-        let skip_session_gate = resolved_session.session_id_source.is_none();
+        let is_auxiliary_or_side_call = ctx.is_official_auxiliary()
+            || resolved_session.session_id_source.as_deref() == Some("summary_fork")
+            || gateway_proto::is_official_auxiliary_request(
+                &req.body_json,
+                ctx.official_verdict.as_ref(),
+            )
+            || gateway_proto::is_session_side_call(&req.body_json);
+        let is_ephemeral_probe = resolved_session.is_ephemeral_probe || is_auxiliary_or_side_call;
+        let skip_session_gate = resolved_session.session_id_source.is_none() || is_ephemeral_probe;
         let now_ms = self.engine.now_ms();
         let keep_pin_on_model_gate = crate::unified::keep_pin_on_model_gate_enabled(routing_raw);
         let mut model_gated_node_keys = crate::unified::collect_model_gated_nodes_for_request(
@@ -2233,7 +2277,8 @@ impl FailoverRunner {
                 exclude_nodes.push(nk.clone());
             }
         }
-        let continuing_node_keys = if !skip_session_gate && !resolved_session.session_id.is_empty()
+        let continuing_node_keys = if resolved_session.session_id_source.is_some()
+            && !resolved_session.session_id.is_empty()
         {
             self.engine.continuing_node_keys_for_session(
                 resolved_session.session_id.as_str(),
@@ -2265,9 +2310,10 @@ impl FailoverRunner {
             protocol: CompactString::const_new("anthropic.messages"),
             machine_id: ctx.device_id.clone(),
             session_id: resolved_session.session_id,
+            legacy_session_id: resolved_session.legacy_session_id,
             session_id_source: resolved_session.session_id_source,
             parent_session_id,
-            is_ephemeral_probe: resolved_session.is_ephemeral_probe,
+            is_ephemeral_probe,
             no_queue: false,
             is_admin_diagnostic: false,
             pin_node_key: None,
@@ -2388,6 +2434,17 @@ impl FailoverRunner {
                 out
             };
 
+        let pinned_cache_ttl = if ctx.body_prep_options.is_none() {
+            Some(self.resolve_and_pin_cache_ttl(
+                &ctx.headers,
+                Some(&req.body_json),
+                &routing.raw,
+                req.session_id.as_str(),
+            ))
+        } else {
+            None
+        };
+
         let build_prep_opts = |target_account_id: String,
                                sticky_betas: Vec<String>,
                                fixed_official_dedup: bool,
@@ -2400,6 +2457,7 @@ impl FailoverRunner {
                         strict_passthrough: effective_strict_passthrough,
                         official: is_official,
                         eager_tool_streaming: eager_tool_streaming_enabled(Some(&routing.raw)),
+                        cache_ttl: pinned_cache_ttl.unwrap_or(CacheTtl::OneHour),
                         cache_breakpoints: Some(CacheBreakpointConfig::from_routing(&routing.raw)),
                         ..Default::default()
                     });
@@ -3398,6 +3456,11 @@ async fn run_committed_stream_pump(
 ) {
     let mut downstream_aborted = false;
     let mut stream_err: Option<UpstreamStreamError> = None;
+    let mut lease_heartbeat = tokio::time::interval(
+        crate::unified::stream_lease_heartbeat_interval(engine.lease_ttl_ms()),
+    );
+    lease_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let _ = lease_heartbeat.tick().await;
 
     loop {
         tokio::select! {
@@ -3405,6 +3468,12 @@ async fn run_committed_stream_pump(
             _ = tx_watch.closed() => {
                 downstream_aborted = true;
                 break;
+            }
+            _ = lease_heartbeat.tick() => {
+                let _ = engine.heartbeat(HeartbeatRequest {
+                    controller_epoch: CompactString::default(),
+                    lease_ids: vec![guard.lease_id().clone()],
+                });
             }
             next = upstream_body.next_chunk() => {
                 match next {
@@ -4584,6 +4653,7 @@ mod keep_session_home_tests {
                 protocol: CompactString::const_new("anthropic"),
                 machine_id: None,
                 session_id: CompactString::const_new("sess-home-1"),
+                legacy_session_id: None,
                 session_id_source: None,
                 parent_session_id: None,
                 is_ephemeral_probe: false,

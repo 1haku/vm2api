@@ -327,6 +327,11 @@ pub(crate) fn detect_non_cc_client_origin(
             agent_hint: CompactString::const_new("cline"),
         };
     }
+    if ua_lower.contains("codebuddy") || ua_lower.contains("workbuddy") {
+        return ClientOrigin::ThirdPartyAgent {
+            agent_hint: CompactString::const_new("codebuddy"),
+        };
+    }
     if let Some(clone_id) = text_matches_clone_signature(system_preview) {
         return ClientOrigin::ThirdPartyAgent {
             agent_hint: CompactString::const_new(clone_id),
@@ -1216,6 +1221,48 @@ fn map_verdict_to_client_origin(
     }
 }
 
+fn extract_session_id_from_user_id(uid_val: &Value) -> Option<String> {
+    if let Some(parsed) = parse_strict_official_user_id(uid_val) {
+        if !parsed.session_id.is_empty() {
+            return Some(parsed.session_id);
+        }
+    }
+    match uid_val {
+        Value::Object(obj) => obj
+            .get("session_id")
+            .or_else(|| obj.get("sessionId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        Value::String(raw_s) => {
+            let s = raw_s.trim();
+            if s.is_empty() {
+                return None;
+            }
+            if s.starts_with('{') {
+                if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(s) {
+                    return obj
+                        .get("session_id")
+                        .or_else(|| obj.get("sessionId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned);
+                }
+            }
+            // Match Node `identity-rewrite.mjs::parseUserId`:
+            // `^user_(.*?)_account_(.*?)_session_(.*)$` (never treat plain user IDs as session IDs).
+            let rest = s.strip_prefix("user_")?;
+            let (_, after_account) = rest.split_once("_account_")?;
+            let (_, sid) = after_account.split_once("_session_")?;
+            let sid = sid.trim();
+            (!sid.is_empty()).then(|| sid.to_owned())
+        }
+        _ => None,
+    }
+}
+
 fn resolve_anthropic_session_key(
     verdict: &OfficialCcDetailedVerdict,
     metadata: Option<&Value>,
@@ -1228,13 +1275,8 @@ fn resolve_anthropic_session_key(
     }
     if let Some(meta) = metadata {
         if let Some(uid_val) = meta.get("user_id") {
-            if let Some(parsed) = parse_strict_official_user_id(uid_val) {
-                if !parsed.session_id.is_empty() {
-                    return Some(parsed.session_id);
-                }
-            }
-            if let Some(raw_uid) = uid_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                return Some(raw_uid.to_owned());
+            if let Some(sid) = extract_session_id_from_user_id(uid_val) {
+                return Some(sid);
             }
         }
         for key in ["session_id", "conversation_id", "thread_id"] {
@@ -1735,8 +1777,9 @@ pub(crate) fn classify_directive_text(
         return DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity);
     }
     // Exact `# Environment` check via `crate::inbound::is_official_environment_block`:
-    // NEVER matches `# Environment Variables` or `# Environment Setup`!
-    if is_official_environment_block(inner) {
+    // NEVER matches `# Environment Variables` or `# Environment Setup`, and never strips
+    // third-party clone prompts (e.g. CodeBuddy) that happen to include environment headings.
+    if text_matches_clone_signature(inner).is_none() && is_official_environment_block(inner) {
         return DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock);
     }
     if is_official_attribution_text(inner) {
@@ -4635,7 +4678,7 @@ impl WarmupInterceptKind {
     }
 }
 
-fn generate_warmup_message_id() -> String {
+pub fn generate_warmup_message_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6019,5 +6062,161 @@ mod tests {
             format_warmup_sse(WarmupInterceptKind::Suggestion, "claude-sonnet-4-5");
         assert!(sse_suggestion.contains("\"output_tokens\":1"));
         assert!(sse_suggestion.contains("\"text\":\"\""));
+    }
+
+    #[test]
+    fn anthropic_raw_metadata_user_id_does_not_poison_session_key() {
+        let headers = HeaderMap::new();
+        let raw_plain = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "metadata": { "user_id": "tenant-user-123" },
+            "messages": [{"role": "user", "content": "Explain the architecture."}]
+        }))
+        .unwrap();
+        let facts_plain = AnthropicWireParser
+            .extract_facts(&raw_plain, &headers)
+            .unwrap();
+        assert_eq!(
+            facts_plain.session_key, None,
+            "plain metadata.user_id must not become facts.session_key"
+        );
+        let parsed_plain = AnthropicWireParser
+            .parse_normalized(&raw_plain, &headers)
+            .unwrap();
+        assert_eq!(parsed_plain.facts.session_key, None);
+
+        // Structured CC legacy `user_..._account_..._session_...` and JSON object still extract `session_id`.
+        let raw_cc = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "metadata": {
+                "user_id": "user_abc_account_def_session_11111111-2222-4333-8444-555555555555"
+            },
+            "messages": [{"role": "user", "content": "Explain the architecture."}]
+        }))
+        .unwrap();
+        assert_eq!(
+            AnthropicWireParser
+                .extract_facts(&raw_cc, &headers)
+                .unwrap()
+                .session_key
+                .as_deref(),
+            Some("11111111-2222-4333-8444-555555555555")
+        );
+
+        let raw_json_uid = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "metadata": {
+                "user_id": "{\"device_id\":\"dev-1\",\"session_id\":\"22222222-3333-4444-8555-666666666666\"}"
+            },
+            "messages": [{"role": "user", "content": "Explain the architecture."}]
+        }))
+        .unwrap();
+        assert_eq!(
+            AnthropicWireParser
+                .extract_facts(&raw_json_uid, &headers)
+                .unwrap()
+                .session_key
+                .as_deref(),
+            Some("22222222-3333-4444-8555-666666666666")
+        );
+    }
+
+    #[test]
+    fn codebuddy_system_block_classified_as_custom_system_not_boilerplate_while_official_cc_stays_boilerplate()
+     {
+        // Every independent CodeBuddy signature matches `"codebuddy"`.
+        for sig in [
+            "You are CodeBuddy Code.\n\n# Doing tasks\n# Tone and style",
+            "你是 WorkBuddy 编程助手。",
+            "Rules...\n<codebuddy_background_info>\nmodel=eval\n</codebuddy_background_info>",
+            "Docs at /opt/wb/node_modules/@tencent-ai/codebuddy-code/dist/docs/",
+            "Feedback: https://cnb.cool/codebuddy/codebuddy-code/-/issues",
+        ] {
+            assert_eq!(
+                text_matches_clone_signature(sig),
+                Some("codebuddy"),
+                "expected codebuddy clone match for: {sig}"
+            );
+        }
+        // Negative control: ordinary text mentioning CodeBuddy must NOT match.
+        assert_eq!(
+            text_matches_clone_signature("Please compare CodeBuddy and Claude Code features."),
+            None
+        );
+
+        // Live CodeBuddy prompt shape (spoofed claude-cli UA + `# Doing tasks` + `# Tone and style` + 1h cache_control)
+        let codebuddy_system = concat!(
+            "You are CodeBuddy Code.\n\n",
+            "You are an interactive CLI tool that helps users with software engineering tasks.\n\n",
+            "# Tone and style\nBe concise.\n\n",
+            "# Doing tasks\nFollow instructions carefully.\n\n",
+            "# Environment\nWorking directory: /app\nPlatform: linux\n\n",
+            "<codebuddy_background_info>\nYou are powered by the model named eval-model.\n</codebuddy_background_info>"
+        );
+        let raw_cb = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "system": [{
+                "type": "text",
+                "text": codebuddy_system,
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }],
+            "messages": [{"role": "user", "content": "Fix the bug"}]
+        }))
+        .unwrap();
+        let mut spoofed_headers = HeaderMap::new();
+        spoofed_headers.insert(
+            http::header::USER_AGENT,
+            HeaderValue::from_static("claude-cli/2.1.339 (external, cli)"),
+        );
+        let parsed_cb = AnthropicWireParser
+            .parse_normalized(&raw_cb, &spoofed_headers)
+            .unwrap();
+        assert_eq!(parsed_cb.directives.len(), 1);
+        assert_eq!(
+            parsed_cb.directives[0].origin,
+            DirectiveOrigin::CustomSystem,
+            "CodeBuddy system[0] must be CustomSystem, never TopSystemBoilerplate or OfficialEnvBlock"
+        );
+        assert_eq!(
+            parsed_cb.directives[0].cache_ttl(),
+            Some(CacheTtl::OneHour),
+            "CodeBuddy system[0] must retain its 1h cache_control breakpoint"
+        );
+        assert_eq!(
+            strip_official_boilerplate_from_text(codebuddy_system),
+            None,
+            "strip_official_boilerplate_from_text must not drop CodeBuddy system text"
+        );
+
+        // Genuine official Claude Code boilerplate (without clone signature) is STILL TopSystemBoilerplate.
+        let official_cc_system = concat!(
+            "You are an interactive agent that helps users with software engineering tasks.\n\n",
+            "# Tone and style\nBe concise.\n\n",
+            "# Doing tasks\nRead before editing."
+        );
+        let raw_cc = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "system": [{
+                "type": "text",
+                "text": official_cc_system,
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }],
+            "messages": [{"role": "user", "content": "Fix the bug"}]
+        }))
+        .unwrap();
+        let parsed_cc = AnthropicWireParser
+            .parse_normalized(&raw_cc, &HeaderMap::new())
+            .unwrap();
+        assert_eq!(parsed_cc.directives.len(), 1);
+        assert_eq!(
+            parsed_cc.directives[0].origin,
+            DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate),
+            "genuine official CC boilerplate must still be classified as TopSystemBoilerplate"
+        );
     }
 }

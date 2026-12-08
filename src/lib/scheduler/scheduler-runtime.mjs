@@ -3264,9 +3264,11 @@ export class SchedulerRuntime {
         session_ttl_seconds: clampInt(p.session_ttl_seconds, 60, 604_800, 86_400),
         session_busy_wait_ms: clampInt(p.session_busy_wait_ms, 0, 30_000, 0),
         session_overflow_policy: p.session_overflow_policy || 'spill_immediately',
-        ...(hasIdleFirstWindow
-          ? { unbound_idle_first_window_seconds: clampInt(rawIdleFirstWindow, 0, 86_400, 3_600) }
-          : {}),
+        unbound_idle_first_window_seconds: hasIdleFirstWindow
+          ? clampInt(rawIdleFirstWindow, 0, 86_400, 300)
+          : mainPool === 'anthropic' || providerScope === 'mixed'
+            ? 300
+            : 0,
         system_prompt_mode: p.system_prompt_mode || defaultSystemPromptModeForProvider(providerScope),
         system_prompt_preset: p.system_prompt_preset || 'official_full',
         system_prompt_text: String(p.system_prompt_text || ''),
@@ -3344,6 +3346,19 @@ export class SchedulerRuntime {
       rawVirtualIdleFirstWindow != null &&
       rawVirtualIdleFirstWindow !== '' &&
       Number.isFinite(Number(rawVirtualIdleFirstWindow))
+    const rawVirtualSessionBusyWaitMs =
+      poolRouting.session_busy_wait_ms ?? stickyRouting.busy_wait_ms ?? poolRouting.sticky_wait_timeout_ms
+    const virtualSessionBusyWaitMs = clampInt(rawVirtualSessionBusyWaitMs, 0, 30_000, 5_000)
+    const rawVirtualOverflowPolicy = String(poolRouting.session_overflow_policy || '')
+      .trim()
+      .toLowerCase()
+    const virtualSessionOverflowPolicy = ['wait_then_spill', 'spill_immediately', 'strict'].includes(
+      rawVirtualOverflowPolicy,
+    )
+      ? rawVirtualOverflowPolicy
+      : virtualSessionBusyWaitMs > 0
+        ? 'wait_then_spill'
+        : 'spill_immediately'
     const geminiVirtualStrategy = normalizeGeminiPoolStrategy(geminiRouting.pool.strategy, 'balanced')
     const geminiVirtualQueueWaitMs = clampInt(geminiRouting.pool.queue_timeout_ms, 0, 600_000, virtualQueueWaitMs)
     const geminiVirtualQueueMax = clampInt(geminiRouting.pool.max_queue, 1, 999, virtualQueueMax)
@@ -3373,9 +3388,8 @@ export class SchedulerRuntime {
         machine_ttl_seconds: virtualMachineStickyTtl,
         session_sticky_enabled: virtualSessionStickyEnabled,
         session_ttl_seconds: virtualSessionStickyTtl,
-        // Locked v4 D2 defaults: spill immediately with zero wait
-        session_busy_wait_ms: 0,
-        session_overflow_policy: 'spill_immediately',
+        session_busy_wait_ms: virtualSessionBusyWaitMs,
+        session_overflow_policy: virtualSessionOverflowPolicy,
         system_prompt_mode: promptMode,
         system_prompt_preset: 'official_full',
         system_prompt_text: '',
@@ -3386,9 +3400,11 @@ export class SchedulerRuntime {
       }
     }
 
-    const claudeIdleFirstOverride = hasVirtualIdleFirstWindow
-      ? { unbound_idle_first_window_seconds: clampInt(rawVirtualIdleFirstWindow, 0, 86_400, 3_600) }
-      : {}
+    const claudeIdleFirstOverride = {
+      unbound_idle_first_window_seconds: hasVirtualIdleFirstWindow
+        ? clampInt(rawVirtualIdleFirstWindow, 0, 86_400, 300)
+        : 300,
+    }
     const allMembers = [...claudeMembers, ...codexMembers, ...geminiMembers, ...apiMembers]
     const virtualPools = [
       makeVirtualPool(
@@ -4640,6 +4656,7 @@ export class SchedulerRuntime {
       : ''
     const scopeIdentity = (value) => value && sessionPrefix ? sessionPrefix + value : value
     const scopedSessionId = scopeIdentity(sessionId)
+    const legacySessionId = String(params.legacySessionId ?? params.legacy_session_id ?? '').trim()
     const attemptNo = Math.max(1, Number(params.attemptNo ?? params.attempt_no ?? 1) || 1)
     const minConfigVersion =
       Number(params.minConfigVersion ?? params.min_config_version ?? this.#configVersion ?? 0) || 0
@@ -4773,8 +4790,9 @@ export class SchedulerRuntime {
       ...(quotaGroup ? { quota_group: quotaGroup } : {}),
       model_family: modelFamily,
       protocol: resolvedProtocol,
-      machine_id: scopeIdentity(params.machineId ?? params.machine_id ?? null),
+      machine_id: scopeIdentity(params.machineId !== undefined ? params.machineId : (params.machine_id ?? null)),
       session_id: scopedSessionId,
+      ...(legacySessionId ? { legacy_session_id: scopeIdentity(legacySessionId) } : {}),
       session_id_source: params.sessionIdSource ?? params.session_id_source ?? null,
       parent_session_id: scopeIdentity(params.parentSessionId ?? params.parent_session_id ?? null),
       is_ephemeral_probe: Boolean(params.isEphemeralProbe ?? params.is_ephemeral_probe ?? false),

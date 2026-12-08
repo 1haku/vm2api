@@ -124,7 +124,7 @@ import { createWeeklyQuotaNotify, weeklyNotifyStore } from './lib/admin/weekly-q
 import { createWeeklyQuotaSource } from './lib/admin/weekly-quota-source.mjs'
 import { collectOperationalSnapshot } from './lib/admin/notify/snapshot.mjs'
 import { NotifyAuditRepo } from './lib/db/repos/notify-audit-repo.mjs'
-import { localDisk } from './lib/cluster/local-status.mjs'
+import { localDisk, localDisks } from './lib/cluster/local-status.mjs'
 import { snapshotVmConnectivity } from './lib/admin/vm-connectivity.mjs'
 import { resolveSelfLoopbackBaseUrl, runVmTestChat } from './lib/admin/vm-test-chat.mjs'
 import { VmTestScheduleRunner } from './lib/admin/vm-test-schedule.mjs'
@@ -1232,6 +1232,7 @@ notifyMonitor = createNotifyMonitor({
       concurrency: getCacheRuntime()?.concurrency || null,
       hostStatsFn: panel.hostStats,
       localDiskFn: () => localDisk(dataDir),
+      localDisksFn: () => localDisks(),
       clusterManager: typeof clusterManager !== 'undefined' ? clusterManager : null,
       auditRepo: notifyAuditRepo,
       cfg: notifyCfg,
