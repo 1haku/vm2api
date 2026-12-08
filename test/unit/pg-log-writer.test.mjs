@@ -5,7 +5,12 @@ import path from 'node:path'
 import test from 'node:test'
 import pg from 'pg'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
-import { applyPgMigrations, PG_MIGRATIONS_DIR } from '../../src/lib/db/pg/migrations-runner.mjs'
+import {
+  applyPgMigrations,
+  applySubscriptionsPgMigrations,
+  PG_MIGRATIONS_DIR,
+  SUBSCRIPTIONS_PG_MIGRATIONS_DIR,
+} from '../../src/lib/db/pg/migrations-runner.mjs'
 import {
   buildMultiRowInsert,
   buildUnnestInsert,
@@ -89,9 +94,10 @@ function parsePgTableColumnTypes(tableName) {
     '006_log_error_details_and_hop_correlation.sql',
     '007_usage_logs_advisor_billing.sql',
     '022_usage_logs_scheduler_session.sql',
-  ]
-  for (const f of files) {
-    const sql = fs.readFileSync(path.join(PG_MIGRATIONS_DIR, f), 'utf8')
+  ].map((file) => path.join(PG_MIGRATIONS_DIR, file))
+  files.push(path.join(SUBSCRIPTIONS_PG_MIGRATIONS_DIR, '001_subscriptions.sql'))
+  for (const file of files) {
+    const sql = fs.readFileSync(file, 'utf8')
     const createRe = new RegExp(`CREATE TABLE IF NOT EXISTS ${tableName}\\s*\\(([\\s\\S]*?)\\);`, 'i')
     const m = sql.match(createRe)
     if (m) {
@@ -104,12 +110,12 @@ function parsePgTableColumnTypes(tableName) {
         }
       }
     }
-    const alterRe = new RegExp(
-      `ALTER TABLE ${tableName} ADD COLUMN IF NOT EXISTS ([a-z0-9_]+)\\s+(DOUBLE PRECISION|BIGINT|INTEGER|TEXT|BOOLEAN)\\b`,
-      'gi',
-    )
-    for (const am of sql.matchAll(alterRe)) {
-      typeMap.set(am[1], am[2].toLowerCase())
+    const alterRe = new RegExp(`ALTER TABLE ${tableName}\\s+([^;]+);`, 'gi')
+    const addColumn = /\bADD COLUMN(?: IF NOT EXISTS)? ([a-z0-9_]+)\s+(DOUBLE PRECISION|BIGINT|INTEGER|TEXT|BOOLEAN)\b/gi
+    for (const [, statement] of sql.matchAll(alterRe)) {
+      for (const [, column, type] of statement.matchAll(addColumn)) {
+        typeMap.set(column, type.toLowerCase())
+      }
     }
   }
   return typeMap
@@ -234,13 +240,7 @@ test('USAGE_LOG_COLUMNS, REQUEST_ATTEMPT_COLUMNS, and PG UNNEST types stay in 10
       .all()
       .map((r) => r.name)
       .sort()
-    const sqliteOnlyColumns = [
-      'custom_request_body_metrics',
-      'custom_resource_kind',
-      'custom_resource_name',
-      'subscription_id',
-    ]
-    assert.deepEqual([...USAGE_LOG_COLUMNS, ...sqliteOnlyColumns].sort(), usageCols)
+    assert.deepEqual([...USAGE_LOG_COLUMNS].sort(), usageCols)
 
     const attemptCols = db
       .prepare('PRAGMA table_info(request_attempts)')
@@ -261,8 +261,8 @@ test('USAGE_LOG_COLUMNS, REQUEST_ATTEMPT_COLUMNS, and PG UNNEST types stay in 10
   }
 
   // Exact column-by-column PG DDL type verification (prevents PG 18 UNNEST cast mismatches)
-  assert.equal(USAGE_LOG_COLUMNS.length, 77)
-  assert.equal(USAGE_LOG_COLUMN_TYPES.length, 77)
+  assert.equal(USAGE_LOG_COLUMNS.length, 81)
+  assert.equal(USAGE_LOG_COLUMN_TYPES.length, 81)
   const usageDdlTypes = parsePgTableColumnTypes('usage_logs')
   for (let i = 0; i < USAGE_LOG_COLUMNS.length; i += 1) {
     const col = USAGE_LOG_COLUMNS[i]
@@ -316,7 +316,7 @@ test('usageLogToRow preserves field aliases, nullability, JSON serialization, an
   assert.equal(byCol.advisor_usage, JSON.stringify([{ model: 'haiku', tokens: 10 }]))
 })
 
-test('PgLogWriter batches usage_logs via fixed-77-param UNNEST INSERT with scalable defaults', async () => {
+test('PgLogWriter batches usage_logs via fixed-81-param UNNEST INSERT with scalable defaults', async () => {
   const pool = createMockPool()
   const writer = createPgLogWriter(pool, { flushIntervalMs: 5000 })
   assert.equal(writer.batchSize, 256)
@@ -352,9 +352,9 @@ test('PgLogWriter batches usage_logs via fixed-77-param UNNEST INSERT with scala
   assert.equal(pool.calls.length, 1)
   assert.match(
     pool.calls[0].sql,
-    /^INSERT INTO usage_logs \(id, request_id, .*\) SELECT \* FROM UNNEST\(\$1::text\[\], \$2::text\[\], .*\$77::text\[\]\) ON CONFLICT \(request_id\) DO NOTHING$/,
+    /^INSERT INTO usage_logs \(id, request_id, .*\) SELECT \* FROM UNNEST\(\$1::text\[\], \$2::text\[\], .*\$81::text\[\]\) ON CONFLICT \(request_id\) DO NOTHING$/,
   )
-  // Fixed 77 array parameters regardless of row count
+  // Fixed 81 array parameters regardless of row count
   assert.equal(pool.calls[0].params.length, USAGE_LOG_COLUMNS.length)
   assert.deepEqual(pool.calls[0].params[0], ['log_a', 'log_b'])
   assert.deepEqual(pool.calls[0].params[1], ['req_a', 'req_b'])
@@ -373,16 +373,16 @@ test('PgLogWriter batches usage_logs via fixed-77-param UNNEST INSERT with scala
   await writer.close()
 })
 
-test('PgLogWriter UNNEST breaks the 65535 PG bind-parameter limit (1000 usage_logs rows = 77 params in 1 SQL)', async () => {
+test('PgLogWriter UNNEST breaks the 65535 PG bind-parameter limit (1000 usage_logs rows = 81 params in 1 SQL)', async () => {
   const pool = createMockPool()
   const writer = createPgLogWriter(pool, { batchSize: 1000, flushIntervalMs: 5000 })
   for (let i = 0; i < 1000; i += 1) {
     writer.enqueueUsageLog({ id: `l_${i}`, request_id: `r_${i}`, ts: '2026-11-28T10:00:00.000Z', status: 200 })
   }
   const st = await writer.flush()
-  // 1000 * 77 = 77,000 VALUES params (>65,535 PG limit), yet UNNEST needs only 77 params in 1 query!
+  // 1000 * 81 = 81,000 VALUES params (>65,535 PG limit), yet UNNEST needs only 81 params in 1 query!
   assert.equal(pool.calls.length, 1)
-  assert.equal(pool.calls[0].params.length, 77)
+  assert.equal(pool.calls[0].params.length, 81)
   assert.equal(pool.calls[0].params[0].length, 1000)
   assert.equal(st.flushed, 1000)
   await writer.close()
@@ -411,7 +411,7 @@ test('PgLogWriter auto-flushes on batchSize threshold and on flushIntervalMs tim
 
 test('PgLogWriter legacy VALUES mode chunks multi-row INSERTs below maxParamsPerQuery and buildUnnestInsert validates types', async () => {
   const pool = createMockPool()
-  // 77 cols * 3 rows = 231 <= 256, so 5 rows with maxParamsPerQuery=256 splits into 3 + 2
+  // 81 cols * 3 rows = 243 <= 256, so 5 rows with maxParamsPerQuery=256 splits into 3 + 2
   const writer = createPgLogWriter(pool, {
     useUnnest: false,
     batchSize: 10,
@@ -1230,6 +1230,7 @@ test('Live PostgreSQL end-to-end: migrations 011+012, UNNEST PgLogWriter, and ru
 
   try {
     await applyPgMigrations(pool)
+    await applySubscriptionsPgMigrations(pool)
 
     // Verify 011 + 012 + 017 dropped redundant/superseded indexes while preserving required indexes
     // (015_pg_perf_indexes_notx.sql restores idx_usage_logs_session_created as a partial index WHERE session_id IS NOT NULL)

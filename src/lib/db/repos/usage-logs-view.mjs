@@ -597,24 +597,6 @@ async function getRefusalEvidencePgAsync(pgPool, requestId) {
   }
 }
 
-async function evidenceSummaryBelongsToOwnerPgAsync(pgPool, summaryRow, ownerUserId) {
-  if (!summaryRow || typeof summaryRow !== 'object') return false
-  const owner = String(ownerUserId || '').trim()
-  if (!owner) return true
-  if (summaryRow.user_id != null && String(summaryRow.user_id) === owner) return true
-  if (summaryRow.vm_owner_user_id != null && String(summaryRow.vm_owner_user_id) === owner) return true
-  if (summaryRow.api_key_id && pgPool) {
-    try {
-      const res = await pgPool.query(
-        'SELECT 1 AS ok FROM api_keys WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL LIMIT 1',
-        [String(summaryRow.api_key_id), owner],
-      )
-      if (res?.rows?.length) return true
-    } catch {}
-  }
-  return false
-}
-
 function rawAttemptInputTokens(attempts) {
   if (!Array.isArray(attempts) || !attempts.length) return null
   let chosen = null
@@ -1599,8 +1581,7 @@ export class UsageLogsView {
         const evidence = await getRefusalEvidencePgAsync(pgPool, reqId)
         if (evidence?.summary) {
           const ownerOk =
-            !filters.owner_user_id ||
-            (await evidenceSummaryBelongsToOwnerPgAsync(pgPool, evidence.summary, filters.owner_user_id))
+            !filters.owner_user_id || evidenceSummaryBelongsToOwner(this.db, evidence.summary, filters.owner_user_id)
           if (ownerOk) {
             const matched = matchAndNormalizeLiveEntry(
               evidence.summary,

@@ -656,7 +656,7 @@ test('active sessions: scheduler history survives an outbound id change before t
     const db = freshDb()
     const now = Date.now()
     const iso = (ago) => new Date(now - ago).toISOString()
-    const conversation = { session_id: sessionId, scheduler_session_id: 'sched-history', api_key_id: 'k1' }
+    const conversation = { session_id: sessionId, scheduler_session_id: 'sched-history', api_key_id: 'k1', user_id: 'u1' }
     seed(db, [
       { ...conversation, created_at: iso(20 * 60_000), outbound_session_id: 'out-a', has_tools: 1 },
       { ...conversation, created_at: iso(10 * 60_000), outbound_session_id: 'out-a', has_tools: 1 },

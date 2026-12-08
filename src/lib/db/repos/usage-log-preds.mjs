@@ -9,6 +9,8 @@ import { ignoredErrorSqlList, slaOkErrorSqlList } from '../../admin/error-class.
 const IGNORED_CODES_SQL = ignoredErrorSqlList()
 const SLA_OK_CODES_SQL = slaOkErrorSqlList()
 
+export const UNPRICED_MODEL = 'unpriced'
+
 export const CLIENT_CANCELLED_PRED = `(COALESCE(status, 0) = 499 AND COALESCE(final_state, '') = 'cancelled')`
 export const ERROR_PRED = `(NOT ${CLIENT_CANCELLED_PRED} AND (status >= 400 OR (error_code IS NOT NULL AND error_code != '' AND error_code NOT IN (${IGNORED_CODES_SQL}))))`
 export const SUCCESS_PRED = `(status < 400 AND (error_code IS NULL OR error_code = '' OR error_code IN (${IGNORED_CODES_SQL})))`

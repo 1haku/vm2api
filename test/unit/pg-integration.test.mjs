@@ -609,8 +609,8 @@ test('PostgreSQL active sessions: one-off needs no history before the window, ro
       ]
       for (const [i, [ago, sessionId, outbound, hasTools, keyId]] of rows.entries()) {
         await pool.query(
-          `INSERT INTO usage_logs (id, request_id, created_at, session_id, outbound_session_id, has_tools, api_key_id, status)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, 200)`,
+          `INSERT INTO usage_logs (id, request_id, created_at, session_id, outbound_session_id, has_tools, api_key_id, user_id, status)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, 'u-tenant', 200)`,
           [`log_os_${i}`, `req_os_${i}`, iso(ago), sessionId, outbound, hasTools, keyId],
         )
       }
@@ -635,11 +635,10 @@ test('PostgreSQL active sessions: one-off needs no history before the window, ro
         ['side-2', 'side-1'],
       )
 
-      // Tenant UNION branch numbers its placeholders differently; the window start is still $1.
+      // The owner predicate uses the persisted caller; the window start is still $1.
       const { sql, params } = view._buildActiveSessionsSql({
         sinceIso: iso(5 * min),
-        ownerId: 'u-none',
-        ownerKeyIds: ['k1'],
+        ownerId: 'u-tenant',
         pg: true,
       })
       const owned = (await pool.query(sql, [...params, 50])).rows
