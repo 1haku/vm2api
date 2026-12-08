@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { estimateRequestRisk, VerifiedQuotaReads } from '../../src/lib/pool/quota-request-risk.mjs'
 import {
   cachePrefixSessionCountsForTest,
   clearCachePrefixSessions,
@@ -944,4 +945,47 @@ test('sanitizer-prefix-cache executes every vector and all 7 scenarios in test/f
     }
   }
   clearSanitizerPrefixCache()
+})
+
+test('verified Claude cache credits an unchanged final tool result without counting it again', () => {
+  const accountId = 'quota-test-account'
+  const sessionId = 'unbound-outbound-session'
+  const threshold = 100_000
+  const verifiedReads = new VerifiedQuotaReads()
+  const first = {
+    model: 'claude-fable-5-2',
+    system: 'system',
+    messages: [
+      { role: 'user', content: 'word '.repeat(100_000) },
+      { role: 'assistant', content: 'shell tool invoked' },
+      {
+        role: 'user',
+        content: [{
+          type: 'tool_result',
+          tool_use_id: 'toolu_fixture',
+          content: 'result '.repeat(45_000),
+          cache_control: { type: 'ephemeral', ttl: '1h' },
+        }],
+      },
+    ],
+  }
+  const request = { body: first, sessionId, readScope: 'authenticated-fixture', startedAt: 1000, verifiedReads }
+  const usage = { input_tokens: 85, cache_creation_input_tokens: 17508, cache_read_input_tokens: 117573 }
+  verifiedReads.remember(request, accountId, usage, { large_cold_uncached_tokens: threshold }, 1500)
+  const next = {
+    ...first,
+    messages: [...first.messages, { role: 'assistant', content: 'continuing' }, { role: 'user', content: 'next' }],
+  }
+  const risk = (candidate, now = 2000) => estimateRequestRisk(candidate, {
+    accountId, sessionId, threshold, now, quotaRequest: { ...request, body: candidate },
+  })
+  const warm = risk(next)
+  assert.equal(warm.coldReason, 'verified_cache_read')
+  assert.equal(warm.largeCold, false)
+  assert.ok(warm.uncachedTokens >= 17593 && warm.uncachedTokens < 18000)
+
+  const modified = structuredClone(next)
+  modified.messages[2].content[0].content += ' changed'
+  assert.equal(risk(modified).largeCold, true)
+  assert.equal(risk(next, 301001).largeCold, true)
 })

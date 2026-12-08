@@ -144,13 +144,13 @@ export function cacheColdForAccount({
 // The account cache and the caller can keep the same message prefix even when
 // the pool rebuilds the outbound session ID. Only credit an upstream-reported
 // cache read for the same authenticated conversation, model, pool and account.
-function quotaPrefixDigest(body, count) {
+function quotaPrefixHash(body, count) {
   const hash = createHash('sha256')
   hash.update(
     JSON.stringify([body.model, body.tools, body.system, body.tool_choice, body.thinking, body.output_config]),
   )
   for (let i = 0; i < count; i++) hash.update(JSON.stringify(body.messages[i]))
-  return hash.digest('hex')
+  return hash
 }
 
 export class VerifiedQuotaReads {
@@ -172,28 +172,31 @@ export class VerifiedQuotaReads {
       count < 1 ||
       !Number.isFinite(uncached) ||
       uncached < 0 ||
+      uncached >= largeColdThresholdOf(quota) ||
       !Number.isFinite(read) ||
-      read < largeColdThresholdOf(quota)
+      read <= 0
     ) {
       this.#reads.delete(key)
       return
     }
-    // Count the previous final message (often a tool result) again on the next
-    // request. It can lose its cache marker or change as the caller appends.
-    this.#reads.set(
-      key,
-      { startedAt: request.startedAt, count, digest: quotaPrefixDigest(request.body, count), uncached },
-      ttl,
-      now,
-    )
+    // The threshold applies to uncached input. A smaller cache read still
+    // provides useful evidence when the same prompt continues on this account.
+    const prefix = quotaPrefixHash(request.body, count)
+    const digest = prefix.copy().digest('hex')
+    const completeDigest = prefix.update(JSON.stringify(request.body.messages[count])).digest('hex')
+    this.#reads.set(key, { startedAt: request.startedAt, count, digest, completeDigest, uncached }, ttl, now)
   }
 
   uncachedTokens(request, accountId, now) {
     const read = this.#reads.get(JSON.stringify([request.readScope, accountId]), now).value
     const body = request.body
     if (!read || !Array.isArray(body?.messages) || body.messages.length < read.count) return null
-    if (quotaPrefixDigest(body, read.count) !== read.digest) return null
-    return read.uncached + estimateValue(body.messages.slice(read.count))
+    const prefix = quotaPrefixHash(body, read.count)
+    if (prefix.copy().digest('hex') !== read.digest) return null
+    // Recount the previous final message only when its content or marker changed.
+    const final = body.messages[read.count]
+    const complete = final != null && prefix.update(JSON.stringify(final)).digest('hex') === read.completeDigest
+    return read.uncached + estimateValue(body.messages.slice(read.count + Number(complete)))
   }
 }
 

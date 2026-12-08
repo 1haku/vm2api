@@ -432,7 +432,7 @@ test('subscription-scoped Claude session retains verified cache reads near the w
   verifiedReads.remember(
     quotaRequest,
     account.account_id,
-    { input_tokens: 2, cache_creation_input_tokens: 933, cache_read_input_tokens: 239205 },
+    { input_tokens: 2, cache_creation_input_tokens: 1000, cache_read_input_tokens: 99662 },
     routing.quota,
   )
 
