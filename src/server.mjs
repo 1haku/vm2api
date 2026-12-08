@@ -1483,6 +1483,37 @@ function authorizeManagedResources(req, res, record) {
   }
 }
 
+const UNVERSIONED_PROTOCOL_PATHS = new Set([
+  '/models',
+  '/messages',
+  '/messages/count_tokens',
+  '/responses',
+  '/responses/compact',
+  '/chat/completions',
+  '/completions',
+  '/agent/sessions',
+  '/alpha/search',
+  '/images/generations',
+  '/images/edits',
+])
+
+function rejectPanelSessionOnProtocol(req, res) {
+  const pathname = new URL(req.url || '/', 'http://localhost').pathname
+  if (pathname === '/v1/meta') return false
+  if (!/^\/v1(?:beta)?\//.test(pathname) && !UNVERSIONED_PROTOCOL_PATHS.has(pathname)) return false
+  rejectAuth(
+    req,
+    res,
+    makeError({
+      type: ErrorType.PERMISSION,
+      code: 'api_key_required',
+      message: '协议调用请使用个人 API Key',
+      status: 403,
+    }),
+  )
+  return true
+}
+
 function requireAuth(req, res, { keyGate = true, buyer = false, optionalBuyer = false } = {}) {
   req.presentedApiKey = extractApiKey(req)
   const token = extractPanelToken(req) || req.presentedApiKey
@@ -1502,19 +1533,7 @@ function requireAuth(req, res, { keyGate = true, buyer = false, optionalBuyer = 
   // Panel session
   const session = verifyPanelSession(token)
   if (session) {
-    const authPath = new URL(req.url || '/', 'http://localhost').pathname
-    if (authPath.startsWith('/v1/') && authPath !== '/v1/meta') {
-      return rejectAuth(
-        req,
-        res,
-        makeError({
-          type: ErrorType.PERMISSION,
-          code: 'api_key_required',
-          message: '协议调用请使用个人 API Key',
-          status: 403,
-        }),
-      )
-    }
+    if (rejectPanelSessionOnProtocol(req, res)) return false
     if (!allowRate('panel:' + session.user)) {
       return rejectAuth(
         req,
@@ -1637,6 +1656,7 @@ async function requireAuthAsync(req, res, { keyGate = true, buyer = false, optio
   }
   const session = verifyPanelSession(token)
   if (session) {
+    if (rejectPanelSessionOnProtocol(req, res)) return false
     if (!allowRate('panel:' + session.user)) {
       return rejectAuth(
         req,

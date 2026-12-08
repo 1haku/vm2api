@@ -69,8 +69,17 @@ test('detailed service status and metadata require an administrator, not a clien
       }
       assert.equal((await api(gw, 'GET', route)).status, 200, 'master key retains metadata access')
     }
-    const protocol = await fetch(gw.baseUrl + '/v1/models', { headers: { authorization: `Bearer ${adminToken}` } })
-    assert.equal(protocol.status, 403, 'metadata session exception must not authorize inference endpoints')
+    for (const [path, method] of [
+      ['/v1/models', 'GET'],
+      ['/v1beta/models', 'GET'],
+      ['/responses', 'POST'],
+    ]) {
+      for (const headers of [{ authorization: `Bearer ${adminToken}` }, { cookie }]) {
+        const response = await fetch(gw.baseUrl + path, { method, headers })
+        assert.equal(response.status, 403, `${method} ${path} requires an API key`)
+        assert.equal((await response.json()).error.code, 'api_key_required')
+      }
+    }
   } finally {
     await gw.stop()
   }
