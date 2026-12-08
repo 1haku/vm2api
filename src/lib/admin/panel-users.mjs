@@ -11,7 +11,8 @@ import { RequestLimitsRepo, requestLimit, patchedUserLimits } from '../db/repos/
 import { ImagePermissionsRepo } from '../db/repos/image-permissions-repo.mjs'
 import { resolveRepoPgPool, withPgTransaction } from '../db/pg/repo-helper.mjs'
 import { UsersRepo } from '../db/repos/users-repo.mjs'
-import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
+import { getCacheRuntime } from '../cache/index.mjs'
+import { notifyPrimaryTablesMutated } from '../db/pg/repo-helper.mjs'
 import { clampVmCreateQuota } from './resource-owner.mjs'
 import { reclaimAssignedVms } from '../vm/vm-registry.mjs'
 import { disableTwoFactor, disableTwoFactorAsync } from '../core/panel-2fa.mjs'
@@ -29,6 +30,18 @@ const USER_CONCURRENCY_MAX = 128
 
 function nowIso() {
   return new Date().toISOString()
+}
+
+function isUniqueViolation(err) {
+  if (!err) return false
+  if (err.code === '23505') return true
+  return /duplicate key value violates unique constraint|UNIQUE constraint failed/i.test(String(err.message || ''))
+}
+
+function usernameExistsError() {
+  const err = new Error('用户名已存在')
+  err.code = 'username_exists'
+  return err
 }
 
 export function normalizeUsername(username) {
@@ -152,7 +165,7 @@ export class PanelUserStore {
     getCacheRuntime()
       .entity.invalidateUsers()
       .catch(() => {})
-    notifyDbTablesMutated(['users'])
+    notifyPrimaryTablesMutated(db, ['users'])
   }
 
   list() {
@@ -219,19 +232,27 @@ export class PanelUserStore {
     const existing = this.repo.getByUsername(name)
     if (existing) return publicUserView(existing)
     // Import the already accepted env credential; new passwords still go through assertPassword.
-    return publicUserView(
-      this.repo.insert({
-        id: crypto.randomUUID(),
-        username: assertUsername(name),
-        password_hash: hashPassword(password),
-        role: 'admin',
-        enabled: true,
-        vm_create_quota: 0,
-        created_at: nowIso(),
-        updated_at: nowIso(),
-        last_login_at: null,
-      }),
-    )
+    try {
+      return publicUserView(
+        this.repo.insert({
+          id: crypto.randomUUID(),
+          username: assertUsername(name),
+          password_hash: hashPassword(password),
+          role: 'admin',
+          enabled: true,
+          vm_create_quota: 0,
+          created_at: nowIso(),
+          updated_at: nowIso(),
+          last_login_at: null,
+        }),
+      )
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        const raced = this.repo.getByUsername(name)
+        if (raced) return publicUserView(raced)
+      }
+      throw err
+    }
   }
 
   async bootstrapFromEnvAsync({ username, password } = {}) {
@@ -239,36 +260,45 @@ export class PanelUserStore {
     if (!name || !password) return null
     const existing = await this.repo.getByUsernameAsync(name)
     if (existing) return publicUserView(existing)
-    return publicUserView(
-      await this.repo.insertAsync({
-        id: crypto.randomUUID(),
-        username: assertUsername(name),
-        password_hash: hashPassword(password),
-        role: 'admin',
-        enabled: true,
-        vm_create_quota: 0,
-        created_at: nowIso(),
-        updated_at: nowIso(),
-        last_login_at: null,
-      }),
-    )
+    try {
+      return publicUserView(
+        await this.repo.insertAsync({
+          id: crypto.randomUUID(),
+          username: assertUsername(name),
+          password_hash: hashPassword(password),
+          role: 'admin',
+          enabled: true,
+          vm_create_quota: 0,
+          created_at: nowIso(),
+          updated_at: nowIso(),
+          last_login_at: null,
+        }),
+      )
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        const raced = await this.repo.getByUsernameAsync(name)
+        if (raced) return publicUserView(raced)
+      }
+      throw err
+    }
   }
 
   authenticate(username, password) {
     const rec = this.repo.getByUsername(username)
     if (!rec || rec.enabled === false) return null
     if (!verifyPassword(password, rec.password_hash)) return null
-    const next = { ...rec, last_login_at: nowIso(), updated_at: rec.updated_at }
-    this.repo.update(next)
-    return publicUserView(this.withLimits(next))
+    const touched = this.repo.touchLastLogin(rec.id, nowIso())
+    if (!touched || touched.enabled === false) return null
+    return publicUserView(this.withLimits(touched))
   }
 
   async authenticateAsync(username, password) {
     const rec = await this.repo.getByUsernameAsync(username)
     if (!rec || rec.enabled === false) return null
     if (!verifyPassword(password, rec.password_hash)) return null
-    const saved = await this.repo.recordLoginAsync(rec, nowIso())
-    return saved ? publicUserView((await this.withLimitsAsync([saved]))[0]) : null
+    const touched = await this.repo.touchLastLoginAsync(rec.id, nowIso())
+    if (!touched || touched.enabled === false) return null
+    return publicUserView((await this.withLimitsAsync([touched]))[0])
   }
 
   _newRecord({ username, password, role = 'user', enabled = true, vm_create_quota = 0, concurrency, rpm_limit } = {}) {
@@ -291,15 +321,20 @@ export class PanelUserStore {
 
   create(input = {}) {
     const rec = this._newRecord(input)
-    if (this.repo.getByUsername(rec.username)) throw Object.assign(new Error('用户名已存在'), { code: 'username_exists' })
-    return withTransaction(this.db, () => {
-      const saved = this.repo.insert(rec)
-      new RequestLimitsRepo(this.db).saveUser(saved, {
-        concurrency: input.concurrency ?? (saved.role === 'admin' ? 0 : 5),
-        rpm_limit: input.rpm_limit ?? 0,
+    if (this.repo.getByUsername(rec.username)) throw usernameExistsError()
+    try {
+      return withTransaction(this.db, () => {
+        const saved = this.repo.insert(rec)
+        new RequestLimitsRepo(this.db).saveUser(saved, {
+          concurrency: input.concurrency ?? (saved.role === 'admin' ? 0 : 5),
+          rpm_limit: input.rpm_limit ?? 0,
+        })
+        return this.withLimits(saved)
       })
-      return this.withLimits(saved)
-    })
+    } catch (err) {
+      if (isUniqueViolation(err)) throw usernameExistsError()
+      throw err
+    }
   }
 
   async _saveOptions(client, user, patch) {
@@ -322,6 +357,7 @@ export class PanelUserStore {
     const pool = resolveRepoPgPool(this.db, this._pgPool)
     if (!pool) return this.create(input)
     const rec = this._newRecord(input)
+    if (await this.repo.getByUsernameAsync(rec.username)) throw usernameExistsError()
     let saved
     try {
       saved = await withPgTransaction(pool, async (client) => {
@@ -331,7 +367,7 @@ export class PanelUserStore {
         })
       })
     } catch (error) {
-      if (error.code === '23505') throw Object.assign(new Error('用户名已存在'), { code: 'username_exists' })
+      if (isUniqueViolation(error)) throw usernameExistsError()
       throw error
     }
     this.repo.invalidateUser(saved)

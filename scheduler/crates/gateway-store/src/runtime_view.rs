@@ -614,6 +614,13 @@ impl RuntimeViewInner {
     }
 }
 
+fn is_kvm_runtime_type(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.eq_ignore_ascii_case("kvm")
+        || trimmed.eq_ignore_ascii_case("qemu")
+        || trimmed.eq_ignore_ascii_case("libvirt")
+}
+
 pub fn parse_vm_runtime_record(
     project_root: &Path,
     val: &serde_json::Value,
@@ -649,6 +656,10 @@ pub fn parse_vm_runtime_record(
                 .and_then(|v| v.as_str())
                 .map(|s| s.eq_ignore_ascii_case("codex"))
                 .unwrap_or(false)
+            || obj
+                .get("codex_kernel")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
             || obj.get("codex").is_some());
 
     let node_key = if is_gemini_env {
@@ -678,17 +689,60 @@ pub fn parse_vm_runtime_record(
     let kernel_socket = obj
         .get("kernel_socket")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .or_else(|| Some(vm_dir.join("run").join("kernel.sock")));
+        .or_else(|| {
+            let rt = obj.get("runtime")?;
+            let key = if is_codex {
+                "codex_kernel_socket"
+            } else {
+                "kernel_socket"
+            };
+            rt.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            if is_codex {
+                Some(vm_dir.join("run").join("codex-kernel.sock"))
+            } else {
+                Some(vm_dir.join("run").join("kernel.sock"))
+            }
+        });
 
     let worker_token_file = obj
         .get("worker_token_file")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            let cfg = vm_dir.join("worker").join("config.json");
-            let tok = vm_dir.join("run").join("worker.token");
-            if tok.exists() { Some(tok) } else { Some(cfg) }
+            obj.get("runtime")
+                .and_then(|r| r.get("worker_token_file"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            if let Some(sock_dir) = kernel_socket.as_deref().and_then(Path::parent) {
+                let sock_internal = sock_dir.join("internal.token");
+                if sock_internal.exists() {
+                    return Some(sock_internal);
+                }
+            }
+            let run_internal = vm_dir.join("run").join("internal.token");
+            if run_internal.exists() {
+                return Some(run_internal);
+            }
+            let legacy_tok = vm_dir.join("run").join("worker.token");
+            if legacy_tok.exists() {
+                return Some(legacy_tok);
+            }
+            None
         });
 
     let credentials_file = obj
@@ -791,16 +845,53 @@ pub fn parse_vm_runtime_record(
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let fingerprint_machine_id = obj
-        .get("fingerprint")
-        .and_then(|f| f.get("machine_id"))
+    let is_kvm = obj
+        .get("runtime")
+        .and_then(|r| r.get("type"))
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.get("runtime_type")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .is_some_and(is_kvm_runtime_type);
+
+    let guest_machine_id = obj
+        .get("fingerprint")
+        .and_then(|f| f.get("guest_machine_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .or_else(|| {
             obj.get("machine_profile")
-                .and_then(|m| m.get("machine_id"))
+                .and_then(|m| m.get("guest_machine_id"))
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         })
         .map(CompactString::from);
+
+    // Parity with `kvmGuestId` in `src/lib/vm/crag-license.mjs`: prefer `fingerprint.guest_machine_id`
+    // over legacy `fingerprint.machine_id` so KVM slots with a stale `machine_id` do not trigger
+    // false `license_binding_mismatch` denials.
+    let fingerprint_machine_id = guest_machine_id.clone().or_else(|| {
+        obj.get("fingerprint")
+            .and_then(|f| f.get("machine_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                obj.get("machine_profile")
+                    .and_then(|m| m.get("machine_id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(CompactString::from)
+    });
 
     let virtual_cwd = obj
         .get("virtual_cwd")
@@ -859,6 +950,8 @@ pub fn parse_vm_runtime_record(
         owner_id,
         schedulable,
         fingerprint_machine_id,
+        guest_machine_id,
+        is_kvm,
         virtual_cwd,
         persona_preset,
         model_denied_until,
@@ -1077,17 +1170,24 @@ fn synthesize_vm_record_from_overlay(
     overlay: &VmDbRuntimeOverlay,
 ) -> VmRuntimeRecord {
     let platform = overlay.platform.as_deref().unwrap_or("claude");
+    let is_codex_platform =
+        platform.eq_ignore_ascii_case("openai") || platform.eq_ignore_ascii_case("codex");
     let node_key = if platform.eq_ignore_ascii_case("gemini")
         || platform.eq_ignore_ascii_case("google")
         || platform.eq_ignore_ascii_case("gemini_env")
     {
         CompactString::from(format!("gemini_env:{vm_id}"))
-    } else if platform.eq_ignore_ascii_case("openai") || platform.eq_ignore_ascii_case("codex") {
+    } else if is_codex_platform {
         CompactString::from(format!("codex_vm:{vm_id}"))
     } else {
         CompactString::from(format!("claude_vm:{vm_id}"))
     };
     let vm_dir = project_root.join("vms").join(vm_id);
+    let default_sock = if is_codex_platform {
+        vm_dir.join("run").join("codex-kernel.sock")
+    } else {
+        vm_dir.join("run").join("kernel.sock")
+    };
     let mut rec = VmRuntimeRecord {
         vm_id: CompactString::from(vm_id),
         node_key,
@@ -1096,7 +1196,7 @@ fn synthesize_vm_record_from_overlay(
             .clone()
             .unwrap_or_else(|| CompactString::const_new("active")),
         dataplane: CompactString::const_new("crag"),
-        kernel_socket: Some(vm_dir.join("run").join("kernel.sock")),
+        kernel_socket: Some(default_sock),
         account_id: overlay.account_id.clone(),
         proxy_ready: true,
         schedulable: overlay.schedulable.unwrap_or(true),
@@ -1445,5 +1545,151 @@ mod tests {
         let rec2 = parse_vm_runtime_record(Path::new("/tmp/vms/vm-default.json"), &without_preset)
             .expect("vm record");
         assert_eq!(rec2.persona_preset, None);
+    }
+
+    #[test]
+    fn parse_and_synthesize_codex_vm_defaults_to_codex_kernel_socket() {
+        let root = Path::new("/opt/vm2api");
+        let raw = serde_json::json!({
+            "id": "vm-codex-01",
+            "status": "running",
+            "codex_kernel": true
+        });
+        let rec = parse_vm_runtime_record(root, &raw).expect("codex vm record");
+        assert_eq!(rec.node_key.as_str(), "codex_vm:vm-codex-01");
+        assert_eq!(
+            rec.kernel_socket.as_deref(),
+            Some(Path::new(
+                "/opt/vm2api/vms/vm-codex-01/run/codex-kernel.sock"
+            ))
+        );
+
+        let ov = VmDbRuntimeOverlay {
+            platform: Some(CompactString::const_new("openai")),
+            ..Default::default()
+        };
+        let synth = synthesize_vm_record_from_overlay(root, "vm-codex-02", &ov);
+        assert_eq!(synth.node_key.as_str(), "codex_vm:vm-codex-02");
+        assert_eq!(
+            synth.kernel_socket.as_deref(),
+            Some(Path::new(
+                "/opt/vm2api/vms/vm-codex-02/run/codex-kernel.sock"
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_vm_runtime_record_prefers_guest_machine_id_over_legacy_machine_id() {
+        let root = Path::new("/opt/vm2api");
+        let raw = serde_json::json!({
+            "id": "vm-10",
+            "status": "running",
+            "fingerprint": {
+                "machine_id": "86a3d364000000000000000000000000",
+                "guest_machine_id": "91a02985000000000000000000000000"
+            }
+        });
+        let rec = parse_vm_runtime_record(root, &raw).expect("vm record");
+        assert_eq!(
+            rec.fingerprint_machine_id.as_deref(),
+            Some("91a02985000000000000000000000000")
+        );
+
+        let legacy_only = serde_json::json!({
+            "id": "vm-legacy",
+            "status": "running",
+            "fingerprint": {
+                "machine_id": "86a3d364000000000000000000000000"
+            }
+        });
+        let rec2 = parse_vm_runtime_record(root, &legacy_only).expect("legacy vm record");
+        assert_eq!(
+            rec2.fingerprint_machine_id.as_deref(),
+            Some("86a3d364000000000000000000000000")
+        );
+        assert_eq!(rec2.guest_machine_id, None);
+    }
+
+    #[test]
+    fn parse_vm_runtime_record_reads_nested_runtime_socket_token_and_kvm_flag() {
+        let tmp = std::env::temp_dir().join(format!(
+            "gateway-store-runtime-view-nested-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let vm_dir = tmp.join("vms").join("vm-claude-nested");
+        let custom_run = tmp.join("slot-run").join("vm-claude-nested");
+        fs::create_dir_all(vm_dir.join("worker")).unwrap();
+        fs::create_dir_all(&custom_run).unwrap();
+        // Legacy worker/config.json must never hijack internal.token fallback.
+        fs::write(vm_dir.join("worker").join("config.json"), r#"{"x":1}"#).unwrap();
+
+        // 1. Nested `vm.runtime.{kernel_socket, worker_token_file, type}` parsed for Claude CRAG slot.
+        let nested_sock = custom_run.join("kernel.sock");
+        let nested_tok = custom_run.join("internal.token");
+        let raw_nested = serde_json::json!({
+            "id": "vm-claude-nested",
+            "status": "running",
+            "runtime": {
+                "type": "kvm",
+                "kernel_socket": nested_sock.to_string_lossy(),
+                "worker_token_file": nested_tok.to_string_lossy()
+            },
+            "fingerprint": {
+                "guest_machine_id": "91a02985000000000000000000000000",
+                "machine_id": "86a3d36488091877a1ea46a9cc91d4d6148cd35727dbee34ddfcde766152bd08"
+            }
+        });
+        let rec = parse_vm_runtime_record(&tmp, &raw_nested).expect("nested vm record");
+        assert_eq!(rec.kernel_socket.as_deref(), Some(nested_sock.as_path()));
+        assert_eq!(rec.worker_token_file.as_deref(), Some(nested_tok.as_path()));
+        assert!(rec.is_kvm);
+        assert_eq!(
+            rec.guest_machine_id.as_deref(),
+            Some("91a02985000000000000000000000000")
+        );
+
+        // 2. Without explicit `worker_token_file` and before `internal.token` exists on disk,
+        //    `worker_token_file` must be `None` (never `worker/config.json`) so `crag_uds` resolves
+        //    `socket_path.parent()/internal.token`.
+        let raw_no_tok = serde_json::json!({
+            "id": "vm-claude-nested",
+            "status": "running",
+            "runtime": {
+                "type": "docker",
+                "kernel_socket": nested_sock.to_string_lossy()
+            },
+            "runtime_type": "kvm"
+        });
+        let rec_no_tok = parse_vm_runtime_record(&tmp, &raw_no_tok).expect("docker vm record");
+        assert_eq!(
+            rec_no_tok.kernel_socket.as_deref(),
+            Some(nested_sock.as_path())
+        );
+        assert_eq!(rec_no_tok.worker_token_file, None);
+        // `runtime.type` ("docker") takes precedence over `runtime_type` ("kvm"), matching `runtimeKind`.
+        assert!(!rec_no_tok.is_kvm);
+
+        // 3. Once `internal.token` exists beside `runtime.kernel_socket`, auto-discovery picks it up.
+        fs::write(&nested_tok, "secret-internal-token\n").unwrap();
+        let rec_with_tok =
+            parse_vm_runtime_record(&tmp, &raw_no_tok).expect("docker vm with internal.token");
+        assert_eq!(
+            rec_with_tok.worker_token_file.as_deref(),
+            Some(nested_tok.as_path())
+        );
+
+        // 4. `runtime_type` aliases (`qemu` / `libvirt`) set `is_kvm = true`; default is `false`.
+        for rt in ["kvm", "qemu", "libvirt", "KVM"] {
+            let v = serde_json::json!({ "id": "vm-kvm-alias", "runtime_type": rt });
+            assert!(
+                parse_vm_runtime_record(&tmp, &v).unwrap().is_kvm,
+                "expected is_kvm=true for runtime_type={rt}"
+            );
+        }
+        let v_default = serde_json::json!({ "id": "vm-default-docker" });
+        assert!(!parse_vm_runtime_record(&tmp, &v_default).unwrap().is_kvm);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

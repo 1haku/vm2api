@@ -69,7 +69,7 @@ pub struct ApiKeyAuthRecord {
 
 fn strip_cc_1m_suffix(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case("[1m]") {
+    if trimmed.len() >= 4 && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b"[1m]") {
         trimmed[..trimmed.len() - 4].trim()
     } else {
         trimmed
@@ -585,6 +585,14 @@ pub struct VmRuntimeRecord {
     pub owner_id: Option<CompactString>,
     pub schedulable: bool,
     pub fingerprint_machine_id: Option<CompactString>,
+    /// Linux guest `/etc/machine-id` recorded in `fingerprint.guest_machine_id`
+    /// (distinct from 64-hex CC telemetry `fingerprint.machine_id`).
+    #[serde(default)]
+    pub guest_machine_id: Option<CompactString>,
+    /// Whether this slot runs on a KVM hypervisor (`runtime.type` / `runtime_type`
+    /// in `kvm | qemu | libvirt`), matching `isKvmRuntime` in `src/lib/vm/runtime-kind.mjs`.
+    #[serde(default)]
+    pub is_kvm: bool,
     #[serde(default)]
     pub virtual_cwd: Option<String>,
     #[serde(default)]
@@ -1256,5 +1264,11 @@ mod tests {
                 "API-only key is not authorized for CRAG agent sessions"
             ))
         );
+    }
+
+    #[test]
+    fn strip_cc_1m_suffix_handles_multibyte_utf8_model_names_without_panicking() {
+        assert_eq!(strip_cc_1m_suffix("claude-模型ab"), "claude-模型ab");
+        assert_eq!(strip_cc_1m_suffix("claude-模型 [1M]"), "claude-模型");
     }
 }

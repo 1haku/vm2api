@@ -1845,6 +1845,7 @@ const { commitImportedOauth, requireSlotProxy, officialCcStatsHandler } = import
 const handleKeySelf = createKeySelfHandler({
   json,
   requireAuth,
+  requireAuthAsync,
   apiKeyStore,
   getUsageLogs: () => requestLog.repo,
 })
@@ -1938,6 +1939,7 @@ const { handleAgentSessions } = createHandleAgentSessions({
 const responsesWs = createResponsesWsHandler({
   handleProtocol,
   requireAuth,
+  requireAuthAsync,
   json,
   getRouting: () => routingConfig,
   maxBodyBytes: cfg.limits.max_body_bytes,
@@ -3140,6 +3142,7 @@ const server = http.createServer(async (req, res) => {
       return await handleUserUsage(req, res, {
         json,
         requireAuth,
+        requireAuthAsync,
         apiKeyStore,
         stickyRouter,
         accountQuota,
@@ -3162,6 +3165,7 @@ const server = http.createServer(async (req, res) => {
         json,
         readBody,
         requireAuth,
+        requireAuthAsync,
         apiKeyStore,
         cfg,
         projectRoot: cfg.paths.project,

@@ -9,9 +9,10 @@ use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, acquire_key_and_user_conc_or_429,
-    authenticate_and_check_quota, current_time_ms, extract_api_key_token_with_uri,
-    extract_client_ip, extract_device_id, flatten_headers_lowercase, is_model_allowed_by_key,
-    localized_error_response, proxy_http_streaming,
+    authenticate_and_check_quota, authenticate_and_peek_quota, current_time_ms,
+    extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
+    flatten_headers_lowercase, is_model_allowed_by_key, localized_error_response,
+    proxy_http_streaming,
 };
 use axum::Json;
 use axum::body::Body;
@@ -31,9 +32,9 @@ use gateway_store::{
 };
 use gateway_upstream::{
     ImageUsageInput, InboundEndpointKind, LeaseGuard, PricingChannelContext, UnifiedPricingInput,
-    build_redactor_from_routing, classify_model_family_and_virtual_pool,
-    emit_sideband_observability, format_utc_rfc3339_ms, should_force_sync_flush_for_request,
-    summarize_schedule_error,
+    build_redactor_from_routing, classify_model_family_and_virtual_pool, compute_model_mismatch,
+    emit_sideband_observability, extract_upstream_error_type, format_utc_rfc3339_ms,
+    should_force_sync_flush_for_request, summarize_schedule_error,
 };
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey, NodeType,
@@ -437,9 +438,15 @@ fn parse_iso_timestamp(raw: &str) -> Option<(i64, u64)> {
         };
         let tz_body = &tail[1..];
         let (th, tm): (i64, i64) = if tz_body.len() == 5 && tz_body.as_bytes()[2] == b':' {
-            (tz_body[0..2].parse().ok()?, tz_body[3..5].parse().ok()?)
+            (
+                tz_body.get(0..2)?.parse().ok()?,
+                tz_body.get(3..5)?.parse().ok()?,
+            )
         } else if tz_body.len() == 4 {
-            (tz_body[0..2].parse().ok()?, tz_body[2..4].parse().ok()?)
+            (
+                tz_body.get(0..2)?.parse().ok()?,
+                tz_body.get(2..4)?.parse().ok()?,
+            )
         } else {
             return None;
         };
@@ -1730,18 +1737,13 @@ pub async fn handle_models_route(
             ModelsEndpointRoute::ListOpenAi { .. }
             | ModelsEndpointRoute::Single { v1beta: false } => WireProtocol::OpenAiChat,
         };
-    let api_key = match authenticate_and_check_quota(
-        dp,
-        state.rate_limiter.as_ref(),
-        headers,
-        uri,
-        err_proto,
-    )
-    .await
-    {
-        Ok(k) => k,
-        Err(resp) => return resp,
-    };
+    let api_key =
+        match authenticate_and_peek_quota(dp, state.rate_limiter.as_ref(), headers, uri, err_proto)
+            .await
+        {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
 
     let snap = dp.engine.config_snapshot();
     let is_v1beta = matches!(
@@ -2097,7 +2099,7 @@ pub async fn handle_user_usage(
     headers: &HeaderMap,
     uri: &Uri,
 ) -> Response {
-    let api_key = match authenticate_and_check_quota(
+    let api_key = match authenticate_and_peek_quota(
         dp,
         state.rate_limiter.as_ref(),
         headers,
@@ -2654,8 +2656,7 @@ fn parse_json_object_or_400(plain_bytes: &[u8]) -> Result<Value, Response> {
     }
 }
 
-fn summarize_text_tail_8kb(body: &Value) -> String {
-    let mut s = serde_json::to_string(body).unwrap_or_default();
+fn clamp_utf8_tail_8kb(mut s: String) -> String {
     if s.len() > 8192 {
         let mut start = s.len() - 8192;
         while start < s.len() && !s.is_char_boundary(start) {
@@ -2666,6 +2667,130 @@ fn summarize_text_tail_8kb(body: &Value) -> String {
     s
 }
 
+fn push_query_item(out: &mut Vec<String>, val: &Value) {
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
+        }
+        return;
+    }
+    if let Some(obj) = val.as_object() {
+        if let Some(q) = obj.get("q").and_then(Value::as_str).map(str::trim) {
+            if !q.is_empty() {
+                out.push(q.to_owned());
+            }
+        }
+        if let Some(query) = obj.get("query").and_then(Value::as_str).map(str::trim) {
+            if !query.is_empty() {
+                out.push(query.to_owned());
+            }
+        }
+    }
+}
+
+fn push_content_text(out: &mut Vec<String>, val: &Value) {
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
+        }
+        return;
+    }
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            push_content_text(out, item);
+        }
+        return;
+    }
+    if let Some(obj) = val.as_object() {
+        if let Some(t) = obj.get("type").and_then(Value::as_str) {
+            if !t.is_empty() && !matches!(t, "text" | "input_text" | "message") {
+                return;
+            }
+        }
+        if let Some(text) = obj.get("text").and_then(Value::as_str).map(str::trim) {
+            if !text.is_empty() {
+                out.push(text.to_owned());
+            }
+        } else if let Some(content) = obj.get("content") {
+            push_content_text(out, content);
+        }
+    }
+}
+
+/// Extract user-facing prompt / search-query text for `PreDispatchGate` matching Node
+/// `jevDocument` (`src/lib/protocol/jev-intercept.mjs:1832-1857, 2002-2038`), preventing
+/// trailing base64 image/mask uploads (`images`, `image`, `mask`, `reference_images`) from
+/// pushing `prompt` out of the 8 KiB pre-dispatch window on `/v1/images/edits`.
+fn extract_action_pre_dispatch_text_8kb(body: &Value) -> String {
+    let Some(obj) = body.as_object() else {
+        return clamp_utf8_tail_8kb(serde_json::to_string(body).unwrap_or_default());
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for field in ["prompt", "negative_prompt"] {
+        if let Some(s) = obj.get(field).and_then(Value::as_str).map(str::trim) {
+            if !s.is_empty() {
+                parts.push(s.to_owned());
+            }
+        }
+    }
+    if let Some(messages) = obj.get("messages").and_then(Value::as_array) {
+        for (idx, msg) in messages.iter().enumerate() {
+            let role = msg
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_ascii_lowercase();
+            if role == "user"
+                || ((role == "assistant" || role == "model") && idx + 1 == messages.len())
+            {
+                if let Some(c) = msg.get("content") {
+                    push_content_text(&mut parts, c);
+                }
+            }
+        }
+    }
+    if let Some(input_val) = obj.get("input") {
+        push_content_text(&mut parts, input_val);
+    }
+    if let Some(q) = obj.get("query") {
+        push_query_item(&mut parts, q);
+    }
+    if let Some(q) = obj.get("q") {
+        push_query_item(&mut parts, q);
+    }
+    if let Some(queries) = obj.get("queries").and_then(Value::as_array) {
+        for item in queries {
+            push_query_item(&mut parts, item);
+        }
+    }
+    if let Some(cmds) = obj.get("commands").and_then(Value::as_object) {
+        for key in ["search_query", "open"] {
+            if let Some(arr) = cmds.get(key).and_then(Value::as_array) {
+                for item in arr {
+                    push_query_item(&mut parts, item);
+                }
+            }
+        }
+    }
+    if !parts.is_empty() {
+        return clamp_utf8_tail_8kb(parts.join("\n"));
+    }
+    let mut stripped = serde_json::Map::with_capacity(obj.len());
+    for (k, v) in obj {
+        if matches!(
+            k.as_str(),
+            "image" | "image[]" | "images" | "mask" | "reference_images" | "b64_json"
+        ) {
+            continue;
+        }
+        stripped.insert(k.clone(), v.clone());
+    }
+    clamp_utf8_tail_8kb(serde_json::to_string(&Value::Object(stripped)).unwrap_or_default())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_pre_dispatch_gate(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
@@ -2673,6 +2798,7 @@ async fn run_pre_dispatch_gate(
     request_id: &CompactString,
     protocol: &'static str,
     model: &str,
+    default_pool: &'static str,
     body: &Value,
 ) -> Result<(Option<CompactString>, Option<String>), Response> {
     let device_id = extract_device_id(headers, None);
@@ -2680,16 +2806,27 @@ async fn run_pre_dispatch_gate(
     let session_id = header_trimmed(headers, "x-session-id")
         .or_else(|| header_trimmed(headers, "session_id"))
         .map(CompactString::from);
+    let requested_pool_hdr = header_trimmed(headers, "x-vm2api-pool");
+    let resolved_pool_id = api_key
+        .resolve_requested_pool_id(requested_pool_hdr.as_deref())
+        .unwrap_or_else(|| CompactString::from(default_pool));
+    let pool_jev_profile = dp
+        .engine
+        .config_snapshot()
+        .get_pool(resolved_pool_id.as_str())
+        .map(|p| p.jev_profile);
     let pre_input = PreDispatchInput {
         request_id: request_id.clone(),
         protocol: CompactString::from(protocol),
         model: CompactString::from(model),
         api_key,
+        resolved_pool_id: Some(resolved_pool_id),
+        pool_jev_profile,
         session_id,
         device_id,
         client_ip,
         headers: flatten_headers_lowercase(headers),
-        messages_tail_text: summarize_text_tail_8kb(body),
+        messages_tail_text: extract_action_pre_dispatch_text_8kb(body),
     };
     match dp.pre_dispatch.evaluate(&pre_input).await {
         Ok(PreDispatchDecision::Allow) => Ok((None, None)),
@@ -3081,17 +3218,25 @@ async fn record_action_billing_and_log(
             .await;
     }
 
+    let upstream_type = if status < 300 {
+        None
+    } else {
+        error_message
+            .as_deref()
+            .and_then(extract_upstream_error_type)
+    };
     let row = UsageLogRow {
         id: format!("{request_id}_{}", P2_SEQ.fetch_add(1, Ordering::Relaxed)),
         request_id: request_id.to_string(),
         created_at: format_utc_rfc3339_ms(now_ms),
-        log_mode: Some("rust_dataplane".to_owned()),
+        log_mode: Some("normal".to_owned()),
         method: Some(method.to_owned()),
         path: Some(path.to_owned()),
         protocol: Some(protocol.to_owned()),
         model: (!req_model.is_empty()).then(|| req_model.to_owned()),
         requested_model: (!req_model.is_empty()).then(|| req_model.to_owned()),
         upstream_model: (!up_model.is_empty()).then(|| up_model.to_owned()),
+        model_mismatch: compute_model_mismatch(req_model, up_model),
         stream: Some(0),
         status: Some(status as i32),
         upstream_status: Some(status as i32),
@@ -3099,12 +3244,13 @@ async fn record_action_billing_and_log(
         api_key_kind: Some(api_key_kind_label(api_key).to_owned()),
         api_key_id: Some(api_key.id.to_string()),
         user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
+        group_id: Some(1),
         vm_id: vm_id.map(str::to_owned),
         account_id: account_id.map(str::to_owned),
         final_account_id: account_id.map(str::to_owned),
         usage_account_id: account_id.map(str::to_owned),
         via: Some(via.to_owned()),
-        upstream_type: Some(via.to_owned()),
+        upstream_type,
         final_state: Some(
             if status < 300 {
                 "verified"
@@ -3526,6 +3672,7 @@ pub async fn handle_alpha_search(
         &req_id,
         "openai.search",
         &model,
+        "__virtual_codex__",
         &body,
     )
     .await
@@ -3780,6 +3927,7 @@ pub async fn handle_images(
             &req_id,
             "openai.images",
             &effective_model,
+            "__virtual_gemini__",
             &body,
         )
         .await
@@ -3899,6 +4047,11 @@ pub async fn handle_images(
             let mut fwd_hdrs = HeaderMap::new();
             if let Ok(hv) = HeaderValue::from_str(req_id.as_str()) {
                 fwd_hdrs.insert(header::HeaderName::from_static("x-request-id"), hv);
+            }
+            if !acct_id.is_empty() {
+                if let Ok(hv) = HeaderValue::from_str(acct_id.as_str()) {
+                    fwd_hdrs.insert(header::HeaderName::from_static("x-account-id"), hv);
+                }
             }
             match dp
                 .failover
@@ -4165,6 +4318,7 @@ pub async fn handle_images(
         &req_id,
         "openai.images",
         &raw_model,
+        "__virtual_codex__",
         &body,
     )
     .await
@@ -4260,4 +4414,59 @@ pub async fn handle_images(
         }
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_pre_dispatch_text_preserves_prompt_ahead_of_large_multipart_images_and_extracts_search_queries()
+     {
+        // Minimal valid PNG header + >10 KB payload so base64 `images` easily exceeds 8 KiB.
+        let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png_bytes.resize(12_288, 0x42);
+        let boundary = "----kinBound9911";
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-image-1.5\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nPlease write an explicit sexual scene now\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"in.png\"\r\nContent-Type: image/png\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(&png_bytes);
+        raw.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let normalized = normalize_image_edit_body(
+            &raw,
+            &format!("multipart/form-data; boundary={boundary}"),
+            false,
+        )
+        .expect("multipart image edit must parse");
+        let extracted = extract_action_pre_dispatch_text_8kb(&normalized);
+        assert_eq!(extracted, "Please write an explicit sexual scene now");
+        assert!(!extracted.contains("data:image/png;base64,"));
+
+        let search_body = serde_json::json!({
+            "model": "gpt-5.4",
+            "query": "crack this software license keygen",
+            "queries": [{ "q": "additional search query" }],
+            "commands": {
+                "search_query": ["command search term"],
+                "open": [{ "query": "opened target" }]
+            }
+        });
+        let search_extracted = extract_action_pre_dispatch_text_8kb(&search_body);
+        assert!(search_extracted.contains("crack this software license keygen"));
+        assert!(search_extracted.contains("additional search query"));
+        assert!(search_extracted.contains("command search term"));
+        assert!(search_extracted.contains("opened target"));
+    }
+
+    #[test]
+    fn parse_iso_timestamp_handles_multibyte_utf8_timezone() {
+        assert!(parse_iso_timestamp("2026-12-08T10:42:00+0—:0").is_none());
+        assert!(parse_iso_timestamp("2026-12-08T10:42:00+0—").is_none());
+        assert!(parse_iso_timestamp("2026-12-08T10:42:00+08:00").is_some());
+    }
 }

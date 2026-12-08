@@ -14,7 +14,7 @@
  */
 import crypto from 'node:crypto'
 import pg from 'pg'
-import { closeDatabaseAsync, getPgPool, openDatabaseAsync } from '../../src/lib/db/database.mjs'
+import { DB_INSTANCE_ID, closeDatabaseAsync, getPgPool, openDatabaseAsync } from '../../src/lib/db/database.mjs'
 import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
 import { applyPgMigrations, applySubscriptionsPgMigrations } from '../../src/lib/db/pg/migrations-runner.mjs'
 import { createPgPool } from '../../src/lib/db/pg/pg-pool.mjs'
@@ -138,6 +138,7 @@ export async function openTestDatabase({
     await applySubscriptionsPgMigrations(pgPool)
     db = await createPgSyncDb(pgCfg)
     db.engine = 'postgres'
+    db[DB_INSTANCE_ID] = `postgres:${schema}`
   } catch (err) {
     try {
       await db?.close?.()

@@ -33,9 +33,10 @@ use gateway_upstream::{
     AgentSessionDispatchResult, AgentSessionStreamEvent, AgentSessionTerminalUsage,
     ClusterDirectDialer, EnabledTargetPlatforms, FailoverRunner, GatewayError, InboundEndpointKind,
     LeaseGuard, PriceCatalog, PricingChannelContext, UnifiedExecutionOutcome, UnifiedPricingInput,
-    UnifiedRequestContext, derive_scoped_kernel_session_id, emit_sideband_observability,
+    UnifiedRequestContext, api_key_kind_for_log, compute_model_mismatch,
+    derive_scoped_kernel_session_id, emit_sideband_observability, extract_upstream_error_type,
     format_utc_rfc3339_ms, has_valid_agent_prompt, resolve_agent_tenant_principal,
-    should_force_sync_flush, summarize_schedule_error,
+    resolve_anthropic_logged_reasoning_effort, should_force_sync_flush, summarize_schedule_error,
 };
 use http_body_util::BodyExt;
 use hyper_util::client::legacy::Client;
@@ -1095,7 +1096,7 @@ fn classify_inbound_http_route(method: &Method, uri: &Uri) -> Option<InboundEndp
         "/v1/messages/count_tokens" | "/messages/count_tokens" => {
             Some(InboundEndpointKind::AnthropicCountTokens)
         }
-        "/v1/chat/completions" | "/chat/completions" | "/v1/completions" | "/completions" => {
+        "/v1/chat/completions" | "/chat/completions" => {
             Some(InboundEndpointKind::OpenAiChatCompletions)
         }
         "/v1/responses" | "/responses" => Some(InboundEndpointKind::OpenAiResponsesHttp),
@@ -1254,6 +1255,10 @@ async fn handle_anthropic_shadow(
         let bytes_clone = raw_bytes.clone();
         tokio::spawn(async move {
             let routing = dp.fleet_store.routing();
+            let shadow_tail_text = gateway_proto::wire::anthropic::AnthropicWireParser
+                .extract_facts(&bytes_clone, &headers)
+                .map(|f| f.tail_text_8kb)
+                .unwrap_or_default();
             let inbound = match parse_anthropic_inbound(bytes_clone) {
                 Ok(parsed) => parsed,
                 Err(e) => {
@@ -1293,11 +1298,26 @@ async fn handle_anthropic_shadow(
                 None => None,
             };
             let pre_dispatch_label = if let Some(ref api_key) = auth_rec {
+                let requested_pool_hdr = headers
+                    .get("x-vm2api-pool")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let resolved_pool_id = api_key
+                    .resolve_requested_pool_id(requested_pool_hdr)
+                    .unwrap_or_else(|| CompactString::const_new("__virtual_claude__"));
+                let pool_jev_profile = dp
+                    .engine
+                    .config_snapshot()
+                    .get_pool(resolved_pool_id.as_str())
+                    .map(|p| p.jev_profile);
                 let input = PreDispatchInput {
                     request_id: CompactString::const_new("shadow"),
                     protocol: CompactString::const_new("anthropic.messages"),
                     model: inbound.model.clone(),
                     api_key,
+                    resolved_pool_id: Some(resolved_pool_id),
+                    pool_jev_profile,
                     session_id: if inbound.session_id.is_empty() {
                         None
                     } else {
@@ -1306,7 +1326,7 @@ async fn handle_anthropic_shadow(
                     device_id,
                     client_ip: extract_client_ip(&headers),
                     headers: flatten_headers_lowercase(&headers),
-                    messages_tail_text: String::new(),
+                    messages_tail_text: shadow_tail_text,
                 };
                 match dp.pre_dispatch.evaluate(&input).await {
                     Ok(PreDispatchDecision::Allow) => "allow",
@@ -1339,6 +1359,31 @@ pub(crate) async fn authenticate_and_check_quota(
     uri: &Uri,
     proto: WireProtocol,
 ) -> Result<ApiKeyAuthRecord, Response> {
+    authenticate_and_gate_quota(dp, rate_limiter, headers, uri, proto, true)
+        .await
+        .map(|(rec, _)| rec)
+}
+
+pub(crate) async fn authenticate_and_peek_quota(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+) -> Result<ApiKeyAuthRecord, Response> {
+    authenticate_and_gate_quota(dp, rate_limiter, headers, uri, proto, false)
+        .await
+        .map(|(rec, _)| rec)
+}
+
+async fn authenticate_and_gate_quota(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+    consume_rpm: bool,
+) -> Result<(ApiKeyAuthRecord, Option<u64>), Response> {
     let Some(raw_key) = extract_api_key_token_with_uri(headers, Some(uri)) else {
         return Err(localized_error_response(
             proto,
@@ -1439,13 +1484,23 @@ pub(crate) async fn authenticate_and_check_quota(
     }
 
     let rpm_limit = api_key.effective_rpm();
+    let mut rpm_reset_at_ms = None;
     if rpm_limit > 0 {
-        match dp
-            .auth_store
-            .check_and_incr_rpm(api_key.id.as_str(), rpm_limit, now_ms)
-            .await
-        {
-            Ok(res) if res.allowed => {}
+        let rpm_check = if consume_rpm {
+            dp.auth_store
+                .check_and_incr_rpm(api_key.id.as_str(), rpm_limit, now_ms)
+                .await
+        } else {
+            dp.auth_store
+                .check_rpm_peek(api_key.id.as_str(), rpm_limit, now_ms)
+                .await
+        };
+        match rpm_check {
+            Ok(res) if res.allowed => {
+                if consume_rpm {
+                    rpm_reset_at_ms = Some(res.reset_at_ms);
+                }
+            }
             Ok(res) => {
                 let retry_after = res.retry_after_sec.max(1);
                 let mut resp = localized_error_response(
@@ -1471,7 +1526,7 @@ pub(crate) async fn authenticate_and_check_quota(
         }
     }
 
-    Ok(api_key)
+    Ok((api_key, rpm_reset_at_ms))
 }
 
 pub(crate) async fn acquire_key_and_user_conc_or_429(
@@ -1654,16 +1709,18 @@ async fn handle_unified_http(
         }
     }
 
-    let api_key = match authenticate_and_check_quota(
+    let consume_rpm = !endpoint_kind.is_count_tokens();
+    let (api_key, rpm_reset_at_ms) = match authenticate_and_gate_quota(
         dp,
         state.rate_limiter.as_ref(),
         &parts.headers,
         &parts.uri,
         proto,
+        consume_rpm,
     )
     .await
     {
-        Ok(rec) => rec,
+        Ok(res) => res,
         Err(resp) => return resp,
     };
 
@@ -1689,9 +1746,17 @@ async fn handle_unified_http(
     // Enforce API key & user concurrency limit; hold RAII permit until streaming response completes.
     let conc_permit = match acquire_key_and_user_conc_or_429(dp, &api_key, proto).await {
         Ok(permit) => permit,
-        Err(resp) => return resp,
+        Err(resp) => {
+            if let Some(reset_ms) = rpm_reset_at_ms {
+                dp.auth_store
+                    .rollback_rpm(api_key.id.as_str(), reset_ms)
+                    .await;
+            }
+            return resp;
+        }
     };
 
+    let api_key_id = api_key.id.clone();
     let client_ip = extract_client_ip(&parts.headers);
     let u_ctx = UnifiedRequestContext {
         request_id: req_id,
@@ -1709,6 +1774,11 @@ async fn handle_unified_http(
     match dp.failover.execute_unified(u_ctx).await {
         Ok(UnifiedExecutionOutcome::FallbackToNode) => {
             drop(conc_permit);
+            if let Some(reset_ms) = rpm_reset_at_ms {
+                dp.auth_store
+                    .rollback_rpm(api_key_id.as_str(), reset_ms)
+                    .await;
+            }
             let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
             proxy_http_streaming(state, rebuilt, inflight).await
         }
@@ -1880,13 +1950,28 @@ impl AgentSessionBillingCtx {
         let final_state = if is_err || status >= 400 {
             "error"
         } else {
-            "completed"
+            "verified"
         };
+        let upstream_type = if is_err || status >= 400 {
+            error_message.and_then(extract_upstream_error_type)
+        } else {
+            None
+        };
+        let routing_snap = self.dp.fleet_store.routing();
+        let reasoning_effort = resolve_anthropic_logged_reasoning_effort(
+            None,
+            None,
+            None,
+            Some(&self.inbound_body),
+            resolved_model,
+            Some(&routing_snap.raw),
+        );
+        drop(routing_snap);
         let row = UsageLogRow {
             id: self.request_id.to_string(),
             request_id: self.request_id.to_string(),
             created_at: format_utc_rfc3339_ms(now_ms),
-            log_mode: Some("rust_dataplane".to_owned()),
+            log_mode: Some("normal".to_owned()),
             method: Some("POST".to_owned()),
             path: Some("/v1/agent/sessions".to_owned()),
             protocol: Some("anthropic.agent_sessions".to_owned()),
@@ -1894,7 +1979,7 @@ impl AgentSessionBillingCtx {
             stream: Some(i32::from(self.stream)),
             status: Some(status as i32),
             duration_ms: Some(duration_ms),
-            api_key_kind: Some("managed".to_owned()),
+            api_key_kind: Some(api_key_kind_for_log(&self.api_key).to_owned()),
             api_key_id: Some(self.api_key.id.to_string()),
             vm_id: Some(self.vm_id.clone()),
             account_id: self.account_id.clone(),
@@ -1910,6 +1995,9 @@ impl AgentSessionBillingCtx {
             requested_model: (!self.requested_model.is_empty())
                 .then(|| self.requested_model.clone()),
             upstream_model: Some(resolved_model.to_owned()),
+            model_mismatch: (!self.requested_model.is_empty())
+                .then(|| compute_model_mismatch(self.requested_model.as_str(), resolved_model))
+                .flatten(),
             stop_reason,
             attempt_count: Some(1),
             final_state: Some(final_state.to_owned()),
@@ -1934,8 +2022,10 @@ impl AgentSessionBillingCtx {
             session_id: Some(self.public_session_id.clone()),
             outbound_session_id: Some(self.kernel_session_id.clone()),
             scheduler_session_id: Some(self.kernel_session_id.clone()),
+            reasoning_effort,
+            group_id: Some(1),
             upstream_status: Some(status as i32),
-            upstream_type: Some("crag-uds".to_owned()),
+            upstream_type,
             ..UsageLogRow::default()
         };
 
@@ -2284,7 +2374,7 @@ async fn handle_agent_sessions_http(
                 id: req_id.to_string(),
                 request_id: req_id.to_string(),
                 created_at: format_utc_rfc3339_ms(now_ms),
-                log_mode: Some("rust_dataplane".to_owned()),
+                log_mode: Some("normal".to_owned()),
                 method: Some("POST".to_owned()),
                 path: Some("/v1/agent/sessions".to_owned()),
                 protocol: Some("anthropic.agent_sessions".to_owned()),
@@ -2293,12 +2383,13 @@ async fn handle_agent_sessions_http(
                 stream: Some(i32::from(stream_flag)),
                 status: Some(status as i32),
                 duration_ms: Some(started_at.elapsed().as_millis() as i64),
-                api_key_kind: Some("managed".to_owned()),
+                api_key_kind: Some(api_key_kind_for_log(&api_key).to_owned()),
                 api_key_id: Some(api_key.id.to_string()),
                 user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
                 rate_multiplier: Some(api_key.rate_multiplier),
+                group_id: Some(1),
                 via: Some("rust-scheduler".to_owned()),
-                upstream_type: Some("rust-scheduler".to_owned()),
+                upstream_type: None,
                 attempt_count: Some(0),
                 final_state: Some("rejected".to_owned()),
                 error_code: Some(code_str.to_owned()),
@@ -2688,6 +2779,136 @@ async fn handle_agent_sessions_http(
     }
 }
 
+fn is_responses_websocket_enabled(routing_raw: &serde_json::Value) -> bool {
+    let root = routing_raw
+        .get("routing")
+        .filter(|v| v.is_object())
+        .unwrap_or(routing_raw);
+    let ws_ok = root
+        .get("websocket")
+        .and_then(|w| w.get("enabled"))
+        .and_then(serde_json::Value::as_bool)
+        != Some(false);
+    let codex_ws_ok = root
+        .get("codex")
+        .and_then(|c| c.get("websocket"))
+        .and_then(|w| w.get("enabled"))
+        .and_then(serde_json::Value::as_bool)
+        != Some(false);
+    ws_ok && codex_ws_ok
+}
+
+fn codex_upstream_transport_is_http(routing_raw: &serde_json::Value) -> bool {
+    if !is_responses_websocket_enabled(routing_raw) {
+        return true;
+    }
+    let root = routing_raw
+        .get("routing")
+        .filter(|v| v.is_object())
+        .unwrap_or(routing_raw);
+    root.get("codex")
+        .and_then(|c| c.get("upstream_transport"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http"))
+}
+
+fn ws_response_failed_frame(code: &str, message: impl Into<String>) -> String {
+    json!({
+        "type": "response.failed",
+        "sequence_number": 0,
+        "response": {
+            "object": "response",
+            "status": "failed",
+            "error": {
+                "code": code,
+                "message": message.into(),
+            }
+        }
+    })
+    .to_string()
+}
+
+async fn authenticate_ws_turn(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    raw_token: &str,
+) -> Result<ApiKeyAuthRecord, (&'static str, String)> {
+    if raw_token.is_empty() {
+        return Err(("authentication_error", "Missing API key".to_owned()));
+    }
+    let api_key = match dp.auth_store.authenticate_api_key(raw_token).await {
+        Ok(Some(rec)) => rec,
+        Ok(None) => return Err(("authentication_error", "Invalid API key".to_owned())),
+        Err(e) => {
+            warn!(error = %e, "AuthStore error on Responses WebSocket turn");
+            return Err((
+                "auth_store_unavailable",
+                "Auth store unavailable".to_owned(),
+            ));
+        }
+    };
+    if let Some(limiter) = rate_limiter {
+        if limiter.check_authenticated(&api_key).is_err() {
+            return Err((
+                "gateway_rate_limit",
+                "Gateway rate limit exceeded. Retry later.".to_owned(),
+            ));
+        }
+    }
+    let now_ms = current_time_ms();
+    match check_api_key_quota(&api_key, now_ms) {
+        QuotaCheckVerdict::Allowed => {}
+        QuotaCheckVerdict::StatusDisabled { status } => {
+            return Err(("api_key_disabled", format!("API key status is {status}")));
+        }
+        QuotaCheckVerdict::Expired { expires_at } => {
+            return Err((
+                "api_key_expired",
+                format!("API key expired at {expires_at}"),
+            ));
+        }
+        QuotaCheckVerdict::RequestsQuotaExhausted { limit, used } => {
+            return Err((
+                "api_key_quota_exhausted",
+                format!("API key request quota exhausted ({used}/{limit})"),
+            ));
+        }
+        QuotaCheckVerdict::UsdQuotaExhausted { .. } => {
+            return Err(("quota_exhausted", "API key quota exhausted".to_owned()));
+        }
+        QuotaCheckVerdict::WindowExceeded { window, .. } => {
+            return Err((
+                "rate_limit_exceeded",
+                format!("API key {window} spend limit exceeded"),
+            ));
+        }
+    }
+    let rpm_limit = api_key.effective_rpm();
+    if rpm_limit > 0 {
+        match dp
+            .auth_store
+            .check_and_incr_rpm(api_key.id.as_str(), rpm_limit, now_ms)
+            .await
+        {
+            Ok(res) if res.allowed => {}
+            Ok(res) => {
+                return Err((
+                    "api_key_rate_limit",
+                    format!("API key rate limit exceeded ({}/min)", res.limit),
+                ));
+            }
+            Err(e) => {
+                warn!(error = %e, "AuthStore RPM check error on Responses WebSocket turn");
+                return Err((
+                    "rate_limiter_unavailable",
+                    "Rate limiter unavailable".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(api_key)
+}
+
 async fn handle_responses_websocket(
     state: &GatewayHttpState,
     req: Request,
@@ -2702,8 +2923,19 @@ async fn handle_responses_websocket(
         );
     };
 
+    if !is_responses_websocket_enabled(&dp.fleet_store.routing().raw) {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            403,
+            "websocket_disabled",
+            "Responses WebSocket is disabled",
+        );
+    }
+
     let (mut parts, _body) = req.into_parts();
-    let api_key = match authenticate_and_check_quota(
+    let raw_token =
+        extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri)).unwrap_or_default();
+    if let Err(resp) = authenticate_and_check_quota(
         &dp,
         state.rate_limiter.as_ref(),
         &parts.headers,
@@ -2712,9 +2944,8 @@ async fn handle_responses_websocket(
     )
     .await
     {
-        Ok(rec) => rec,
-        Err(resp) => return resp,
-    };
+        return resp;
+    }
 
     let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
         Ok(u) => u,
@@ -2724,25 +2955,40 @@ async fn handle_responses_websocket(
     let headers = parts.headers;
     let path = parts.uri.path().to_owned();
     let platforms = to_enabled_target_platforms(state.dataplane_platforms);
+    let rate_limiter = state.rate_limiter.clone();
 
     ws.on_upgrade(move |socket| async move {
-        run_responses_ws_session(socket, dp, headers, path, api_key, platforms, inflight).await;
+        run_responses_ws_session(
+            socket,
+            dp,
+            headers,
+            path,
+            raw_token,
+            rate_limiter,
+            platforms,
+            inflight,
+        )
+        .await;
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "WebSocket session task owns socket, dataplane, auth token, rate limiter, and inflight guard"
+)]
 async fn run_responses_ws_session(
     mut socket: WebSocket,
     dp: GatewayDataPlane,
     headers: http::HeaderMap,
     path: String,
-    api_key: ApiKeyAuthRecord,
+    raw_token: String,
+    rate_limiter: Option<GatewayRateLimiter>,
     enabled_platforms: EnabledTargetPlatforms,
     _inflight: InflightGuard,
 ) {
     let client_ip = extract_client_ip(&headers);
     let device_id = extract_device_id(&headers, None);
     let mut turn_counter: u64 = 0;
-
     while let Some(Ok(msg)) = socket.recv().await {
         let frame_bytes: Vec<u8> = match msg {
             WsMessage::Text(utf8) => utf8.as_bytes().to_vec(),
@@ -2781,6 +3027,35 @@ async fn run_responses_ws_session(
         }
 
         turn_counter += 1;
+        let routing_snap = dp.fleet_store.routing();
+        if !is_responses_websocket_enabled(&routing_snap.raw) {
+            let fail_frame =
+                ws_response_failed_frame("websocket_disabled", "Responses WebSocket is disabled");
+            if socket
+                .send(WsMessage::Text(fail_frame.into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
+
+        let live_key = match authenticate_ws_turn(&dp, rate_limiter.as_ref(), &raw_token).await {
+            Ok(rec) => rec,
+            Err((code, msg)) => {
+                let fail_frame = ws_response_failed_frame(code, msg);
+                if socket
+                    .send(WsMessage::Text(fail_frame.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+
         let parsed_res = OpenAiResponsesWireParser.parse_normalized(&frame_bytes, &headers);
         let mut parsed = match parsed_res {
             Ok(p) => p,
@@ -2813,6 +3088,20 @@ async fn run_responses_ws_session(
         // and store warmup directives/items in `PreviousResponseStore` for Turn 2 continuation!
         if parsed.passthrough.extra_fields.get("generate") == Some(&serde_json::Value::Bool(false))
         {
+            if codex_upstream_transport_is_http(&routing_snap.raw) {
+                let fail_frame = ws_response_failed_frame(
+                    "unsupported_prewarm",
+                    "generate=false warmup requires upstream WebSocket",
+                );
+                if socket
+                    .send(WsMessage::Text(fail_frame.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
             dp.failover
                 .previous_responses()
                 .expand_into_request(&mut parsed);
@@ -2841,10 +3130,10 @@ async fn run_responses_ws_session(
         let conc_permit = match dp
             .auth_store
             .acquire_key_and_user_concurrency(
-                api_key.id.as_str(),
-                api_key.max_concurrency.unwrap_or(0),
-                api_key.owner_id.as_deref(),
-                api_key.effective_owner_max_concurrency(),
+                live_key.id.as_str(),
+                live_key.max_concurrency.unwrap_or(0),
+                live_key.owner_id.as_deref(),
+                live_key.effective_owner_max_concurrency(),
             )
             .await
         {
@@ -2886,7 +3175,7 @@ async fn run_responses_ws_session(
             path: path.clone(),
             headers: headers.clone(),
             raw_body: Bytes::from(frame_bytes),
-            api_key: api_key.clone(),
+            api_key: live_key,
             client_ip: client_ip.clone(),
             device_id: device_id.clone(),
             enabled_platforms,
