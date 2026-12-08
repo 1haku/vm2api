@@ -1242,6 +1242,7 @@ test('UsageLogsView native async pgPool path executes 0 sync db.prepare calls, o
                   status: 403,
                   error_code: 'refusal_guard',
                   final_state: 'refusal_guard',
+                  user_id: 'u1',
                   api_key_id: 'k1',
                   model: 'claude-sonnet-4',
                 }),
@@ -1555,6 +1556,7 @@ test('UsageLogsView native async pgPool path executes 0 sync db.prepare calls, o
   assert.equal(archived.logs.length, 1)
   assert.equal(archived.logs[0].requestId, 'req-archived')
   assert.equal(archived.logs[0].providerChain.length, 1)
+  assert.equal((await view.listBatchAsync({ owner_user_id: 'u2', request_id: 'req-archived' })).logs.length, 0)
 
   // 2. summaryAsync (SQL-only and JS-scanned)
   const sqlSum = await view.summaryAsync({ owner_user_id: 'u1' })
@@ -1730,7 +1732,7 @@ test('PostgreSQL 18 live parity: UsageLogsView async pgPool matches sync and /ap
       'l3',
       'r3',
       '2026-03-10T18:28:00.000Z',
-      null,
+      'u1',
       'k1',
       'gemini:gem-1',
       'gem-1',
@@ -1875,6 +1877,7 @@ test('PostgreSQL 18 live parity: UsageLogsView async pgPool matches sync and /ap
         id: 'l_arch',
         request_id: 'r-arch',
         created_at: '2026-03-10T18:00:00.000Z',
+        user_id: 'u1',
         api_key_id: 'k1',
         status: 403,
         error_code: 'refusal_guard',
