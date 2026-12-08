@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { VerifiedQuotaReads } from '../../src/lib/pool/quota-request-risk.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
 function fixture(t) {
@@ -36,12 +37,11 @@ function fixture(t) {
       headers: { '5h': { utilization: 0.1, reset, status: 'allowed' } },
     },
   }))
+  const routing = { quota: { block_on_5h: false, block_on_7d: false } }
   const runtime = createSchedulerRuntime({
     getDb: () => null,
     getVms: () => vms,
-    getRoutingConfig: () => ({
-      quota: { block_on_5h: false, block_on_7d: false },
-    }),
+    getRoutingConfig: () => routing,
     accountQuota: { snapshot: () => ({ accounts }) },
     telemetryIntervalMs: 0,
     clientOptions: {
@@ -77,7 +77,7 @@ function fixture(t) {
     assert.equal(lease.selected_node.node_key, 'claude_vm:vm-a')
     await runtime.releaseLease(lease.lease_id, 'ok')
   }
-  return { runtime, vms, accounts, key, params, acquire }
+  return { runtime, vms, accounts, key, params, acquire, routing }
 }
 
 test('real scheduler: stale official quota must not strand a tenant while an admin diagnostic succeeds', async (t) => {
@@ -384,4 +384,82 @@ test('real scheduler: honors Web limit=100% above 85% and applies per-slot quota
   assert.equal(lease3.selected_node.node_key, 'claude_vm:vm-hi')
   assert.equal(lease3.explain.order[0].sub_bucket, 0)
   await runtime.releaseLease(lease3.lease_id, 'ok')
+})
+
+test('subscription-scoped Claude session retains verified cache reads near the weekly gate', async (t) => {
+  const { runtime, vms, accounts, key, params, routing } = fixture(t)
+  const [vm] = vms
+  const [account] = accounts
+  delete vm.owner_user_id
+  vm.policy.quota = { block_on_7d: true, limit_7d: 1 }
+  routing.quota = {
+    ...routing.quota,
+    critical_band: 0.05,
+    guard_large_cold: true,
+    large_cold_uncached_tokens: 100000,
+  }
+  const weekly = { utilization: 0.5, status: 'allowed', reset: null }
+  account.unified.headers['7d'] = weekly
+  const model = 'claude-opus-5-5'
+  const ownerScope = { type: 'subscription', vmIds: [vm.id], groupId: 42, key }
+  const args = { ...params(), model, ownerScope }
+  const body = {
+    model,
+    messages: [
+      { role: 'user', content: 'word '.repeat(120000) },
+      { role: 'assistant', content: 'Ready.' },
+      { role: 'user', content: 'Continue.' },
+    ],
+  }
+  const verifiedReads = new VerifiedQuotaReads()
+  const quotaRequest = {
+    body,
+    sessionId: 'outbound-fixture-session',
+    readScope: JSON.stringify([key.user_id, args.sessionId, model]),
+    verifiedReads,
+    startedAt: Date.now(),
+  }
+
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+  await runtime.pushTelemetryNow()
+  const initial = await runtime.acquireNode({ ...args, requestId: 'warm-initial', quotaRequest })
+  assert.equal(initial.selected_node.node_id, vm.id)
+  assert.notEqual(initial._request.session_id, args.sessionId)
+  await runtime.commitLease(initial.lease_id)
+  await runtime.releaseLease(initial.lease_id, 'ok')
+  await runtime.stickyStats()
+  assert.equal(runtime.hasLiveStickyForNode(initial.selected_node.node_key), true)
+  verifiedReads.remember(
+    quotaRequest,
+    account.account_id,
+    { input_tokens: 2, cache_creation_input_tokens: 933, cache_read_input_tokens: 239205 },
+    routing.quota,
+  )
+
+  weekly.utilization = 0.96
+  await runtime.pushTelemetryNow()
+  const followup = {
+    ...quotaRequest,
+    body: {
+      ...body,
+      messages: [...body.messages, { role: 'assistant', content: 'Ready.' }, { role: 'user', content: 'Next.' }],
+    },
+  }
+  const coldError = { status: 429, code: 'quota_guard_request_too_large' }
+  await assert.rejects(runtime.acquireNode({
+    ...args,
+    requestId: 'different-plan',
+    ownerScope: { ...ownerScope, groupId: 43 },
+    quotaRequest: followup,
+  }), coldError)
+  await assert.rejects(runtime.acquireNode({
+    ...args,
+    requestId: 'changed-prefix',
+    quotaRequest: { ...followup, body: { ...followup.body, system: 'Changed system instructions.' } },
+  }), coldError)
+
+  const warm = await runtime.acquireNode({ ...args, requestId: 'warm-next', quotaRequest: followup })
+  assert.equal(warm.selected_node.node_id, vm.id)
+  assert.ok(warm._request.estimated_uncached_tokens < 2000)
+  await runtime.releaseLease(warm.lease_id, 'ok')
 })

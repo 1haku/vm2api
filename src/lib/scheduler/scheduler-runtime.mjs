@@ -4573,6 +4573,7 @@ export class SchedulerRuntime {
       ? stickyTenantPrefix({ apiKeyRecord: ownerScope.key || apiKeyRecord, subscriptionAdmission: { group_id: subscriptionGroupId } })
       : ''
     const scopeIdentity = (value) => value && sessionPrefix ? sessionPrefix + value : value
+    const scopedSessionId = scopeIdentity(sessionId)
     const attemptNo = Math.max(1, Number(params.attemptNo ?? params.attempt_no ?? 1) || 1)
     const minConfigVersion =
       Number(params.minConfigVersion ?? params.min_config_version ?? this.#configVersion ?? 0) || 0
@@ -4609,7 +4610,14 @@ export class SchedulerRuntime {
       const routingQuota = this.#getRoutingConfig()?.quota || {}
       const threshold = largeColdThresholdOf(routingQuota)
       let stickyAccountId = null
-      const stickyBind = this.#liveStickyBindings.get(`session\0${originPoolId}\0${modelFamily}\0${sessionId}`)
+      const stickyBind = this.#liveStickyBindings.get(
+        this.#stickyMapKey({
+          scope_kind: 'session',
+          pool_id: originPoolId,
+          model_family: modelFamily,
+          identity_id: scopedSessionId,
+        }),
+      )
       if (stickyBind?.node_id) {
         const inv = this.#inventoryByKey.get(formatNodeKey('claude_vm', stickyBind.node_id))
         stickyAccountId =
@@ -4700,7 +4708,7 @@ export class SchedulerRuntime {
       model_family: modelFamily,
       protocol: resolvedProtocol,
       machine_id: scopeIdentity(params.machineId ?? params.machine_id ?? null),
-      session_id: scopeIdentity(sessionId),
+      session_id: scopedSessionId,
       session_id_source: params.sessionIdSource ?? params.session_id_source ?? null,
       parent_session_id: scopeIdentity(params.parentSessionId ?? params.parent_session_id ?? null),
       is_ephemeral_probe: Boolean(params.isEphemeralProbe ?? params.is_ephemeral_probe ?? false),
