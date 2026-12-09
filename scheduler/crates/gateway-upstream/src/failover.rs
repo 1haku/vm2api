@@ -295,6 +295,9 @@ impl FailoverConfig {
         {
             out.total_retry_deadline_ms = n;
         }
+        if let Some(n) = fo.get("first_byte_timeout_ms").and_then(json_positive_u64) {
+            out.first_byte_timeout_ms = n.clamp(100, STREAM_IDLE_TIMEOUT_MAX_MS);
+        }
         if let Some(n) = fo.get("stream_idle_timeout_ms").and_then(json_positive_u64) {
             out.stream_idle_timeout_ms =
                 n.clamp(STREAM_IDLE_TIMEOUT_MIN_MS, STREAM_IDLE_TIMEOUT_MAX_MS);
@@ -323,7 +326,7 @@ impl FailoverConfig {
 
     /// Resolve `(first_byte_timeout_ms, stream_idle_timeout_ms)` for `GeminiCrag`,
     /// preferring `routing.gemini.pool.{first_byte_timeout_ms, idle_timeout_ms}`
-    /// (`100..=600_000`, matching `src/lib/gemini/routing-config.mjs`).
+    /// (`100..=3_600_000`, matching `src/lib/gemini/routing-config.mjs`).
     pub fn resolve_gemini_timeouts_ms(&self, routing: &serde_json::Value) -> (u64, u64) {
         let pool = routing
             .get("gemini")
@@ -332,22 +335,24 @@ impl FailoverConfig {
         let fb = pool
             .and_then(|p| p.get("first_byte_timeout_ms"))
             .and_then(json_positive_u64)
-            .map(|ms| ms.clamp(100, 600_000))
+            .map(|ms| ms.clamp(100, STREAM_IDLE_TIMEOUT_MAX_MS))
             .unwrap_or(self.first_byte_timeout_ms);
         let idle = pool
             .and_then(|p| p.get("idle_timeout_ms"))
             .and_then(json_positive_u64)
-            .map(|ms| ms.clamp(100, 600_000))
+            .map(|ms| ms.clamp(100, STREAM_IDLE_TIMEOUT_MAX_MS))
             .unwrap_or(self.stream_idle_timeout_ms);
         (fb, idle)
     }
 
-    /// Resolve `routing.gemini.failover.max_account_switches`, falling back to `self.max_account_switches`.
+    /// Resolve `max_account_switches` for Gemini: inherit `settings/pool` (`routing.failover`)
+    /// as SSOT, allowing an explicit non-null `routing.gemini.failover.max_account_switches` override.
     pub fn resolve_gemini_max_switches(&self, routing: &serde_json::Value) -> usize {
         routing
             .get("gemini")
             .and_then(|g| g.get("failover"))
             .and_then(|f| f.get("max_account_switches"))
+            .filter(|v| !v.is_null())
             .and_then(json_nonneg_u64)
             .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
             .unwrap_or(self.max_account_switches)

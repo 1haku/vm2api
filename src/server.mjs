@@ -1226,6 +1226,7 @@ usageProbeMonitor = createUsageProbeMonitor({
       id: vm.id,
       routingConfig,
       applyVmConcurrency,
+      applyVmRpm,
       usageOnly: reason === 'weekly_quota',
       force: reason === 'weekly_quota',
     }),
@@ -1867,6 +1868,7 @@ const importCommit = createImportCommit({
   slotRegistry,
   lifecycleTracker,
   applyVmConcurrency,
+  applyVmRpm,
   probeUsageOne: (vmId) => usageProbeMonitor?.probeNow?.(vmId, 'post_import'),
 })
 
