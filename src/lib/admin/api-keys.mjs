@@ -114,6 +114,16 @@ function storedKeyScope(scope) {
   }
 }
 
+function keyChangedError() {
+  return Object.assign(new Error('密钥已变更，请刷新后重试'), { code: 'key_changed', status: 409 })
+}
+
+export function activePanelKey(k, now = Date.now()) {
+  return k.status === 'active' && !(Date.parse(k.expires_at) <= now) &&
+    !(k.quota_requests > 0 && k.quota_used >= k.quota_requests) &&
+    !(k.quota_usd > 0 && k.quota_usd_used >= k.quota_usd)
+}
+
 export function generateApiKey(prefix = KEY_PREFIX) {
   return prefix + crypto.randomBytes(32).toString('hex')
 }
@@ -525,7 +535,7 @@ export class ApiKeyStore {
   _invalidateHash(hash, reason = 'updated') {
     const ck = this._cacheKey(hash)
     if (ck)
-      getCacheRuntime()
+      return getCacheRuntime()
         .apiKeys.invalidateHash(ck, reason)
         .catch(() => {})
   }
@@ -578,12 +588,13 @@ export class ApiKeyStore {
     for (const rec of this.repo.list()) {
       if (String(rec.key || '').startsWith(HASH_MARKER)) continue
       if (timingSafeEqualStr(token, rec.key)) {
+        const before = { ...rec }
         rec.key_hash = hash
         rec.key_prefix = String(token).slice(0, 10)
         rec.key_suffix = String(token).slice(-4)
         rec.key_secret = maybeEncrypt(token)
         rec.key = HASH_MARKER + hash
-        const updated = this.repo.update(rec)
+        const updated = this.repo.updateChanged(before, rec) || this.repo.getByHash(hash)
         return this._overlayDbRecord(updated)
       }
     }
@@ -598,12 +609,13 @@ export class ApiKeyStore {
     for (const rec of legacyRows) {
       if (String(rec.key || '').startsWith(HASH_MARKER)) continue
       if (timingSafeEqualStr(token, rec.key)) {
+        const before = { ...rec }
         rec.key_hash = hash
         rec.key_prefix = String(token).slice(0, 10)
         rec.key_suffix = String(token).slice(-4)
         rec.key_secret = maybeEncrypt(token)
         rec.key = HASH_MARKER + hash
-        const updated = await this.repo.updateAsync(rec)
+        const updated = await this.repo.updateChangedAsync(before, rec) || await this.repo.getByHashAsync(hash)
         return this._overlayDbRecord(updated)
       }
     }
@@ -791,9 +803,11 @@ export class ApiKeyStore {
       rec.expires_at = iso
     }
     if (patch.reset_quota === true) {
+      if (this._pendingUsage.has(id)) {
+        throw Object.assign(new Error('密钥用量正在结算，请稍后重试'), { code: 'key_usage_pending', status: 409 })
+      }
       rec.quota_requests_used = 0
       rec.quota_used = 0
-      this._pendingUsage.delete(id)
     }
     // recover from quota_exhausted whenever spend is back under the cap
     if (
@@ -842,17 +856,24 @@ export class ApiKeyStore {
   update(id, patch = {}) {
     const rec = this.repo.getById(id)
     if (!rec) return null
+    const before = { ...rec }
     this._applyUpdatePatch(id, rec, patch)
-    const updated = this.repo.update(rec)
+    const updated = this.repo.updateChanged(before, rec, patch.reset_quota ? ['quota_requests_used', 'quota_used'] : [])
+    if (!updated) throw keyChangedError()
     this._afterUpdate(id, rec, patch)
     return this._overlayDbRecord(updated)
   }
 
   async updateAsync(id, patch = {}) {
+    // Settle already completed requests before resetting their counters. Later
+    // completions belong to the new period and must keep their pending deltas.
+    if (patch.reset_quota === true && this._isWriteBehindUsageEnabled()) await this.flushUsage({ requireDrained: true })
     const rec = await this.repo.getByIdAsync(id)
     if (!rec) return null
+    const before = { ...rec }
     this._applyUpdatePatch(id, rec, patch)
-    const updated = await this.repo.updateAsync(rec)
+    const updated = await this.repo.updateChangedAsync(before, rec, patch.reset_quota ? ['quota_requests_used', 'quota_used'] : [])
+    if (!updated) throw keyChangedError()
     this._afterUpdate(id, rec, patch)
     return this._overlayDbRecord(updated)
   }
@@ -886,14 +907,16 @@ export class ApiKeyStore {
     if (this.repo.getByHash(keyHash)) {
       throw Object.assign(new Error('key already exists'), { code: 'key_exists' })
     }
-    const prevHash = rec.key_hash
+    const before = { ...rec }
+    const prevHash = rec.key_hash || this._hash(rec.key)
     rec.key = HASH_MARKER + keyHash
     rec.key_hash = keyHash
     rec.key_prefix = key.slice(0, 10)
     rec.key_suffix = key.slice(-4)
     rec.key_secret = maybeEncrypt(key)
     rec.updated_at = nowIso()
-    const stored = this.repo.update(rec)
+    const stored = this.repo.updateChanged(before, rec)
+    if (!stored) throw keyChangedError()
     this._keySnapshots.delete(id)
     this._invalidateHash(prevHash, 'rotated')
     this._invalidateHash(keyHash, 'rotated')
@@ -908,17 +931,18 @@ export class ApiKeyStore {
     if (await this.repo.getByHashAsync(keyHash)) {
       throw Object.assign(new Error('key already exists'), { code: 'key_exists' })
     }
-    const prevHash = rec.key_hash
+    const before = { ...rec }
+    const prevHash = rec.key_hash || this._hash(rec.key)
     rec.key = HASH_MARKER + keyHash
     rec.key_hash = keyHash
     rec.key_prefix = key.slice(0, 10)
     rec.key_suffix = key.slice(-4)
     rec.key_secret = maybeEncrypt(key)
     rec.updated_at = nowIso()
-    const stored = await this.repo.updateAsync(rec)
+    const stored = await this.repo.updateChangedAsync(before, rec)
+    if (!stored) throw keyChangedError()
     this._keySnapshots.delete(id)
-    this._invalidateHash(prevHash, 'rotated')
-    this._invalidateHash(keyHash, 'rotated')
+    await Promise.all([this._invalidateHash(prevHash, 'rotated'), this._invalidateHash(keyHash, 'rotated')])
     return { ...stored, key, _plain_key: key }
   }
 
@@ -1633,7 +1657,7 @@ export class ApiKeyStore {
               finalRec.key_hash,
               finalRec.status === 'quota_exhausted' ? 'quota_exhausted' : 'quota_cap_hit',
             )
-          } else if (cache.apiKeys.getSync(ck).hit) {
+          } else if (cache.apiKeys.getSync(ck).value) {
             cache.apiKeys.putSync(ck, finalRec)
           }
         }
@@ -1724,7 +1748,7 @@ export class ApiKeyStore {
     this._addLocalPendingUsage(id, delta, nextRec)
     if (nextRec.key_hash) {
       const ck = this._cacheKey(nextRec.key_hash)
-      if (cache.apiKeys.getSync(ck).hit) {
+      if (cache.apiKeys.getSync(ck).value) {
         cache.apiKeys.putSync(ck, nextRec)
       }
     }
@@ -1936,7 +1960,7 @@ export class ApiKeyStore {
                 ck,
                 merged.status === 'quota_exhausted' ? 'quota_exhausted' : 'quota_cap_flushed',
               )
-            } else {
+            } else if (cache.apiKeys.getSync(ck).value) {
               cache.apiKeys.putSync(ck, merged)
             }
           }
@@ -1968,12 +1992,16 @@ export class ApiKeyStore {
   }
 
   /** Drain all pending dirty usage batches until empty (or on DB failure). */
-  async flushUsage() {
+  async flushUsage({ requireDrained = false } = {}) {
     let totalFlushed = 0
     for (let i = 0; i < 64; i += 1) {
       const res = await this.flushPendingUsage(DEFAULT_USAGE_FLUSH_BATCH_SIZE)
       totalFlushed += res.flushed
-      if (res.flushed === 0 || res.failed > 0) break
+      if (res.failed > 0) break
+      if (res.flushed === 0) return totalFlushed
+    }
+    if (requireDrained) {
+      throw Object.assign(new Error('密钥用量尚未完成结算，请稍后重试'), { code: 'key_usage_pending', status: 409 })
     }
     return totalFlushed
   }
@@ -1988,7 +2016,7 @@ export class ApiKeyStore {
     const keys = this.list({ reveal: false })
     return {
       total: keys.length,
-      active: keys.filter((k) => k.status === 'active').length,
+      active: keys.filter((k) => activePanelKey(k)).length,
       keys,
     }
   }
@@ -1997,7 +2025,7 @@ export class ApiKeyStore {
     const keys = await this.listAsync({ reveal: false })
     return {
       total: keys.length,
-      active: keys.filter((k) => k.status === 'active').length,
+      active: keys.filter((k) => activePanelKey(k)).length,
       keys,
     }
   }

@@ -14,8 +14,8 @@ import {
 import { Label } from '@/components/ui/label'
 import { PasswordInput } from '@/components/password-input'
 import { ThemeSwitch } from '@/components/theme-switch'
+import { LoginVerification } from './login-verification'
 import { usableRedirect } from './sign-in-destination'
-import { LoginVerification } from './turnstile'
 
 const OTP_SLOTS = [0, 1, 2, 3, 4, 5]
 
@@ -102,7 +102,7 @@ export function LoginPage() {
       const result = await loginRequest({
         username: username.trim(),
         password,
-        turnstileToken: verification.token || undefined,
+        captchaToken: verification.token || undefined,
       })
       if (result.kind === 'totp') {
         setPassword('')
@@ -219,7 +219,11 @@ export function LoginPage() {
                 required
                 autoComplete='username'
                 value={username}
-                onChange={(e) => setUsername(e.target.value)}
+                onChange={(e) => {
+                  setUsername(e.target.value)
+                  if (username.trim() !== e.target.value.trim())
+                    setVerification({ ready: false, token: '' })
+                }}
               />
             </div>
             <div className='space-y-2'>
@@ -236,7 +240,8 @@ export function LoginPage() {
               />
             </div>
             <LoginVerification
-              attempt={attempt}
+              key={attempt}
+              username={username.trim()}
               onChange={(ready, token) => setVerification({ ready, token })}
             />
             {error ? (

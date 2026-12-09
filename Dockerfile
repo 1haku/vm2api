@@ -14,6 +14,8 @@ RUN pnpm build
 FROM --platform=$BUILDPLATFORM golang:1.25-bookworm AS helpers
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 WORKDIR /src
+COPY deploy/login-captcha/ ./login-captcha/
+RUN cd login-captcha && go build -mod=readonly -trimpath -ldflags="-s -w" -o /out/vm2api-login-captcha .
 COPY worker/go.mod worker/go.sum ./worker/
 RUN cd worker && go mod download
 COPY worker/ ./worker/
@@ -65,6 +67,7 @@ COPY scripts/pg18-tool.sh /usr/local/bin/pg_dump
 RUN chmod 755 /usr/local/bin/pg_dump && ln -s pg_dump /usr/local/bin/pg_restore \
     && pg_dump --version | grep -E ' 18\.' && pg_restore --version | grep -E ' 18\.'
 WORKDIR /opt/vm2api
+COPY --from=helpers /out/vm2api-login-captcha /usr/local/bin/
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY src ./src

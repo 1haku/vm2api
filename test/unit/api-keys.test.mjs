@@ -17,6 +17,43 @@ async function tmpStore(t) {
   return new ApiKeyStore({ dataDir: dir, db: testDb.db, writeBehindUsage: false })
 }
 
+test('rotation preserves usage settled after the read and rejects a stale credential write', async (t) => {
+  const store = await tmpStore(t)
+  const key = store.create({ name: 'rotation', expires_at: '2035-01-01T00:00:00.000Z' })
+  const before = store.repo.getById(key.id)
+  const original = store.repo.updateChangedAsync.bind(store.repo)
+  store.repo.updateChangedAsync = async (...args) => {
+    store.db.prepare('UPDATE api_keys SET requests=requests+1, quota_used=3 WHERE id=?').run(key.id)
+    return original(...args)
+  }
+  const rotated = await store.rotateAsync(key.id)
+  assert.equal(rotated.requests, 1)
+  assert.equal(rotated.quota_used, 3)
+  assert.equal(rotated.expires_at, before.expires_at)
+  assert.equal(await original(before, { ...before, rpm: 30 }), null)
+  assert.equal((await store.authenticateAsync(key.key)).ok, false)
+  assert.equal((await store.authenticateAsync(rotated.key)).ok, true)
+})
+
+test('reset settles queued usage, retains history and counts only later completions', async (t) => {
+  const store = await tmpStore(t)
+  store._explicitWriteBehind = true
+  t.after(() => store.stopUsageFlusher())
+  const key = store.create({ name: 'pending-reset', quota: 10 })
+  store.recordUsage(key.id, { cost: 3 })
+  assert.throws(() => store.update(key.id, { reset_quota: true }), { code: 'key_usage_pending' })
+  await store.updateAsync(key.id, { reset_quota: true })
+  assert.equal(store.repo.getById(key.id).requests, 1)
+  assert.equal(store.repo.getById(key.id).quota_used, 0)
+  store.recordUsage(key.id, { cost: 2 })
+  await store.flushUsage()
+  const final = store.repo.getById(key.id)
+  assert.equal(final.requests, 2)
+  assert.equal(final.quota_requests_used, 1)
+  assert.equal(final.quota_used, 2)
+  assert.equal(final.usage_1d, 5)
+})
+
 test('generateApiKey uses sk-vm- prefix and is long enough', () => {
   const k = generateApiKey()
   assert.match(k, /^sk-vm-[a-f0-9]{64}$/)

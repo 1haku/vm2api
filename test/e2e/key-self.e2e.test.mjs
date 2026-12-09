@@ -38,6 +38,9 @@ test('managed keys read their own quota and usage; expired keys still can, disab
     assert.equal(master.json.error.code, 'managed_key_required')
 
     const old = await create({ name: 'old', expires_at: new Date(Date.now() - 60_000).toISOString() })
+    const listed = await api(gw, 'GET', '/api/panel/api-keys?refresh=1')
+    assert.equal(listed.json.active, 1)
+    assert.ok(listed.json.keys.some((k) => k.id === old.id))
     const refused = await api(gw, 'POST', '/v1/messages', {
       ...as(old.key),
       body: { model: MODEL, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] },

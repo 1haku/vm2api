@@ -5,10 +5,10 @@ if (!process.env.VM2API_TEST_PG_URL) throw new Error('Set VM2API_TEST_PG_URL to 
 const groups = {
   unit: [
     'sqlite-to-pg-migration', 'subscriptions', 'subscription-catalog-transfer', 'subscription-weekly-window',
-    'slot-inventory-startup', 'weekly-quota-notify', 'backup-subscription-sequences',
+    'panel-login-protection', 'slot-inventory-startup', 'weekly-quota-notify', 'backup-subscription-sequences',
   ],
   e2e: [
-    'subscriptions', 'subscription-weekly-window', 'subscription-reassignment', 'panel-turnstile',
+    'subscriptions', 'subscription-weekly-window', 'subscription-reassignment', 'panel-login-captcha',
     'request-limits', 'statistics-ownership', 'image-permissions', 'key-self', 'shared-plan-slots',
     'responses-ws-subscriptions', 'panel-users',
   ],

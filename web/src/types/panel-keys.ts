@@ -3,6 +3,7 @@ import type { VmUsageStatsDay, VmUsageStatsRank } from '@/types/panel-vm'
 export type ApiKeyItem = {
   id: string
   group_id?: number
+  group_name?: string
   name?: string
   /** 旧字段别名。列表请用 `key_prefix` / `maskApiKeyItem()`。 */
   prefix?: string

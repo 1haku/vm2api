@@ -3,6 +3,11 @@
 ARG WEB_IMAGE
 ARG OFFICIAL_IMAGE
 ARG WORKER_IMAGE
+FROM golang:1.25-bookworm@sha256:3b4a11519ad929d1e1d261a12cff056f0c85b735253d7d861346b9c6f8b36437 AS login-captcha
+WORKDIR /src/login-captcha
+COPY deploy/login-captcha/ ./
+RUN CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" -o /out/vm2api-login-captcha .
+
 FROM ${WEB_IMAGE} AS ui
 FROM ${WORKER_IMAGE} AS worker
 FROM postgres:18-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35 AS pgtools
@@ -13,6 +18,7 @@ FROM ${OFFICIAL_IMAGE}
 ARG CUSTOM_REVISION
 ARG WORKER_SHA256
 WORKDIR /opt/vm2api
+COPY --from=login-captcha /out/vm2api-login-captcha /usr/local/bin/
 COPY --from=pgtools /out /opt/vm2api-pg18
 COPY scripts/pg18-tool.sh /usr/local/bin/pg_dump
 RUN chmod 755 /usr/local/bin/pg_dump && ln -sf pg_dump /usr/local/bin/pg_restore \

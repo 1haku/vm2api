@@ -295,6 +295,7 @@ test('assignment renews active and paused subscriptions, and starts expired term
     new Date(now - day).toISOString(),
     initial.id,
   )
+  assert.throws(() => repo.update(initial.id, { status: 'active' }, 'admin'), /先续期/)
   repo.assign({ group_id: plan.id, user_ids: ['a'], validity_days: 2 }, 'admin')
   assert.equal(Date.parse(repo.entitlement(a).expires_at), now + 2 * day)
 })
@@ -783,6 +784,13 @@ test('independent PostgreSQL connections serialize the final seat, final quota, 
       workers[i].send({ op, args })
       return result.then(([msg]) => msg)
     }
+    const expiry = Date.parse(repo.list('a')[0].expires_at)
+    const assignments = await Promise.all(workers.map((_, i) => run(i, 'assign', {
+      group_id: plan.id, user_ids: i === 0 ? ['a', 'c'] : ['c', 'a'], validity_days: 1,
+    }, 'admin')))
+    assert.ok(assignments.every((result) => result.ok))
+    assert.equal(Date.parse(repo.list('a')[0].expires_at), expiry + 2 * 86400000)
+    assert.equal(repo.list('c').length, 1)
     const race = (tag) => Promise.all(workers.map((_, i) => run(i, 'reserve', a, tag + i, body)))
     const seat = await race('seat')
     assert.equal(seat.filter(r => r.ok).length, 1)

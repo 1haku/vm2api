@@ -336,6 +336,35 @@ export class ApiKeysRepo {
     return rowToRec(res?.rows?.[0] || null)
   }
 
+  // A panel edit must not overwrite usage settled after its initial read.
+  // Compare the stored credential so a stale edit cannot undo a rotation.
+  _changeStatement(before, after, pg, force = []) {
+    const columns = UPDATE_COLUMNS.filter((c) => c === 'updated_at' || before[c] !== after[c] || force.includes(c))
+    const param = (i) => pg ? '$' + (i + 1) : '?'
+    const assignments = columns.map((c, i) => c + ' = ' + param(i)).join(', ')
+    return {
+      sql: 'UPDATE api_keys SET ' + assignments + ' WHERE id = ' + param(columns.length) +
+        ' AND key = ' + param(columns.length + 1) + ' AND deleted_at IS NULL RETURNING *',
+      values: [...columns.map((c) => toValue(after, c)), before.id, before.key],
+    }
+  }
+
+  updateChanged(before, after, force) {
+    const { sql, values } = this._changeStatement(before, after, false, force)
+    const row = this.db.prepare(sql).get(...values)
+    if (row) this.db._recordMutation?.(sql)
+    return rowToRec(row)
+  }
+
+  async updateChangedAsync(before, after, force) {
+    const pool = this._resolvePgPool()
+    if (!pool) return this.updateChanged(before, after, force)
+    const { sql, values } = this._changeStatement(before, after, true, force)
+    const result = await pool.query(sql, values)
+    if (result.rowCount) notifyPrimaryTablesMutated(this.db, ['api_keys'])
+    return rowToRec(result.rows[0])
+  }
+
   remove(id) {
     const info = this._delete.run(id)
     return info.changes > 0

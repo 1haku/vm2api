@@ -19,6 +19,7 @@ export type KeyLimitsDraft = {
   quota_requests: number
   quota_usd: number
   rpm: number
+  edit_expiry_days?: number
   expires_in_days: number
   group_id?: number
   group_type: KeyGroupType
@@ -180,6 +181,10 @@ export function keyLimitsPayload(
     body.name = draft.name.trim()
     const days = nonNegative(draft.expires_in_days, '有效期')
     if (days > 0) body.expires_in_days = days
+  }
+  if (mode === 'edit' && draft.edit_expiry_days !== undefined) {
+    const days = nonNegative(draft.edit_expiry_days, '有效期')
+    body.expires_at = days ? new Date(Date.now() + days * 86400000).toISOString() : null
   }
   return body
 }

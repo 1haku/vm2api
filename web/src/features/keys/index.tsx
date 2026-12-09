@@ -49,6 +49,7 @@ import { usersQueryOptions } from '@/features/users/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import {
   keyIsDead,
+  keyIsExpired,
   keyModelsText,
   keyQuotaLabel,
   keyQuotaPct,
@@ -78,6 +79,8 @@ export function KeysPage() {
       replace: true,
     })
   const [filter, setFilter] = useState('')
+  const [showExpired, setShowExpired] = useState(false)
+  const [planFilter, setPlanFilter] = useState('')
   const [resetId, setResetId] = useState('')
   const [details, setDetails] = useState<ApiKeyItem | null>(null)
   const stats = useQuery({
@@ -125,7 +128,13 @@ export function KeysPage() {
     enabled: isAdmin && dialogOpen,
   })
   const keys = q.data?.keys || []
+  const groupNames = new Map(keys.map((k) => [k.group_id, k.group_name]))
+  const planName = (id?: number) => plans.data?.items.find((p) => p.id === id)?.name ||
+    (!id || id === 1 ? '平台 / 个人槽位' : groupNames.get(id) || `分组 #${id}`)
+  const groups = [...new Set(keys.map((k) => k.group_id || 1))]
   const visible = keys.filter((k) =>
+    (showExpired || !keyIsExpired(k)) &&
+    (!planFilter || String(k.group_id || 1) === planFilter) &&
     (k.name || '').toLowerCase().includes(filter.toLowerCase())
   )
   const total = visible.reduce(
@@ -371,6 +380,14 @@ export function KeysPage() {
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
         />
+        <select aria-label='所属分组' className='rounded-md border bg-background px-3 py-2 text-sm' value={planFilter} onChange={(e) => setPlanFilter(e.target.value)}>
+          <option value=''>全部分组</option>
+          {groups.map((id) => <option key={id} value={id}>{planName(id)}</option>)}
+        </select>
+        <label className='flex items-center gap-2 text-sm'>
+          <input type='checkbox' checked={showExpired} onChange={(e) => setShowExpired(e.target.checked)} />
+          包含已过期密钥（{keys.filter(keyIsExpired).length}）
+        </label>
         <Button variant='outline' asChild>
           <Link to='/usage-records' search={rangeSearch}>
             对比密钥用量
@@ -420,10 +437,7 @@ export function KeysPage() {
                 usage={metrics.get(k.id)}
                 ready={metricsReady}
                 range={rangeSearch}
-                planName={
-                  plans.data?.items.find((p) => p.id === k.group_id)?.name ||
-                  (k.group_id ? `订阅 #${k.group_id}` : '独立密钥')
-                }
+                planName={planName(k.group_id)}
                 busy={
                   toggle.isPending ||
                   resetQuota.isPending ||
@@ -566,7 +580,7 @@ export function KeysPage() {
         open={!!rotateId}
         onOpenChange={() => setRotateId('')}
         title='换新密钥'
-        desc={`${rotating?.name || rotateId} · 换新后旧密钥立即失效，请同步更新客户端配置；名称、限制和历史统计保留。`}
+        desc={`${rotating?.name || rotateId} · 换新后旧密钥立即失效，请同步更新客户端配置；有效期、限制和历史用量沿用原记录。若需续期，请在「编辑限制」调整有效期。`}
         confirmText='换新'
         cancelBtnText='取消'
         isLoading={rotate.isPending}

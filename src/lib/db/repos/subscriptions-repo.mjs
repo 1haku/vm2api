@@ -240,14 +240,15 @@ export class SubscriptionsRepo {
       throw subscriptionError('请选择 1–100 名用户')
     const days = number(input.validity_days, group.default_validity_days, 1, 3650)
     if (!Number.isInteger(days)) throw subscriptionError('有效天数须为整数')
-    for (const user of users) {
-      if (!this.db.prepare("SELECT id FROM users WHERE id=? AND deleted_at IS NULL AND status='active'").get(user))
-        throw subscriptionError('所选用户不存在或已停用')
-    }
-    return withTransaction(this.db, () =>
-      users.map((user) => {
+    return withTransaction(this.db, () => {
+      // Lock in stable order, including first assignments where no membership row exists yet.
+      for (const user of [...users].sort()) {
+        if (!this.db.prepare("SELECT id FROM users WHERE id=? AND deleted_at IS NULL AND status='active' FOR UPDATE").get(user))
+          throw subscriptionError('所选用户不存在或已停用')
+      }
+      return users.map((user) => {
         const old = this.db
-          .prepare('SELECT * FROM custom_user_subscriptions WHERE user_id=? AND group_id=?')
+          .prepare('SELECT * FROM custom_user_subscriptions WHERE user_id=? AND group_id=? FOR UPDATE')
           .get(user, group.id)
         const nowMs = Date.now()
         const now = iso(nowMs)
@@ -272,8 +273,8 @@ export class SubscriptionsRepo {
           detail: { user_id: user, days, previous_expires_at: old?.expires_at ?? null, expires_at: expiresAt },
         })
         return id
-      }),
-    )
+      })
+    })
   }
 
   batch(input, actor) {
@@ -319,8 +320,10 @@ export class SubscriptionsRepo {
     return withTransaction(this.db, () => {
       const sub = this.db.prepare('SELECT * FROM custom_user_subscriptions WHERE id=? FOR UPDATE').get(id)
       if (!sub) throw subscriptionError('订阅不存在', 404)
-    if (sub.status === 'revoked' && (input.action === 'renew' || ['active', 'suspended'].includes(input.status)))
-      throw subscriptionError('已撤销的订阅需重新分配')
+      if (sub.status === 'revoked' && (input.action === 'renew' || ['active', 'suspended'].includes(input.status)))
+        throw subscriptionError('已撤销的订阅需重新分配')
+      if (input.status === 'active' && input.action !== 'renew' && sub.expires_at <= iso())
+        throw subscriptionError('已到期的订阅请先续期')
       if (input.action === 'reset') {
         const resetAt = iso()
         this.db

@@ -161,7 +161,7 @@ import { VmTestScheduleError } from './vm-test-schedule.mjs'
 import { readCatalogSync, syncClaudeCatalog, syncGptCatalog, syncGeminiCatalog } from './catalog-monitor.mjs'
 import { setPriceOverride, listPriceOverrides, syncModelsDev } from './price-catalog.mjs'
 import { buildPricing } from './pricing-view.mjs'
-import { publicKeyView } from './api-keys.mjs'
+import { activePanelKey, publicKeyView } from './api-keys.mjs'
 import { handleSubscriptionPanel } from './panel-subscriptions.mjs'
 import { SubscriptionsRepo } from '../db/repos/subscriptions-repo.mjs'
 import {
@@ -576,7 +576,7 @@ function collectOnboardingFacts(req, ctx) {
     envAdmin: ctx.panelUsers.getByUsername(admin.username),
     proxyCount: (snap.proxies || []).length,
     ...vmStepFacts(visible),
-    activeKeyCount: mine.filter((k) => k.status === 'active').length,
+    activeKeyCount: mine.filter((k) => activePanelKey(k)).length,
     hasFirstRequest: ctx.requestLog.hasSuccessfulRequest({ owner_user_id: ownerUserId }),
   }
 }
@@ -1170,7 +1170,7 @@ export function createPanelHandler(ctx) {
   }
   const sendCachedJson = createSendCachedJson({ json })
   const integrationTokenStore = ctx.integrationTokenStore || new IntegrationTokenStore()
-  const loginProtection = createPanelLoginProtection({ fetchImpl: ctx.turnstileFetch || fetch })
+  const loginProtection = createPanelLoginProtection()
   const isolatedDb = ctx.apiKeyStore?.db || null
   const afoBackendModeStore = ctx.afoBackendModeStore || new AfoBackendModeStore(isolatedDb ? { db: isolatedDb } : {})
   const supplierTagStore = ctx.supplierTagStore || new SupplierTagStore(isolatedDb ? { db: isolatedDb } : {})
@@ -2381,6 +2381,7 @@ export function createPanelHandler(ctx) {
     if (
       pathname === '/api/panel/login' ||
       pathname === '/api/panel/login/totp' ||
+      pathname === '/api/panel/login/challenge' ||
       pathname === '/api/panel/logout' ||
       pathname === '/api/panel/scheduler/explain' ||
       pathname === '/api/panel/api-endpoints/fetch-models' ||
@@ -2891,6 +2892,11 @@ export function createPanelHandler(ctx) {
       res.setHeader('Cache-Control', 'no-store')
       return json(res, 200, loginProtection.publicConfig())
     }
+    if (req.method === 'POST' && p === '/api/panel/login/challenge') {
+      res.setHeader('Cache-Control', 'no-store')
+      const result = await loginProtection.challenge(req, await readBody(req, 4096))
+      return json(res, result.status, result.body)
+    }
     if (req.method === 'POST' && p === '/api/panel/login') {
       res.setHeader('Cache-Control', 'no-store')
       const body = await readBody(req, 4096)
@@ -2903,8 +2909,10 @@ export function createPanelHandler(ctx) {
       const password = body.password || body.pass || body.p || ''
       const authed = verifyPanelLogin(username, password)
       if (!authed) {
+        loginProtection.recordFailure(req, body)
         return json(res, 401, { ok: false, error: { message: '用户名或密码错误', type: 'auth' } })
       }
+      loginProtection.passwordAccepted(req, body)
       let needsCode = false
       try {
         needsCode = isTwoFactorEnabled(authed.username)
@@ -3643,11 +3651,15 @@ export function createPanelHandler(ctx) {
                   inflight: Math.max(Number(key.inflight) || 0, liveInflightByKey.get(key.id) || 0),
                 }))
             }
-            const enrichedKeys = enrichApiKeyViewsWithPools(apiKeyStore.db, mine, rawById)
+            const groups = await apiKeyStore.groups?.listAsync?.() || []
+            const names = new Map(groups.map((g) => [g.id, g.name]))
+            const enrichedKeys = enrichApiKeyViewsWithPools(apiKeyStore.db, mine, rawById).map((k) => ({
+              ...k, group_name: names.get(k.group_id) ?? null,
+            }))
             return {
               ok: true,
               total: enrichedKeys.length,
-              active: enrichedKeys.filter((k) => k.status === 'active').length,
+              active: enrichedKeys.filter((k) => activePanelKey(k)).length,
               keys: enrichedKeys,
             }
           },
@@ -3934,8 +3946,9 @@ export function createPanelHandler(ctx) {
           const effectiveCategory = tierCfg ? tierCfg.category : (body?.category ?? currentRec?.category)
           const isApi = isApiCategory(effectiveCategory)
           const allowsEndpoint = isMixedOrApiCategory(effectiveCategory)
+          const disableOnly = body?.status === 'disabled' && Object.keys(body).length === 1
           if (
-            currentRec &&
+            currentRec && !disableOnly &&
             (input.group_id !== undefined || input.category !== undefined || input.user_id !== undefined)
           )
             new SubscriptionsRepo(apiKeyStore.db).assertKey(
@@ -4107,7 +4120,7 @@ export function createPanelHandler(ctx) {
           if (!rec) return json(res, 404, { ok: false, error: { message: 'api key not found' } })
           return json(res, 200, { ok: true, item: publicKeyView(rec, { reveal: true }) })
         } catch (e) {
-          return json(res, 400, {
+          return json(res, e.status || 400, {
             ok: false,
             error: { message: String(e.message || e), code: e.code || 'rotate_failed' },
           })

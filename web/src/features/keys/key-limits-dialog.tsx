@@ -54,6 +54,7 @@ function withCurrent(opts: number[], current: number): number[] {
 }
 
 function optLabel(kind: 'conc' | 'quota' | 'rpm' | 'days', n: number): string {
+  if (kind === 'days' && n === -1) return '保留原到期时间'
   if (n === 0) {
     if (kind === 'days') return '永久'
     return '不限'
@@ -269,11 +270,13 @@ export function KeyLimitsDialog({
               <select
                 aria-label='订阅方案'
                 className='h-9 w-full rounded-md border bg-background px-3 text-sm'
-                value={draft.group_id || ''}
+                value={draft.group_id ?? (mode === 'edit' && isAdmin ? 1 : '')}
                 onChange={(e) =>
                   setDraft({
                     ...draft,
                     group_id: Number(e.target.value) || undefined,
+                    group_type: 'all',
+                    allowed_vms: [],
                     category: 'oauth',
                     pool_binding_mode: 'legacy_scope',
                     default_pool_id: '',
@@ -282,11 +285,14 @@ export function KeyLimitsDialog({
                   })
                 }
               >
-                <option value=''>
+                <option value={mode === 'edit' && isAdmin ? 1 : ''} disabled={mode === 'edit' && !isAdmin}>
                   {user?.role === 'user'
                     ? '请选择已分配订阅'
                     : '平台 / 原有个人槽位'}
                 </option>
+                {mode === 'edit' && initial?.group_id && !plans.data?.items.some((p) => p.id === initial.group_id) && (initial.group_id !== 1 || !isAdmin) ? (
+                  <option value={initial.group_id}>{initial.group_id === 1 ? '平台 / 个人槽位' : initial.group_name || `当前分组 #${initial.group_id}`}</option>
+                ) : null}
                 {plans.data?.items.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name}
@@ -379,18 +385,17 @@ export function KeyLimitsDialog({
                 onChange={(n) => setDraft((d) => ({ ...d, rpm: n }))}
               />
             </Field>
-            {mode === 'create' ? (
-              <Field label='有效期'>
-                <NumSelect
-                  kind='days'
-                  value={draft.expires_in_days}
-                  options={DAYS}
-                  onChange={(n) =>
-                    setDraft((d) => ({ ...d, expires_in_days: n }))
-                  }
-                />
-              </Field>
-            ) : null}
+            <Field label='有效期'>
+              <NumSelect
+                kind='days'
+                value={mode === 'create' ? draft.expires_in_days : draft.edit_expiry_days ?? -1}
+                options={mode === 'create' ? DAYS : [-1, ...DAYS]}
+                onChange={(n) => setDraft((d) => mode === 'create'
+                  ? { ...d, expires_in_days: n }
+                  : { ...d, edit_expiry_days: n < 0 ? undefined : n }
+                )}
+              />
+            </Field>
           </div>
 
           {/* 管理员：统一分组池绑定（取代废弃的虚拟 group_type='pool'） */}
@@ -966,6 +971,6 @@ function blankDraft(isAdmin = false): KeyLimitsDraft {
 }
 
 function groupOf(value: string | undefined): KeyGroupType {
-  if (value === 'anthropic' || value === 'openai') return value
+  if (value === 'anthropic' || value === 'openai' || value === 'gemini') return value
   return 'all'
 }

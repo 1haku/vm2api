@@ -170,13 +170,13 @@ describe('two-step sign-in', () => {
     await loginRequest({
       username: 'admin',
       password: 'pw',
-      turnstileToken: 'test-verification',
+      captchaToken: 'test-verification',
     })
     expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/panel/login')
     expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
       username: 'admin',
       password: 'pw',
-      'cf-turnstile-response': 'test-verification',
+      captchaToken: 'test-verification',
     })
   })
 

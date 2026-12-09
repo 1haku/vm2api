@@ -126,6 +126,11 @@ describe('API key limit payload', () => {
   })
 
   it('omits create-only fields from edits and rejects invalid quotas', () => {
+    expect(keyLimitsPayload(draft, 'edit')).not.toHaveProperty('expires_at')
+    expect(keyLimitsPayload({ ...draft, edit_expiry_days: 0 }, 'edit').expires_at).toBeNull()
+    const renewed = keyLimitsPayload({ ...draft, edit_expiry_days: 7 }, 'edit')
+    expect(Date.parse(String(renewed.expires_at)) - Date.now()).toBeCloseTo(7 * 86400000, -3)
+    expect(keyLimitsPayload({ ...draft, group_id: 1 }, 'edit').group_id).toBe(1)
     expect(keyLimitsPayload(draft, 'edit')).not.toHaveProperty('name')
     expect(keyLimitsPayload(draft, 'edit')).not.toHaveProperty(
       'expires_in_days'

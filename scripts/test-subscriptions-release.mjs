@@ -392,7 +392,7 @@ const e2e = [
   'vm-test-schedule',
   'slot-credential-clear',
   'subscription-weekly-window',
-  'panel-turnstile',
+  'panel-login-captcha',
   'subscription-reassignment',
   'shared-plan-slots',
   'pool-seat-stream',

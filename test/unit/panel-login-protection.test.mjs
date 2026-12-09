@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { solve } from '../lib/login-captcha-fixture.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -9,115 +10,75 @@ import { PanelUserStore } from '../../src/lib/admin/panel-users.mjs'
 import { beginTwoFactorSetup, confirmTwoFactorSetup } from '../../src/lib/core/panel-2fa.mjs'
 import { attachPanelAuth, revokePanelSession } from '../../src/lib/core/security.mjs'
 import { generateCode } from '../../src/lib/core/totp.mjs'
-import { closeDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
-const env = {
-  TURNSTILE_ENABLED: '1',
-  TURNSTILE_SITE_KEY: 'public-test-key',
-  TURNSTILE_SECRET: 'private-test-secret',
-  TURNSTILE_HOSTNAMES: 'panel.example.com',
-}
+const env = { TURNSTILE_ENABLED: '1' }
 const req = { socket: { remoteAddress: '192.168.1.1' }, headers: {} }
-const body = { username: 'admin', password: 'unused', 'cf-turnstile-response': 'one-use-token' }
-const verified = { success: true, action: 'login', hostname: 'panel.example.com' }
-const reply = (result) => async () => ({ ok: true, json: async () => result })
+const username = 'tester'
+async function proof(gate) {
+  const { body } = await gate.challenge(req, { username, step: 'start' })
+  return gate.challenge(req, { username, step: 'pow', id: body.id, number: solve(body) })
+}
 
-test('public configuration never exposes secret and disabled mode needs no network', async () => {
-  const gate = createPanelLoginProtection({
-    env,
-    fetchImpl: () => {
-      throw new Error('unexpected')
-    },
-  })
-  assert.deepEqual(gate.publicConfig(), {
-    enabled: true,
-    ready: true,
-    sitekey: env.TURNSTILE_SITE_KEY,
-    hostnames: ['panel.example.com'],
-  })
-  const disabled = createPanelLoginProtection({
-    env: {},
-    fetchImpl: () => {
-      throw new Error('unexpected')
-    },
-  })
-  assert.equal(await disabled.check(req, {}), null)
+test('ALTCHA ticket is one-use, bound to account and peer, and expires', async () => {
+  let time = 0
+  const gate = createPanelLoginProtection({ env, now: () => time })
+  assert.deepEqual(gate.publicConfig(), { enabled: true, provider: 'altcha' })
+  const { token } = (await proof(gate)).body
+  const login = { username, captchaToken: token }
+  assert.equal(gate.check(req, { ...login, username: 'other' }).status, 403)
+  assert.equal(gate.check({ socket: { remoteAddress: 'other' } }, login).status, 403)
+  assert.equal(gate.check(req, login), null)
+  assert.equal(gate.check(req, login).status, 403)
+  const expired = (await proof(gate)).body.token
+  time += 300001
+  assert.equal(gate.check(req, { username, captchaToken: expired }).status, 403)
 })
 
-test('tokens required even with spoofed local Host and forwarding headers', async () => {
-  let called = false
-  const gate = createPanelLoginProtection({
-    env,
-    fetchImpl: () => {
-      called = true
-    },
-  })
-  for (const token of [undefined, '', ' ', 4, 'a'.repeat(2049)]) {
-    const r = await gate.check(
-      { ...req, headers: { host: 'localhost', 'x-forwarded-for': '127.0.0.1' } },
-      { ...body, 'cf-turnstile-response': token },
-    )
-    assert.equal(r.status, 403)
-  }
-  assert.equal(called, false)
+test('risk is rechecked at login; interactive challenge accepts only one answer; failures close access', async () => {
+  let offline = false
+  const fixture = 'data:image/png;base64,AAAA'
+  const gate = createPanelLoginProtection({ env, makeImage: async () => {
+    if (offline) throw Error('offline')
+    return { angle: 92, master: fixture, thumb: fixture }
+  } })
+  const basic = (await proof(gate)).body.token
+  for (let n = 0; n < 3; n++) gate.recordFailure(req, { username })
+  assert.equal(gate.check(req, { username, captchaToken: basic }).status, 403)
+  const picture = (await proof(gate)).body
+  assert.equal(picture.angle, undefined)
+  assert.equal(picture.token, undefined)
+  const answer = (id, angle) => gate.challenge(req, { username, step: 'image', id, angle })
+  assert.equal((await answer(picture.id, 40)).status, 403)
+  assert.equal((await answer(picture.id, 92)).status, 403)
+  const fresh = (await proof(gate)).body
+  const ticket = (await answer(fresh.id, 93)).body.token
+  assert.equal(gate.check(req, { username, captchaToken: ticket }), null)
+  offline = true
+  assert.equal((await proof(gate)).status, 503)
 })
 
-test('canonical Siteverify request keeps secret server-side and checks exact result', async () => {
-  const gate = createPanelLoginProtection({
-    env,
-    fetchImpl: async (url, opts) => {
-      assert.equal(url, 'https://challenges.cloudflare.com/turnstile/v0/siteverify')
-      assert.equal(opts.body.get('secret'), env.TURNSTILE_SECRET)
-      assert.equal(opts.body.get('response'), body['cf-turnstile-response'])
-      assert.equal(opts.body.has('remoteip'), false)
-      assert.ok(opts.signal)
-      return { ok: true, json: async () => verified }
-    },
-  })
-  assert.equal(await gate.check(req, body), null)
+test('socket risk applies across accounts, expires, and a successful password clears only its account streak', async () => {
+  let time = 1
+  const gate = createPanelLoginProtection({ env, now: () => time, makeImage: () => { throw Error('step-up') } })
+  for (let i = 0; i < 3; i++) gate.recordFailure(req, { username })
+  gate.passwordAccepted(req, { username })
+  assert.ok((await proof(gate)).body.token)
+  for (let i = 0; i < 12; i++) gate.recordFailure(req, { username: 'account-' + i })
+  assert.equal((await proof(gate)).status, 503)
+  time += 600001
+  assert.ok((await proof(gate)).body.token)
+  const disabled = createPanelLoginProtection({ env: { ...env, PANEL_LOGIN_CAPTCHA_ENABLED: '0' } })
+  assert.deepEqual((await disabled.challenge(req, {})).body, { enabled: false })
+  assert.equal(disabled.check(req, { username }), null)
 })
 
-test('expired/replayed token, wrong action/hostname and truthy non-boolean success fail closed', async () => {
-  for (const result of [
-    null,
-    { success: false, 'error-codes': ['timeout-or-duplicate'] },
-    { ...verified, action: 'signup' },
-    { ...verified, hostname: 'evil.example.com' },
-    { ...verified, hostname: 'panel.example.com.evil.test' },
-    { ...verified, success: 'true' },
-  ]) {
-    const gate = createPanelLoginProtection({ env, fetchImpl: reply(result) })
-    assert.equal((await gate.check(req, body)).status, 403)
-  }
-})
-
-test('timeout, invalid JSON, HTTP failure and missing configuration fail closed', async () => {
-  for (const fetchImpl of [
-    async () => {
-      throw new Error('timeout')
-    },
-    async () => ({ ok: false }),
-    async () => ({
-      ok: true,
-      json: async () => {
-        throw new Error('bad json')
-      },
-    }),
-  ]) {
-    assert.equal((await createPanelLoginProtection({ env, fetchImpl }).check(req, body)).status, 503)
-  }
-  for (const patch of [
-    { TURNSTILE_SECRET: '' },
-    { TURNSTILE_SITE_KEY: '' },
-    { TURNSTILE_HOSTNAMES: '' },
-    { TURNSTILE_HOSTNAMES: 'https://example.com' },
-  ]) {
-    assert.equal(
-      (await createPanelLoginProtection({ env: { ...env, ...patch }, fetchImpl: reply(verified) }).check(req, body))
-        .status,
-      503,
-    )
-  }
+test('incorrect PoW consumes the attempt even if the client supplies its own parameters', async () => {
+  const gate = createPanelLoginProtection({ env })
+  const puzzle = (await gate.challenge(req, { username, step: 'start' })).body
+  const bad = { ...puzzle, username, step: 'pow', number: -1, maxnumber: 1, salt: '' }
+  assert.equal((await gate.challenge(req, bad)).status, 403)
+  assert.equal((await gate.challenge(req, { ...bad, number: solve(puzzle) })).status, 403)
 })
 
 test('account and socket limits cannot be bypassed by forwarding headers or case; windows expire', async () => {
@@ -135,58 +96,7 @@ test('account and socket limits cannot be bypassed by forwarding headers or case
   assert.equal((await gate.check(req, { username: 'another' })).status, 429)
 })
 
-test('login route gates password authentication, creates no session on rejection and rejects replay', async () => {
-  const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]))
-  const oldAdmin = process.env.KIN_ADMIN_PASSWORD
-  Object.assign(process.env, env)
-  process.env.KIN_ADMIN_PASSWORD = ''
-  let response,
-    calls = 0,
-    input = { ...body }
-  const headers = {}
-  const res = {
-    setHeader: (k, v) => {
-      headers[k] = v
-    },
-  }
-  const handler = createPanelHandler({
-    cfg: { paths: { project: process.cwd() } },
-    readBody: async () => input,
-    json: (_r, status, payload) => {
-      response = { status, payload }
-    },
-    turnstileFetch: async () => ({
-      ok: true,
-      json: async () => (++calls === 1 ? verified : { success: false, 'error-codes': ['timeout-or-duplicate'] }),
-    }),
-  })
-  const request = { ...req, method: 'POST' }
-  try {
-    input = { username: 'nobody', password: 'wrong' }
-    await handler(request, res, new URL('http://localhost/api/panel/login'))
-    assert.equal(response.status, 403)
-    assert.equal(calls, 0)
-    input = { ...body }
-    await handler(request, res, new URL('http://localhost/api/panel/login'))
-    assert.equal(response.status, 401) // Verification passed; existing password check ran.
-    await handler(request, res, new URL('http://localhost/api/panel/login'))
-    assert.equal(response.status, 403)
-    assert.equal(headers['Set-Cookie'], undefined)
-    assert.equal(headers['Cache-Control'], 'no-store')
-    await handler({ ...req, method: 'GET' }, res, new URL('http://localhost/api/panel/login-config'))
-    assert.equal(response.status, 200)
-    assert.equal(JSON.stringify(response.payload).includes(env.TURNSTILE_SECRET), false)
-  } finally {
-    for (const [k, v] of Object.entries(saved)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-    if (oldAdmin === undefined) delete process.env.KIN_ADMIN_PASSWORD
-    else process.env.KIN_ADMIN_PASSWORD = oldAdmin
-  }
-})
-
-test('Turnstile gates the password step before a second factor can grant a session', async (t) => {
+test('ALTCHA gates the password step before a second factor can grant a session', async (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-login-mfa-'))
   const prevEnv = new Map(
     Object.keys({ ...env, KIN_DATA_DIR: '', VM2API_DB_SECRET: '' }).map((key) => [key, process.env[key]]),
@@ -194,14 +104,15 @@ test('Turnstile gates the password step before a second factor can grant a sessi
   Object.assign(process.env, env, { KIN_DATA_DIR: dataDir })
   t.after(() => {
     attachPanelAuth()
-    closeDatabase()
     for (const [key, value] of prevEnv) {
       if (value === undefined) delete process.env[key]
       else process.env[key] = value
     }
     fs.rmSync(dataDir, { recursive: true, force: true })
   })
-  const db = openDatabase({ dataDir })
+  const database = await openTestDatabase({ global: true })
+  t.after(() => database.close())
+  const { db } = database
   const panelUsers = new PanelUserStore({ db })
   const username = 'turnstile-mfa-test'
   const password = 'fixture password only'
@@ -216,17 +127,12 @@ test('Turnstile gates the password step before a second factor can grant a sessi
   let input
   const headers = {}
   const res = { setHeader: (key, value) => (headers[key] = value) }
-  let verificationCalls = 0
   const handler = createPanelHandler({
     cfg: { paths: { project: process.cwd() } },
     panelUsers,
     readBody: async () => input,
     json: (_res, status, payload) => {
       response = { status, ...payload }
-    },
-    turnstileFetch: async () => {
-      verificationCalls++
-      return reply(verified)()
     },
   })
   const post = async (route, payload) => {
@@ -238,17 +144,17 @@ test('Turnstile gates the password step before a second factor can grant a sessi
 
   const denied = await post('', { username, password, code: recovery_codes[0] })
   assert.equal(denied.status, 403)
-  assert.equal(denied.error.code, 'turnstile_required')
+  assert.equal(denied.error.code, 'captcha_required')
   assert.equal(denied.challenge, undefined)
   assert.equal(headers['Set-Cookie'], undefined)
-  assert.equal(verificationCalls, 0)
 
-  const challenge = await post('', { username, password, 'cf-turnstile-response': 'fixture-token' })
+  const puzzle = await post('/challenge', { username, step: 'start' })
+  const proof = await post('/challenge', { username, step: 'pow', id: puzzle.id, number: solve(puzzle) })
+  const challenge = await post('', { username, password, captchaToken: proof.token })
   assert.equal(challenge.status, 401)
   assert.equal(challenge.totp_required, true)
   assert.equal(typeof challenge.challenge, 'string')
   assert.equal(headers['Set-Cookie'], undefined)
-  assert.equal(verificationCalls, 1)
 
   const loggedIn = await post('/totp', { challenge: challenge.challenge, code: recovery_codes[0] })
   assert.equal(loggedIn.status, 200)
@@ -256,7 +162,6 @@ test('Turnstile gates the password step before a second factor can grant a sessi
   assert.equal(loggedIn.role, 'user')
   assert.match(headers['Set-Cookie'], /^kin_panel_token=/)
   assert.equal(headers['Cache-Control'], 'no-store')
-  assert.equal(verificationCalls, 1)
   revokePanelSession(loggedIn.token)
 
   const replay = await post('/totp', { challenge: challenge.challenge, code: recovery_codes[0] })

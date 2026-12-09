@@ -1,91 +1,133 @@
-import crypto from 'node:crypto'
-import { isIP } from 'node:net'
+import { createHash, createHmac, randomBytes, randomInt } from 'node:crypto'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 
-const SITEVERIFY = 'https://challenges.cloudflare.com/turnstile/v0/siteverify'
+const execute = promisify(execFile)
+const hash = (text) => createHash('sha256').update(text).digest('hex')
+const id = () => randomBytes(24).toString('hex')
+const ok = (body) => ({ status: 200, body })
 const failure = (status, code, message) => ({ status, body: { ok: false, error: { type: 'auth', code, message } } })
+const limited = () => failure(429, 'login_rate_limited', '验证尝试过于频繁，请稍后重试')
+const invalid = () => failure(403, 'captcha_required', '验证不正确、已使用或已过期，请重新验证')
+const lifetime = 5 * 60_000
+const riskWindow = 10 * 60_000
 
-// No forwarding headers are trusted here: the tunnel and LAN share this listener.
-// Account limits remain separate even when clients share a proxy's socket address.
-export function createPanelLoginProtection({ env = process.env, fetchImpl = fetch, now = Date.now } = {}) {
-  const enabled = env.TURNSTILE_ENABLED === '1' || env.TURNSTILE_ENABLED === 'true'
-  const sitekey = String(env.TURNSTILE_SITE_KEY || '').trim()
-  const secret = String(env.TURNSTILE_SECRET || '').trim()
-  const hostnames = [
-    ...new Set(
-      String(env.TURNSTILE_HOSTNAMES || '')
-        .split(',')
-        .map((s) => s.trim().toLowerCase())
-        .filter(Boolean),
-    ),
-  ]
-  const ready =
-    !enabled ||
-    !!(
-      sitekey &&
-      secret &&
-      hostnames.length &&
-      hostnames.every((h) => !isIP(h) && /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]+$/.test(h))
-    )
-  const buckets = new Map()
-  let lastSweep = 0
-  function take(key, limit, windowMs) {
+async function generateImage() {
+  const { stdout } = await execute('/usr/local/bin/vm2api-login-captcha', [], {
+    timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 512 * 1024, env: {},
+  })
+  return JSON.parse(stdout)
+}
+
+export function createPanelLoginProtection({ env = process.env, now = Date.now, makeImage = generateImage } = {}) {
+  const enabled = ['1', 'true'].includes(env.PANEL_LOGIN_CAPTCHA_ENABLED ?? env.TURNSTILE_ENABLED)
+  const secret = randomBytes(32)
+  const counters = new Map()
+  const pending = new Map()
+  let sweepAt = 0
+  let generating = 0
+
+  function sweep() {
     const time = now()
-    if (time - lastSweep >= 60_000) {
-      for (const [k, b] of buckets) if (b.until <= time) buckets.delete(k)
-      lastSweep = time
+    if (time < sweepAt) return
+    sweepAt = time + 30_000
+    for (const map of [counters, pending]) {
+      for (const [key, value] of map) if (value.until <= time) map.delete(key)
     }
-    let b = buckets.get(key)
-    if (!b || b.until <= time) {
-      if (!b && buckets.size >= 10_000) return false
-      b = { count: 0, until: time + windowMs }
-      buckets.set(key, b)
+  }
+  function count(key, windowMs) {
+    const old = counters.get(key)
+    if (old && old.until > now()) return ++old.count
+    if (!old && counters.size >= 10_000) return Infinity
+    counters.set(key, { until: now() + windowMs, count: 1 })
+    return 1
+  }
+  function keys(req, body) {
+    const account = hash(String(body.username || body.user || body.u || '').trim().toLowerCase())
+    // This listener is shared with the LAN. Forwarded headers are not trusted.
+    const peer = req.socket?.remoteAddress || 'unknown'
+    return { account, peer, binding: account + ':' + peer }
+  }
+  function risky({ account, peer }) {
+    const high = (key, limit) => {
+      const row = counters.get(key)
+      return row && row.until > now() && row.count >= limit
     }
-    return ++b.count <= limit
+    return high('fail-account:' + account, 3) || high('fail-peer:' + peer, 15)
+  }
+  function save(stage, binding, data = {}) {
+    const key = id()
+    pending.set(key, { stage, binding, until: now() + lifetime, ...data })
+    return key
+  }
+  function consume(key, stage, binding) {
+    const row = pending.get(key)
+    if (!row || row.stage !== stage || row.binding !== binding) return null
+    pending.delete(key)
+    return row.until > now() ? row : null
   }
   return {
-    publicConfig() {
-      return { enabled, ready, sitekey: enabled && ready ? sitekey : '', hostnames: enabled && ready ? hostnames : [] }
+    publicConfig: () => ({ enabled, provider: 'altcha' }),
+    passwordAccepted(req, body) {
+      if (enabled) counters.delete('fail-account:' + keys(req, body).account)
     },
-    async check(req, body) {
-      const account = crypto
-        .createHash('sha256')
-        .update(
-          String(body.username || body.user || body.u || '')
-            .trim()
-            .toLowerCase(),
-        )
-        .digest('hex')
-      if (
-        !take('global', 300, 60_000) ||
-        !take('ip:' + (req.socket?.remoteAddress || 'unknown'), 60, 60_000) ||
-        !take('account:' + account, 10, 600_000)
-      ) {
-        return failure(429, 'login_rate_limited', '登录尝试过于频繁，请稍后重试')
+    recordFailure(req, body) {
+      if (!enabled) return
+      const { account, peer } = keys(req, body)
+      count('fail-account:' + account, riskWindow)
+      count('fail-peer:' + peer, riskWindow)
+    },
+    async challenge(req, body) {
+      sweep()
+      if (!enabled) return ok({ enabled: false })
+      if (!body || typeof body.username !== 'string' || !body.username.trim() || body.username.length > 256) {
+        return failure(400, 'invalid_username', '请先输入用户名')
       }
+      const identity = keys(req, body)
+      const { binding, peer, account } = identity
+      if (count('challenge-global', 60_000) > 900 || count('challenge-peer:' + peer, 60_000) > 180 || pending.size >= 5000) return limited()
+      if (body.step === 'start') {
+        const maxnumber = 80_000
+        const salt = id()
+        const challenge = hash(salt + randomInt(maxnumber + 1))
+        const signature = createHmac('sha256', secret).update(challenge).digest('hex')
+        return ok({ id: save('pow', binding, { salt, challenge, maxnumber }), algorithm: 'SHA-256', salt, challenge, signature, maxnumber })
+      }
+      if (body.step === 'pow') {
+        const row = consume(body.id, 'pow', binding)
+        if (!row || !Number.isInteger(body.number) || body.number < 0 || body.number > row.maxnumber ||
+            hash(row.salt + body.number) !== row.challenge) return invalid()
+        if (!risky(identity)) return ok({ token: save('login', binding) })
+        if (generating >= 2 || count('image:' + account, riskWindow) > 8) return limited()
+        generating++
+        try {
+          const { angle, master, thumb } = await makeImage()
+          if (!Number.isInteger(angle) || angle < 0 || angle > 360 ||
+              ![master, thumb].every(s => typeof s === 'string' && /^data:image\/png;base64,[A-Za-z0-9+/]+=*$/.test(s))) throw Error()
+          return ok({ id: save('image', binding, { angle }), master, thumb })
+        } catch {
+          return failure(503, 'captcha_unavailable', '图形验证暂不可用，请稍后重试')
+        } finally {
+          generating--
+        }
+      }
+      if (body.step === 'image') {
+        const row = consume(body.id, 'image', binding)
+        if (!row || !Number.isInteger(body.angle) || body.angle < 0 || body.angle > 360) return invalid()
+        const difference = Math.abs(body.angle - row.angle)
+        if (Math.min(difference, 360 - difference) > 4) return invalid()
+        return ok({ token: save('login', binding, { steppedUp: true }) })
+      }
+      return invalid()
+    },
+    check(req, body) {
+      sweep()
+      const identity = keys(req, body)
+      if (count('login-global', 60_000) > 300 || count('login-peer:' + identity.peer, 60_000) > 60 ||
+          count('login-account:' + identity.account, riskWindow) > 10) return limited()
       if (!enabled) return null
-      if (!ready) return failure(503, 'turnstile_unavailable', '登录验证暂不可用，请联系管理员')
-      const token = body['cf-turnstile-response']
-      if (typeof token !== 'string' || !token.trim() || token.length > 2048) {
-        return failure(403, 'turnstile_required', '请先完成人机验证')
-      }
-      let result
-      try {
-        const response = await fetchImpl(SITEVERIFY, {
-          method: 'POST',
-          headers: { 'content-type': 'application/x-www-form-urlencoded' },
-          signal: AbortSignal.timeout(8000),
-          // remoteip is optional. Do not submit an untrusted forwarded IP or the tunnel IP.
-          body: new URLSearchParams({ secret, response: token }),
-        })
-        if (!response.ok) throw new Error('verification unavailable')
-        result = await response.json()
-      } catch {
-        return failure(503, 'turnstile_unavailable', '验证服务暂不可用，请稍后重试')
-      }
-      if (result?.success !== true || result.action !== 'login' || !hostnames.includes(result.hostname)) {
-        return failure(403, 'turnstile_failed', '人机验证失败或已过期，请重新验证')
-      }
-      return null
+      const ticket = consume(body.captchaToken, 'login', identity.binding)
+      return ticket && (ticket.steppedUp || !risky(identity)) ? null : invalid()
     },
   }
 }
