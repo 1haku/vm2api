@@ -34,7 +34,7 @@ test('seat route scopes all snapshots to owned slots and denies client API keys'
   const seats = Object.fromEntries(
     ['alice-slot', 'bob-slot', 'shared-slot'].map((id) => [id, { seats_used: 1, holds: 2, queue_depth: 3 }]),
   )
-  scheduler.seatSnapshot = () => ({ seats, global_queue_depth: 7, queue_max: 50 })
+  scheduler.seatSnapshot = () => ({ seats, global_queue_depth: 7, claude_queue_depth: 3, queue_max: 50 })
   const handler = createPanelHandler({
     cfg: { paths: { project: root } },
     poolScheduler: scheduler,
@@ -61,9 +61,11 @@ test('seat route scopes all snapshots to owned slots and denies client API keys'
       await handler(req, res, new URL('http://localhost/api/panel/pool/stream'))
       assert.equal(res.statusCode, expected ? 200 : 403)
       if (expected) {
+        if (!res.frames.length) await once(res, 'frame', { signal: AbortSignal.timeout(2000) })
         assert.deepEqual(Object.keys(res.frames[0].seats), expected)
         assert.equal(res.frames[0].global_queue_depth, identity.panelRole === 'user' ? 0 : 7)
         assert.equal(res.frames[0].queue_max, identity.panelRole === 'user' ? 0 : 50)
+        assert.equal(res.frames[0].claude_queue_depth, identity.panelRole === 'user' ? undefined : 3)
       } else assert.deepEqual(res.frames, [])
     } finally {
       req.emit('close')
@@ -87,6 +89,7 @@ test('stream refreshes visibility on updates and frees scheduler listeners on di
       visibleVmIds: () => visible,
       throttleMs: 1,
     })
+    if (!res.frames.length) await once(res, 'frame', { signal: AbortSignal.timeout(2000) })
     assert.deepEqual(Object.keys(res.frames[0].seats), ['mine'])
     visible = new Set()
     const next = once(res, 'frame', { signal: AbortSignal.timeout(2000) })
@@ -119,6 +122,15 @@ test('proxy frames and inflight counts stay scoped and proxy listeners are relea
     }
     return true
   }
+  async function waitForFrame(type, start = 0) {
+    const signal = AbortSignal.timeout(2000)
+    let frame = frames.slice(start).find((item) => item.type === type)
+    while (!frame) {
+      await once(res, 'frame', { signal })
+      frame = frames.slice(start).find((item) => item.type === type)
+    }
+    return frame.data
+  }
   try {
     servePoolSeatStream({
       req,
@@ -129,15 +141,15 @@ test('proxy frames and inflight counts stay scoped and proxy listeners are relea
       writeSSEHeaders() {},
       throttleMs: 1,
     })
-    assert.deepEqual(frames[0].data.seats, { mine: { inflight: 1 } })
-    assert.equal(frames[0].data.global_queue_depth, 0)
-    assert.equal(frames[0].data.queue_max, 0)
-    assert.deepEqual(frames[1].data.proxies, { mine: { status: 'alive' } })
+    const seats = await waitForFrame('event: seats')
+    assert.deepEqual(seats.seats, { mine: { inflight: 1 } })
+    assert.equal(seats.global_queue_depth, 0)
+    assert.equal(seats.queue_max, 0)
+    assert.deepEqual((await waitForFrame('event: proxy')).proxies, { mine: { status: 'alive' } })
     visible = new Set()
-    const next = once(res, 'frame', { signal: AbortSignal.timeout(2000) })
+    const next = waitForFrame('event: proxy', frames.length)
     proxyPool.emit('change')
-    await next
-    assert.deepEqual(frames.at(-1).data.proxies, {})
+    assert.deepEqual((await next).proxies, {})
   } finally {
     req.emit('close')
   }
