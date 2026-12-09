@@ -25,6 +25,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { keyAllowsModel, parseKeyAllowedModels } from '../admin/key-models.mjs'
 import {
+  applyVmPool,
   keyAllowsEndpoint,
   keyAllowsGeminiEnv,
   keyAllowsVm,
@@ -227,6 +228,9 @@ async function saveResetWatermarksPgAsync(executor, incoming, now = Date.now()) 
 export const DEFAULT_TELEMETRY_INTERVAL_MS = 2_000
 export const DEFAULT_TELEMETRY_FULL_HEARTBEAT_MS = 45_000
 export const DEFAULT_AUTO_TIER_CHECK_INTERVAL_MS = 30_000
+// syncConfig 失败（超时等）后的自愈重试间隔：10s 起翻倍，封顶 60s，避免调度器持续不可用时每个遥测 tick 都整包重建快照。
+const CONFIG_SYNC_RETRY_MIN_MS = 10_000
+const CONFIG_SYNC_RETRY_MAX_MS = 60_000
 const PERMANENT_PENALTY_THRESHOLD_MS = 8e15
 const DEFAULT_AUX_CACHE_TTL_MS = 10_000
 const DEFAULT_GEMINI_ENVS_TTL_MS = 5_000
@@ -1274,8 +1278,11 @@ export function buildApiKeyScope({
       if (id) allowedPoolSet.add(String(id))
     }
   }
+  const legacyVmPoolId = isMaster ? null : keyTierPolicyFromRecord(apiKeyRecord)?.vm_pool_id || null
   const explicitDefault =
-    poolAccess?.originPool?.id || (isMaster ? null : String(apiKeyRecord?.default_pool_id || '').trim() || null) || null
+    poolAccess?.originPool?.id ||
+    (isMaster ? null : String(apiKeyRecord?.default_pool_id || '').trim() || legacyVmPoolId) ||
+    null
   const default_pool_id = explicitDefault || (originPoolId ? String(originPoolId) : null)
 
   if (pool_binding_mode === 'strict_pool') {
@@ -1872,6 +1879,10 @@ export class SchedulerRuntime {
   #dailySessionLeases = new Map()
   #lastAutoTierSignature = ''
   #lastAutoTierCheckedAt = 0
+  #lastGeminiMembersById = null
+  #configSyncDirty = false
+  #configSyncRetryAt = 0
+  #configSyncRetryDelayMs = 0
   #stickyCleanupHooks = new Set()
   #resetSlotKernel = null
 
@@ -2654,11 +2665,44 @@ export class SchedulerRuntime {
     try {
       const list = gSched.listEnvironments?.() || gSched.snapshot?.()?.accounts || []
       const result = Array.isArray(list) ? list : []
-      if (cacheable) this.#geminiEnvsCache = { value: result, loadedAt: now }
+      // Never cache an empty list: when vm2api-gemini boots or recovers after startup/standby,
+      // newly discovered environments must become visible to ConfigSnapshot immediately.
+      if (cacheable && result.length > 0) {
+        this.#geminiEnvsCache = { value: result, loadedAt: now }
+      } else if (result.length === 0) {
+        this.#geminiEnvsCache = null
+      }
       return result
     } catch {
       return []
     }
+  }
+
+  #collectGeminiMembersById(envs = null) {
+    const list = Array.isArray(envs) ? envs : this.#loadGeminiEnvs({ forceRefresh: false })
+    const map = new Map()
+    for (const env of list) {
+      const nodeId = String(env?.id || env?.name || '').trim()
+      if (!nodeId) continue
+      const enabled = env?.enabled !== false && env?.disabled !== true && env?.auth_state !== 'disabled'
+      map.set(nodeId, enabled)
+    }
+    return map
+  }
+
+  #needsGeminiMembersConfigSync(envs) {
+    const prev = this.#lastGeminiMembersById
+    if (!prev) return false
+    const cur = this.#collectGeminiMembersById(envs)
+    if (cur.size !== prev.size) return true
+    for (const [nodeId, enabled] of cur) {
+      if (!prev.has(nodeId)) return true
+      // Telemetry alone cannot re-enable a member marked `enabled: false` in ConfigSnapshot.
+      // Leaving `true -> false` to telemetry preserves `not_schedulable/disabled` affinity notes
+      // without unnecessary config_version bumps.
+      if (enabled && prev.get(nodeId) === false) return true
+    }
+    return false
   }
 
   #loadGeminiOwnerMap({ forceRefresh = false, now = Date.now() } = {}) {
@@ -3332,7 +3376,12 @@ export class SchedulerRuntime {
     const virtualQueueMax = clampInt(poolRouting.queue_max, 1, 999, 50)
     const stickyRouting = routing.sticky && typeof routing.sticky === 'object' ? routing.sticky : {}
     const virtualSessionStickyEnabled = stickyRouting.enabled !== false
-    const virtualSessionStickyTtl = clampInt(stickyRouting.ttl_seconds, 60, 604_800, 86_400)
+    const virtualSessionStickyTtl = clampInt(
+      stickyRouting.session_ttl_seconds ?? stickyRouting.ttl_seconds,
+      60,
+      604_800,
+      86_400,
+    )
     const virtualMachineStickyEnabled =
       stickyRouting.machine_enabled !== undefined ? Boolean(stickyRouting.machine_enabled) : virtualSessionStickyEnabled
     const virtualMachineStickyTtl = clampInt(
@@ -3465,6 +3514,7 @@ export class SchedulerRuntime {
     }
     this.#lastAutoTierSignature = `${resetPriority ? '1' : '0'}|${autoTierParts.join(',')}`
     this.#lastAutoTierCheckedAt = Date.now()
+    this.#lastGeminiMembersById = this.#collectGeminiMembersById(geminiEnvs)
     this.#lastSnapshot = snapshot
     this.#poolsById = poolsById
     this.#nodesByKey = nodesByKey
@@ -4128,6 +4178,9 @@ export class SchedulerRuntime {
           const committed = Number.isFinite(ackVersion) && ackVersion > 0 ? ackVersion : nextVersion
           this.#configVersion = Math.max(this.#configVersion, committed)
           driftRetries = 0
+          this.#configSyncDirty = false
+          this.#configSyncRetryAt = 0
+          this.#configSyncRetryDelayMs = 0
           this.#lastPushedTelemetryByKey.clear()
           this.#lastFullTelemetryPushAt = 0
         }
@@ -4141,6 +4194,13 @@ export class SchedulerRuntime {
     let promise
     promise = run()
       .catch((err) => {
+        // buildConfigSnapshot 已提前更新 #lastSnapshot / 成员 / auto-tier 签名，各漂移检测会误以为已同步；
+        // 这里记下“未提交”，由遥测 tick 退避重试（#3573）。
+        this.#configSyncDirty = true
+        this.#configSyncRetryDelayMs = this.#configSyncRetryDelayMs
+          ? Math.min(CONFIG_SYNC_RETRY_MAX_MS, this.#configSyncRetryDelayMs * 2)
+          : CONFIG_SYNC_RETRY_MIN_MS
+        this.#configSyncRetryAt = Date.now() + this.#configSyncRetryDelayMs
         this.#onError?.(err, { phase: 'sync_config', reason })
         throw err
       })
@@ -4276,6 +4336,9 @@ export class SchedulerRuntime {
         ;[snapshot] = await Promise.all(tasks)
       }
       batch = this.buildTelemetryBatch({ now, snapshot })
+      if (this.#configSyncDirty && !this.isStandby && !this.#syncInFlight && now >= this.#configSyncRetryAt) {
+        await this.syncConfigNow('config_sync_retry').catch(() => {})
+      }
       // Auto-resync ConfigSnapshot when 7d reset / day boundary shifts any auto_weight_tier
       // or when dailySessionGate config was hot-reloaded.
       if (this.#lastSnapshot && !this.#syncInFlight) {
@@ -4287,6 +4350,10 @@ export class SchedulerRuntime {
             JSON.stringify(normalizeDailySessionGate(prevDailyGate || {}))
         if (dailyGateChanged) {
           await this.syncConfigNow('daily_session_gate_changed').catch(() => {})
+        } else if (this.#needsGeminiMembersConfigSync(this.#loadGeminiEnvs({ now }))) {
+          // Reconcile __virtual_gemini__ membership when gemini_env nodes are added/removed
+          // or re-enabled (e.g., vm2api-gemini starts/recovers after standby activation).
+          await this.syncConfigNow('gemini_env_membership_changed').catch(() => {})
         } else if (
           this.#lastAutoTierSignature &&
           (!diff ||
@@ -4391,6 +4458,51 @@ export class SchedulerRuntime {
    * Gemini 3P rules, and legacy key pins are strictly enforced by Rust Stage 0
    * while preserving Stage 4 fallback-pool visibility.
    */
+  #legacyKeyPolicy(apiKeyRecord, fallbackPoolIds = null) {
+    const policy = keyTierPolicyFromRecord(apiKeyRecord)
+    if (!policy?.vm_pool_id) return policy
+    return applyVmPool(policy, (id) => {
+      const pool = this.#poolsById.get(String(id || ''))
+      if (!pool) return null
+      const vmIds = (pool.members || [])
+        .filter((m) => m.enabled !== false && (m.node_type === 'claude_vm' || m.node_type === 'codex_vm'))
+        .map((m) => m.node_id)
+      if (pool.enabled === false || vmIds.length === 0) {
+        return {
+          id: pool.id,
+          enabled: pool.enabled !== false,
+          vm_ids: vmIds,
+        }
+      }
+      if (
+        Array.isArray(fallbackPoolIds) &&
+        fallbackPoolIds.length > 0 &&
+        apiKeyRecord?.pool_binding_mode !== 'strict_pool'
+      ) {
+        const merged = new Set(vmIds)
+        for (const fbId of fallbackPoolIds) {
+          const fbPool = this.#poolsById.get(String(fbId || ''))
+          if (!fbPool || fbPool.enabled === false) continue
+          for (const m of fbPool.members || []) {
+            if (m.enabled !== false && (m.node_type === 'claude_vm' || m.node_type === 'codex_vm') && m.node_id) {
+              merged.add(m.node_id)
+            }
+          }
+        }
+        return {
+          id: pool.id,
+          enabled: true,
+          vm_ids: [...merged],
+        }
+      }
+      return {
+        id: pool.id,
+        enabled: true,
+        vm_ids: vmIds,
+      }
+    })
+  }
+
   #computeAllowedNodeKeys({
     model,
     requestedEffort,
@@ -4406,13 +4518,14 @@ export class SchedulerRuntime {
     snapshot = null,
     quotaRequest = null,
     requestRisk = null,
+    fallbackPoolIds = null,
   }) {
     const isMaster = apiKeyKind === 'master' || !apiKeyRecord
     const explicitSet = Array.isArray(explicitAllowedNodeKeys)
       ? new Set(explicitAllowedNodeKeys.map((k) => String(k || '').trim()).filter(Boolean))
       : null
     const typeFilter = Array.isArray(nodeTypes) && nodeTypes.length > 0 ? new Set(nodeTypes) : null
-    const legacyPolicy = !isMaster && apiKeyRecord ? keyTierPolicyFromRecord(apiKeyRecord) : null
+    const legacyPolicy = !isMaster && apiKeyRecord ? this.#legacyKeyPolicy(apiKeyRecord, fallbackPoolIds) : null
     const allowUnprefixedGemini3p =
       Boolean(poolAccess?.allowUnprefixedGemini3p) ||
       Boolean(pinned && (!typeFilter || typeFilter.has('gemini_env'))) ||
@@ -4578,8 +4691,18 @@ export class SchedulerRuntime {
     const ownerScope =
       params.ownerScope || params.owner_scope || ownerScopeFromApiKey(apiKeyRecord, { apiKeyKind })
 
+    const isMasterKey = apiKeyKind === 'master' || (!apiKeyRecord && !poolAccess)
+    const keyDefaultPoolId = !isMasterKey ? String(apiKeyRecord?.default_pool_id || '').trim() || null : null
+    const legacyVmPoolId =
+      !isMasterKey && apiKeyRecord ? keyTierPolicyFromRecord(apiKeyRecord)?.vm_pool_id || null : null
     let originPoolId = String(
-      params.originPoolId ?? params.origin_pool_id ?? poolAccess?.originPool?.id ?? poolAccess?.effectivePool?.id ?? '',
+      params.originPoolId ??
+        params.origin_pool_id ??
+        poolAccess?.originPool?.id ??
+        poolAccess?.effectivePool?.id ??
+        keyDefaultPoolId ??
+        legacyVmPoolId ??
+        '',
     ).trim()
 
     if (!originPoolId) {
@@ -4612,6 +4735,7 @@ export class SchedulerRuntime {
         pinned: Boolean(pinNodeKey),
         gate,
         snapshot,
+        fallbackPoolIds: fallbackChain,
       })
       api_key_scope = buildApiKeyScope({
         apiKeyRecord,

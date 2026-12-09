@@ -3,6 +3,7 @@
  * envelopes are unchanged; slot start/reload go through startSlotReady.
  */
 import { setSlotDesktopEnabled, slotDesktopStatus } from '../vm/slot-desktop.mjs'
+import { formatNodeKey } from '../scheduler/scheduler-runtime.mjs'
 import { validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
 import {
   previewAnthropicBrandSanitizer,
@@ -530,12 +531,16 @@ import {
   normalizeRange,
 } from '../db/repos/statistics-repo.mjs'
 
+const MISSING_TENANT_SENTINEL = '__missing_tenant_id__'
+
+function tenantOwnerIdOrSentinel(req) {
+  const uid = String(req.panelUserId || '').trim()
+  return uid || MISSING_TENANT_SENTINEL
+}
+
 /** Tenants always see their own rows; missing tenant ID fails closed instead of widening to admin scope. */
 function logsOwner(req, u) {
-  if (panelIdentity(req).role === 'user') {
-    const uid = String(req.panelUserId || '').trim()
-    return uid || '__missing_tenant_id__'
-  }
+  if (panelIdentity(req).role === 'user') return tenantOwnerIdOrSentinel(req)
   return u.searchParams.get('user_id') || null
 }
 
@@ -554,7 +559,7 @@ function clusterNodesOf(ctx) {
 
 function collectOnboardingFacts(req, ctx) {
   const ident = panelIdentity(req)
-  const ownerUserId = ident.role === 'user' ? req.panelUserId || '__missing_owner__' : null
+  const ownerUserId = ident.role === 'user' ? tenantOwnerIdOrSentinel(req) : null
   const vms = listVms(ctx.cfg.paths.project, ctx.routingConfig)
   const snap = ctx.proxyPool.panelSnapshot({
     role: ident.role,
@@ -564,7 +569,7 @@ function collectOnboardingFacts(req, ctx) {
   })
   const visible = filterVmsForPanel(vms, { role: ident.role, userId: ownerUserId })
   const keys = ctx.apiKeyStore.snapshot().keys || []
-  const mine = ident.role === 'user' ? keys.filter((k) => normalizeOwnerId(k.user_id) === ownerUserId) : keys
+  const mine = ident.role === 'user' ? keys.filter((k) => panelOwnsKey(req, k)) : keys
   const admin = getPanelAdmin()
   return {
     envPassword: admin.password,
@@ -1332,9 +1337,16 @@ export function createPanelHandler(ctx) {
   // Keep the last result per VM so slow SSH cutovers outlive an HTTP request.
   const kernelSwitchJobs = new Map()
   const kernelSwitchWatchdog = {
-    hold: (id) => ctx.kernelWatchdog?.hold?.(id),
-    release(id) {
-      if (!hasKernelInstallSafetyHold(cfg.paths.project, id, ctx.kernelWatchdog)) ctx.kernelWatchdog?.release?.(id)
+    ownerKeyedHolds: ctx.kernelWatchdog?.ownerKeyedHolds === true,
+    isHeld: (id) => ctx.kernelWatchdog?.isHeld?.(id) === true,
+    hold: (id, owner) => ctx.kernelWatchdog?.hold?.(id, owner),
+    release(id, owner) {
+      if (
+        ctx.kernelWatchdog?.ownerKeyedHolds === true ||
+        !hasKernelInstallSafetyHold(cfg.paths.project, id, ctx.kernelWatchdog)
+      ) {
+        ctx.kernelWatchdog?.release?.(id, owner)
+      }
     },
   }
   const applyVmRpm = (...args) => ctx.applyVmRpm(...args)
@@ -1567,18 +1579,22 @@ export function createPanelHandler(ctx) {
     let vmIds = body?.vm_ids
     if (body?.scope === 'all' && ident.role === 'user') {
       const ownerId = normalizeOwnerId(req.panelUserId)
-      vmIds = listVms(cfg.paths.project)
-        .filter((vm) => vmOwnerId(vm) === ownerId)
-        .map((vm) => vm.id)
+      vmIds = ownerId
+        ? listVms(cfg.paths.project)
+            .filter((vm) => vmOwnerId(vm) === ownerId)
+            .map((vm) => vm.id)
+        : []
       body = { ...body, scope: 'ids', vm_ids: vmIds }
     } else if (body?.scope === 'ids' && ident.role === 'user') {
       const ownerId = normalizeOwnerId(req.panelUserId)
-      vmIds = (Array.isArray(body.vm_ids) ? body.vm_ids : [])
-        .map((id) => String(id || '').trim())
-        .filter((id) => {
-          const vm = getVm(cfg.paths.project, id)
-          return vm && vmOwnerId(vm) === ownerId
-        })
+      vmIds = ownerId
+        ? (Array.isArray(body.vm_ids) ? body.vm_ids : [])
+            .map((id) => String(id || '').trim())
+            .filter((id) => {
+              const vm = getVm(cfg.paths.project, id)
+              return vm && vmOwnerId(vm) === ownerId
+            })
+        : []
       body = { ...body, vm_ids: vmIds }
     }
     try {
@@ -4422,8 +4438,7 @@ export function createPanelHandler(ctx) {
               error_class: u.searchParams.get('error_class') || null,
               exclude_error_class: u.searchParams.get('exclude_error_class') || null,
               include_muted: u.searchParams.get('include_muted') === '1',
-              owner_user_id:
-                panelIdentity(req).role === 'user' ? req.panelUserId : u.searchParams.get('user_id') || null,
+              owner_user_id: logsOwner(req, u),
             }),
           })
         }
@@ -4442,7 +4457,7 @@ export function createPanelHandler(ctx) {
           since: u.searchParams.get('since') || null,
           until: u.searchParams.get('until') || null,
           q: u.searchParams.get('q') || null,
-          owner_user_id: panelIdentity(req).role === 'user' ? req.panelUserId : u.searchParams.get('user_id') || null,
+          owner_user_id: logsOwner(req, u),
         }
         const { items, total } = requestLog.queryNormal(filters)
         return json(res, 200, {
@@ -4507,7 +4522,7 @@ export function createPanelHandler(ctx) {
         const until = u.searchParams.get('until') || null
         const ident = panelIdentity(req)
         const tenant = ident.role === 'user'
-        const owner_user_id = tenant ? req.panelUserId || '__missing_owner__' : u.searchParams.get('user_id') || null
+        const owner_user_id = logsOwner(req, u)
         const bypass = u.searchParams.get('refresh') === '1'
         const snapCfg = requestLog.snapshot()
         const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
@@ -4662,7 +4677,7 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'GET' && /^\/api\/panel\/request-logs\/[^/]+\/attempts$/.test(p)) {
         const requestId = p.split('/')[4]
-        const owner_user_id = panelIdentity(req).role === 'user' ? req.panelUserId : null
+        const owner_user_id = panelIdentity(req).role === 'user' ? tenantOwnerIdOrSentinel(req) : null
         if (owner_user_id) {
           const allowed =
             typeof requestLog?.repo?.belongsToOwner === 'function'
@@ -4691,7 +4706,7 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'GET' && /^\/api\/panel\/request-logs\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
-        const owner_user_id = panelIdentity(req).role === 'user' ? req.panelUserId : null
+        const owner_user_id = panelIdentity(req).role === 'user' ? tenantOwnerIdOrSentinel(req) : null
         const rec = requestLog.getDebug(id, { owner_user_id })
         if (!rec) return json(res, 404, { ok: false, error: { message: 'debug log not found' } })
         return json(res, 200, { ok: true, item: rec })
@@ -4711,7 +4726,7 @@ export function createPanelHandler(ctx) {
       const usageLogsView = () => new UsageLogsView(getDb(), { mutedErrorClasses: requestLog?.mutedErrorClasses })
       const readView = async (method, ...args) =>
         (await readUsage('view', method, args)) ?? usageLogsView()[method](...args)
-      const tenantId = () => (panelIdentity(req).role === 'user' ? req.panelUserId : null)
+      const tenantId = () => (panelIdentity(req).role === 'user' ? tenantOwnerIdOrSentinel(req) : null)
       const useNativePgView = () => getDbEngine() === 'postgres' && Boolean(getPgPool())
       if (req.method === 'GET' && p === '/api/panel/usage-logs') {
         const u = new URL(req.url, 'http://x')
@@ -4919,7 +4934,7 @@ export function createPanelHandler(ctx) {
       if (req.method === 'GET' && p === '/api/panel/billing') {
         const u = new URL(req.url, 'http://x')
         const ident = panelIdentity(req)
-        const ownerUserId = ident.role === 'user' ? req.panelUserId : u.searchParams.get('user_id') || null
+        const ownerUserId = logsOwner(req, u)
         const groupBy = u.searchParams.get('group_by') === 'key' ? 'key' : 'vm'
         const since = u.searchParams.get('from') || u.searchParams.get('since') || null
         const until = u.searchParams.get('until') || null
@@ -6338,6 +6353,7 @@ export function createPanelHandler(ctx) {
           slotRegistry,
           lifecycleTracker,
           role: ident.role,
+          ownerUserId: ident.role === 'user' ? req.panelUserId : null,
           bypass,
         })
         if (result.status) return json(res, result.status, result.body)
@@ -6429,6 +6445,7 @@ export function createPanelHandler(ctx) {
               slotRegistry,
               lifecycleTracker,
               role: panelIdentity(req).role,
+              ownerUserId: panelIdentity(req).role === 'user' ? req.panelUserId : null,
             })
             return json(res, 200, detail)
           }
@@ -6927,6 +6944,7 @@ export function createPanelHandler(ctx) {
             slotRegistry,
             lifecycleTracker,
             role: panelIdentity(req).role,
+            ownerUserId: panelIdentity(req).role === 'user' ? req.panelUserId : null,
           })
           if (slotPolicyResult && detail?.data) {
             if (slotPolicyResult.reclaim_pending) detail.data.reclaim_pending = true
@@ -7284,6 +7302,17 @@ export function createPanelHandler(ctx) {
           lifecycleTracker,
           actor,
         })
+        if (body.schedulable && summary?.schedulable !== false) {
+          const codex = isCodexVm(currentVm)
+          const rt = ctx.schedulerRuntime || ctx.poolScheduler?.schedulerRuntime
+          if (typeof rt?.unrestNode === 'function') {
+            await rt.unrestNode(formatNodeKey(codex ? 'codex_vm' : 'claude_vm', id)).catch(() => {})
+          } else if (codex) {
+            ctx.poolScheduler?.unrestCodexNode?.(id)
+          } else {
+            ctx.poolScheduler?.unrestVmNode?.(id)
+          }
+        }
         try {
           const provider = isCodexVm(currentVm) ? 'openai' : 'anthropic'
           const healthy = summary?.schedulable !== false
@@ -8558,22 +8587,28 @@ export function createPanelHandler(ctx) {
           }
           rawBody = null
         }
+        const ident = panelIdentity(req)
         const { doc, options } = unwrapPackageEnvelope(rawBody)
         const proxyIdOverride =
           typeof options.proxy_id === 'string' && options.proxy_id.trim() ? options.proxy_id.trim() : null
+        const autoAllocateProxy = !proxyIdOverride && options.auto_allocate_proxy === true
+        const allowPlatformProxyFallback =
+          ident.role === 'admin' && afoBackendModeStore.getConfig().allow_platform_proxy_fallback === true
         const result = await commitVmPackage({
           projectRoot: cfg.paths.project,
-          parsed: parseVmPackage(doc),
+          parsed: parseVmPackage(doc, { ignoreProxy: Boolean(proxyIdOverride || autoAllocateProxy) }),
           mode: 'update',
           targetId: id,
-          owner: { role: panelIdentity(req).role, userId: req.panelUserId },
+          owner: { role: ident.role, userId: req.panelUserId },
           proxyPool,
           proxyIdOverride,
+          autoAllocateProxy,
+          allowPlatformProxyFallback,
           slotRegistry,
           lifecycleTracker,
           routingConfig: ctx.routingConfig,
           codexKernelOps: ctx.codexKernelOps,
-          actor: panelIdentity(req).user || panelIdentity(req).role || 'operator',
+          actor: ident.user || ident.role || 'operator',
           loadSource: 'vm_package_update',
         })
         if (!result.ok) return json(res, result.status, { ok: false, error: result.error })
@@ -8634,7 +8669,13 @@ export function createPanelHandler(ctx) {
         }
         const { doc, options } = unwrapPackageEnvelope(rawBody)
         const forceStateless = Boolean(req[INTEGRATION_DELEGATED] || options.stateless === true)
-        const parsed = parseVmPackage(doc, { forceStateless })
+        const proxyIdOverride =
+          typeof options.proxy_id === 'string' && options.proxy_id.trim() ? options.proxy_id.trim() : null
+        const autoAllocateProxy = !proxyIdOverride && options.auto_allocate_proxy === true
+        const parsed = parseVmPackage(doc, {
+          forceStateless,
+          ignoreProxy: Boolean(proxyIdOverride || autoAllocateProxy),
+        })
         let ownerOverride = null
         let hasSupplierInput = false
         if (parsed.ok && ident.role === 'admin') {
@@ -8687,9 +8728,6 @@ export function createPanelHandler(ctx) {
           { id: a.account_id },
         ])
         const pending = pendingVmIdsIn(vmsDir).map((id) => ({ id }))
-        const proxyIdOverride =
-          typeof options.proxy_id === 'string' && options.proxy_id.trim() ? options.proxy_id.trim() : null
-        const autoAllocateProxy = !proxyIdOverride && options.auto_allocate_proxy === true
         const allowPlatformProxyFallback =
           ident.role === 'admin' && afoBackendModeStore.getConfig().allow_platform_proxy_fallback === true
         const result = await commitVmPackage({
@@ -9637,7 +9675,22 @@ export function createPanelHandler(ctx) {
           })
           // Recovery returns outer ok even when a boot/readiness/diagnosis step failed.
           if (result.ok && result.report?.ok === true) {
-            panel.resetVmCircuit({ cfg, poolScheduler: ctx.poolScheduler, schedulerRuntime: ctx.schedulerRuntime, id })
+            const recoveredVm = getVm(cfg.paths.project, id)
+            const codex = isCodexVm(recoveredVm)
+            const rt = ctx.schedulerRuntime || ctx.poolScheduler?.schedulerRuntime
+            if (typeof rt?.unrestNode === 'function') {
+              await rt.unrestNode(formatNodeKey(codex ? 'codex_vm' : 'claude_vm', id)).catch(() => {})
+              try {
+                ctx.poolScheduler?.notifyCapacity?.(recoveredVm?.claude?.account_uuid || id)
+              } catch {}
+            } else {
+              panel.resetVmCircuit({
+                cfg,
+                poolScheduler: ctx.poolScheduler,
+                schedulerRuntime: ctx.schedulerRuntime,
+                id,
+              })
+            }
             releaseKernelInstallSafetyHold(cfg.paths.project, id, ctx.kernelWatchdog)
           }
           return result
@@ -9800,7 +9853,8 @@ export function createPanelHandler(ctx) {
         const apiKeyRaw = body.api_key || body.apiKey || ''
         const requestedType = body.type || body.credential_mode || body.scope || ''
         const vmId = body.vm_id || body.id || null
-        const exportDoc = body.sub2api || body.account || body
+        const exportDoc =
+          [body.sub2api, body.account, body].find((candidate) => isSub2apiAccountExport(candidate)) || null
         try {
           if (!vmId) {
             return json(res, 400, { ok: false, error: { message: 'vm_id required (先创建虚拟机)' } })
@@ -9873,7 +9927,7 @@ export function createPanelHandler(ctx) {
               error: { code: 'cookie_import_disabled', message: '请使用授权链接在浏览器中完成 Claude 授权。' },
             })
           }
-          const hasSub2apiExport = isSub2apiAccountExport(exportDoc)
+          const hasSub2apiExport = Boolean(exportDoc)
           if (!wantsApiKey && !hasSub2apiExport && !accessToken) {
             return json(res, 400, { ok: false, error: { message: 'access_token or API key required' } })
           }
@@ -9886,7 +9940,7 @@ export function createPanelHandler(ctx) {
           }
           const proxyUrl = slotProxy.proxyUrl
           let oauth = null
-          if (wantsApiKey) {
+          if (wantsApiKey && (apiKeyRaw || sessionKey || accessToken || !exportDoc)) {
             const apiKey = String(apiKeyRaw || sessionKey || accessToken).trim()
             if (!looksLikeConsoleApiKey(apiKey)) {
               return json(res, 400, { ok: false, error: { message: '需要 sk-ant-api03-… Console API Key' } })
@@ -11588,6 +11642,12 @@ export function createPanelHandler(ctx) {
         const body = await readBody(req, 2 * 1024 * 1024)
         const text = body.text || body.lines || (Array.isArray(body) ? body.join('\n') : '')
         const ident = panelIdentity(req)
+        if (ident.role === 'user' && !normalizeOwnerId(req.panelUserId)) {
+          return json(res, 403, {
+            ok: false,
+            error: { code: 'proxy_owner_required', message: 'Proxy owner is required' },
+          })
+        }
         const bindVmId = String(body.bind_vm_id || body.vm_id || '').trim()
         if (bindVmId && userMissesVmId(req, cfg.paths.project, bindVmId)) {
           return json(res, 404, { ok: false, error: { message: 'vm not found' } })
