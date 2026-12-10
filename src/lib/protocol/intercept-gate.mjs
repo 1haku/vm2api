@@ -9,6 +9,7 @@ import {
   blockedRiskTool,
   classifyGeminiUpstreamUnsupported,
   classifyUpstream400,
+  unavailableToolReference,
   classifyUpstreamError,
   DEFAULT_BAN_STEPS,
   GEMINI_429_REFUSAL_REASON,
@@ -728,6 +729,15 @@ export function mergeLogErrorDetails(logBag, patch) {
   logBag.error_details = { ...(logBag.error_details || {}), ...patch }
 }
 
+function topLevelToolAvailability(body, name) {
+  if (!body || typeof body !== 'object') return 'uncaptured'
+  const tool = Array.isArray(body.tools)
+    ? body.tools.find((entry) => entry?.name === name || entry?.function?.name === name)
+    : null
+  if (!tool) return 'absent'
+  return tool.defer_loading === true || tool.custom?.defer_loading === true ? 'deferred' : 'declared'
+}
+
 export function recordUpstream400SessionBlock({
   inbound,
   body = inbound,
@@ -751,6 +761,16 @@ export function recordUpstream400SessionBlock({
   if (!verdict) return null
   if (!verdict.blockSession) {
     if (logBag) logBag.risk_session_block_skipped = verdict.skipReason || verdict.category
+    if (verdict.category === 'tool_reference_unavailable') {
+      const tool = unavailableToolReference(result)
+      if (tool) {
+        mergeLogErrorDetails(logBag, {
+          tool,
+          inbound_tool_definition: topLevelToolAvailability(inbound, tool),
+          outbound_tool_definition: topLevelToolAvailability(result?.outboundBody ?? logBag?.outbound_body, tool),
+        })
+      }
+    }
     mergeLogErrorDetails(logBag, {
       upstream_400_category: verdict.category,
       upstream_400_action: 'skipped',

@@ -62,6 +62,11 @@ export const UPSTREAM_400_CATEGORIES = Object.freeze({
   // 10m would reject that immediate recovery request too, and aligns Anthropic with Gemini and
   // Rust `gateway-risk` (`pre_dispatch.rs`) (#3146).
   context_too_long: Object.freeze({ label: '上下文或 Token 超限', blockSession: false, group: 'skip' }),
+  tool_reference_unavailable: Object.freeze({
+    label: 'ToolSearch 引用的工具不可用',
+    blockSession: false,
+    group: 'skip',
+  }),
 
   // --- Blocked for 10m (prevent repeat upstream 400 loops) ---
   policy_refusal: Object.freeze({ label: '上游内容/使用政策拒答', blockSession: true, group: 'session_block' }),
@@ -812,6 +817,8 @@ const UPSTREAM_400_TOOL_SCHEMA_CODES = new Set([
 ])
 const UPSTREAM_400_TOOL_SCHEMA_RE =
   /invalid_json_schema|invalid schema for [`'"]?tools|unsatisfiable schema|additionalProperties|output_config|tool_choice|input_schema|extra inputs are not permitted|input tag\b.+\bdoes not match|field required|input should be|invalid json payload received|unknown name [`'"]|invalid_type|missing required parameter|unknown parameter|\btools\.\d+/i
+const UPSTREAM_400_TOOL_REFERENCE_RE =
+  /\bTool reference ['"`]([A-Za-z0-9_.:-]{1,128})['"`] not found in available tools\b/i
 const UPSTREAM_400_STATE_REF_CODES = new Set([
   'previous_response_not_found',
   'item_not_found',
@@ -832,6 +839,7 @@ function classifyUpstream400ContentCategory(codes, text) {
   ) {
     return 'context_too_long'
   }
+  if (UPSTREAM_400_TOOL_REFERENCE_RE.test(text)) return 'tool_reference_unavailable'
   if (UPSTREAM_400_TOOL_PAIR_RE.test(text)) {
     return 'tool_pair_broken'
   }
@@ -863,6 +871,21 @@ function classifyUpstream400ContentCategory(codes, text) {
     return 'beta_or_header_invalid'
   }
   return ''
+}
+
+export function unavailableToolReference(result) {
+  const messages = [
+    result?.upstreamError?.message,
+    result?.body?.error?.message,
+    result?.body?.response?.error?.message,
+    result?.body?.message,
+    typeof result?.body === 'string' ? result.body : null,
+  ]
+  for (const message of messages) {
+    const name = typeof message === 'string' && UPSTREAM_400_TOOL_REFERENCE_RE.exec(message)?.[1]
+    if (name) return name
+  }
+  return null
 }
 
 function makeUpstream400Verdict(category, status = 400) {

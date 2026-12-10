@@ -10,6 +10,7 @@ export const UPSTREAM_400_CATEGORY_LABELS: Record<string, string> = {
   upstream_overloaded: '上游过载或瞬时容量抖动',
   billing_credit: '上游账号余额或额度不足',
   model_unavailable: '上游模型不可用或无权限',
+  tool_reference_unavailable: 'ToolSearch 引用的工具不可用',
 
   // Blocked for 10m (prevent repeat upstream 400 loops)
   policy_refusal: '上游内容/使用政策拒答',

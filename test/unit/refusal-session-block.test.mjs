@@ -818,6 +818,8 @@ test('classifyUpstream400 separates non-session exclusions from session-blocking
 
   // 1. Cleaned / Excluded categories — MUST NOT block caller session.
   const skippedCases = [
+    ['tool_reference_unavailable', mk("Tool reference 'mcp__fixture__lookup' not found in available tools")],
+    ['tool_reference_unavailable', mk("messages.2: Tool reference 'TaskStop' not found in available tools")],
     ['account_disabled', mk('This organization has been disabled.')],
     ['account_disabled', mk('OAuth authentication is currently not allowed for this organization.')],
     ['account_disabled', mk('Identity verification is required before accessing this API.')],
@@ -934,6 +936,31 @@ test('classifyUpstream400 separates non-session exclusions from session-blocking
   assert.equal(upstream400CategoryFromReason(UPSTREAM_400_SESSION_REASON), 'unknown')
 })
 
+test('a missing tool reference records forwarded declaration state and leaves the session usable', () => {
+  const name = 'mcp__fixture__lookup'
+  const definition = { name, defer_loading: true, input_schema: { type: 'object' } }
+  const inbound = { tools: [definition] }
+  const logBag = {}
+  const ban = recordUpstream400SessionBlock({
+    inbound,
+    result: {
+      status: 400,
+      body: { error: { type: 'invalid_request_error', message: `Tool reference '${name}' not found in available tools` } },
+      outboundBody: { tools: [definition] },
+    },
+    logBag,
+    devices: { blockSession: () => assert.fail('recoverable tool reference must not block the session') },
+  })
+  assert.equal(ban, null)
+  assert.deepEqual(sanitizeErrorDetailsForLog(logBag.error_details, { status: 400 }), {
+    tool: name,
+    inbound_tool_definition: 'deferred',
+    outbound_tool_definition: 'deferred',
+    upstream_400_category: 'tool_reference_unavailable',
+    upstream_400_action: 'skipped',
+  })
+})
+
 test('recordUpstream400SessionBlock skips non-session 400s without banning and logs sanitized category/action details', async () => {
   await withDb(async (db) => {
     const devices = new RefusalDeviceBlocksRepo(db)
@@ -943,6 +970,7 @@ test('recordUpstream400SessionBlock skips non-session 400s without banning and l
     const policy = { enabled: false, session_block_enabled: true }
 
     for (const [expectedCategory, body] of [
+      ['tool_reference_unavailable', { error: { message: "Tool reference 'TaskStop' not found in available tools" } }],
       ['account_disabled', { error: { message: 'This organization has been disabled.' } }],
       ['account_disabled', { error: { message: 'Identity verification is required to continue.' } }],
       ['billing_credit', { error: { message: 'Your credit balance is too low to access the Anthropic API.' } }],

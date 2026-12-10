@@ -1099,6 +1099,9 @@ export function sanitizeErrorDetailsForLog(rawDetails, { status = null, upstream
   if (banReason) out.ban_reason = banReason
   const expiresAt = sanitizeInterruptedAt(src.expires_at)
   if (expiresAt != null) out.expires_at = expiresAt
+  for (const key of ['inbound_tool_definition', 'outbound_tool_definition']) {
+    if (['uncaptured', 'absent', 'deferred', 'declared'].includes(src[key])) out[key] = src[key]
+  }
   const tool = sanitizeErrorToken(src.tool, 128)
   if (tool) out.tool = tool
   const u400Category = sanitizeErrorToken(src.upstream_400_category, 48)
@@ -1143,6 +1146,8 @@ export function sanitizeErrorDetailsForLog(rawDetails, { status = null, upstream
       'ban_reason',
       'expires_at',
       'tool',
+      'inbound_tool_definition',
+      'outbound_tool_definition',
       'upstream_400_category',
       'upstream_400_action',
     ]) {

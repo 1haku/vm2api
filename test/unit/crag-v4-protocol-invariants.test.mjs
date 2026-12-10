@@ -19,6 +19,7 @@ import { foldThirdPartyRoleSystemMessages, prepareCliHopBody } from '../../src/l
 import { dropEmptySystemControlTurns, normalizeAnthropicMessages } from '../../src/lib/protocol/sanitize.mjs'
 import { extractThirdPartySystemMessages } from '../../src/lib/protocol/third-party-system.mjs'
 import { handleUserCountTokens, sanitizeThirdPartyCountTokensBody } from '../../src/lib/protocol/user-count-tokens.mjs'
+import { finalizeWorkerPayload } from '../../src/lib/transport/go-worker-client.mjs'
 import { clearRustHealthCache, rememberRustHealth } from '../../src/lib/transport/kernel-router.mjs'
 import { createFailoverMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
@@ -1321,6 +1322,21 @@ test('CRAG V6 capabilities match V5 tool-name closure for official MCP ToolSearc
   assertToolNameClosureInvariant(mcpSent, mcpRun.captured[0].attemptMeta.toolNames, 'v6-mcp-toolsearch')
   assert.ok(mcpSent.tools.some((tool) => tool.name === 'mcp__multica__hot_topics_daily'))
   assert.equal(JSON.stringify(mcpSent).includes('mcp__crag__'), false)
+
+  // Check the actual Node-to-CRAG serializer as well as the handler's prepared hop.
+  const transport = finalizeWorkerPayload({
+    body: mcpSent,
+    reqHeaders: { 'anthropic-beta': 'advanced-tool-use-2025-11-20' },
+    exec: { vm, workerStatus: makeCragHealth(CRAG_V6_CAPS) },
+    routing,
+    cragPrint: true,
+    cliHop: true,
+  })
+  assertToolNameClosureInvariant(transport.body, {}, 'v6-mcp-toolsearch-envelope')
+  const definition = transport.body.tools.find((tool) => tool.name === 'mcp__multica__hot_topics_daily')
+  assert.equal(definition?.defer_loading, true)
+  assert.deepEqual(definition?.input_schema, { type: 'object' })
+  assert.ok(JSON.stringify(transport.body.messages).includes('"tool_name":"mcp__multica__hot_topics_daily"'))
 
   // 2. Third-party deferred tool + both tool_result tool_reference and nested tool_search_tool_result.content.tool_references
   const thirdPartyBody = {
