@@ -1475,6 +1475,13 @@ async function refreshWorkerCredentialForVm({ vmId, vmPath, homeDir, vm, force =
       poolScheduler?.clearAuthCooldownFor?.(vmId, accountId)
       poolScheduler?.clearGrantRevokeCooldownFor?.(vmId, accountId)
     } catch {}
+    void schedulerRuntime
+      ?.observeCredentialHealth?.({
+        node_key: formatNodeKey('claude_vm', vmId),
+        source: 'refresh',
+        http_status: 200,
+      })
+      .catch(() => {})
   } else if (published.refresh_class !== 'retryable') {
     try {
       markVmRefreshError(vmPath, result, {
@@ -1485,6 +1492,16 @@ async function refreshWorkerCredentialForVm({ vmId, vmPath, homeDir, vm, force =
     try {
       invalidateLiveCredentialCache()
     } catch {}
+    const errCode =
+      result?.error?.code || result?.error_code || (published.refresh_class === 'fatal' ? 'oauth_revoked' : null)
+    void schedulerRuntime
+      ?.observeCredentialHealth?.({
+        node_key: formatNodeKey('claude_vm', vmId),
+        source: 'refresh',
+        http_status: Number(result?.status) || 400,
+        ...(errCode ? { error_code: String(errCode) } : {}),
+      })
+      .catch(() => {})
   }
   return published
 }
@@ -3755,6 +3772,7 @@ server.listen(cfg.port, cfg.host, () => {
             lifecycleTracker,
             deadSlotReaper,
             getRoutingConfig: () => routingConfig,
+            getSchedulerRuntime: () => schedulerRuntime,
           })
         } catch {
           // Host daemon may be absent on non-Gemini installs; stay silent.
@@ -3762,7 +3780,8 @@ server.listen(cfg.port, cfg.host, () => {
           checkingGeminiAccounts = false
         }
       }
-      const checkTimer = setInterval(checkGemini, 60_000)
+      // Run every 30s so proactive 60s token-refresh checks reliably fire before agy's ~10s internal refresh.
+      const checkTimer = setInterval(checkGemini, 30_000)
       checkTimer.unref()
       onLeaderStop(() => clearInterval(checkTimer))
 

@@ -1,5 +1,7 @@
-import test from 'node:test'
+import test, { beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+
 import fs from 'node:fs'
 import http from 'node:http'
 import { EventEmitter } from 'node:events'
@@ -9,6 +11,15 @@ import path from 'node:path'
 import { createDatabase } from '../../src/lib/db/database.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { createFailoverMockSchedulerRuntime, createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
+
+let databaseFixture
+beforeEach(async () => {
+  databaseFixture = await openTestDatabase({ global: true, prefix: 'entry_effort' })
+})
+afterEach(async () => {
+  await databaseFixture?.close()
+  databaseFixture = null
+})
 
 function makeMockApiScheduler(pickFn) {
   const runtime = createMockSchedulerRuntime()
@@ -486,7 +497,15 @@ test('API backend applies the global official_full persona setting', async () =>
  * `endpoint` is merged into what the scheduler picks, so a test can set
  * `body_policy` the way an operator would (#1321).
  */
-async function apiBackendHop({ endpoint = {}, body, reqHeaders = {}, pick, routing } = {}) {
+async function apiBackendHop({
+  endpoint = {},
+  body,
+  reqHeaders = {},
+  pick,
+  routing,
+  protocol = 'anthropic.messages',
+  upstreamSse,
+} = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-body-policy-'))
   const routingFile = path.join(root, 'routing.json')
   const socketPath = path.join(root, 'run', 'api-kernel.sock')
@@ -504,18 +523,20 @@ async function apiBackendHop({ endpoint = {}, body, reqHeaders = {}, pick, routi
     req.on('end', () => {
       received = JSON.parse(Buffer.concat(chunks).toString('utf8'))
       res.writeHead(200, { 'content-type': 'text/event-stream' })
-      res.end(completeAnthropicSse())
+      res.end(upstreamSse ?? completeAnthropicSse())
     })
   })
   await new Promise((resolve, reject) => {
     kernel.once('error', reject)
     kernel.listen(socketPath, resolve)
   })
-  const response = fakeResponse()
+  const response = Object.assign(new EventEmitter(), { headersSent: false, write() {}, end() {} })
   const picks = []
+  const finished = []
   const handler = createHandleProtocol({
     json: (_res, status, payload) => {
       response.status = status
+      response.statusCode = status
       response.body = payload
       return payload
     },
@@ -529,7 +550,10 @@ async function apiBackendHop({ endpoint = {}, body, reqHeaders = {}, pick, routi
       limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
       paths: { data: root },
     },
-    requestLog: { start: () => ({ request_id: 'api-body-policy-test' }), finish() {} },
+    requestLog: {
+      start: () => ({ request_id: 'api-body-policy-test' }),
+      finish: (_ctx, extra) => finished.push(extra),
+    },
     stickyRouter: {},
     accountQuota: {},
     apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
@@ -566,8 +590,9 @@ async function apiBackendHop({ endpoint = {}, body, reqHeaders = {}, pick, routi
     off() {},
   }
   try {
-    await handler.handleProtocol(req, response, 'anthropic.messages', '/v1/messages')
-    return { received, response, outbound: received ? JSON.parse(received.body) : null, picks }
+    await handler.handleProtocol(req, response, protocol, '/v1/messages')
+    response.emit('finish')
+    return { received, response, outbound: received ? JSON.parse(received.body) : null, picks, finished }
   } finally {
     await new Promise((resolve) => kernel.close(resolve))
     fs.rmSync(root, { recursive: true, force: true })
@@ -3068,3 +3093,25 @@ unixTest(
     }
   },
 )
+
+for (const effort of ['high', 'none']) {
+  unixTest(`OpenAI API entry logs requested and actual effort: ${effort}`, async () => {
+    const { response, outbound, finished } = await apiBackendHop({
+      endpoint: { kind: 'openai', protocol: 'openai' },
+      protocol: 'openai.chat',
+      body: {
+        model: 'claude-sonnet-4-6',
+        reasoning_effort: effort,
+        stream: false,
+        messages: [{ role: 'user', content: 'hello' }],
+      },
+      upstreamSse:
+        'data: {"type":"response.completed","response":{"id":"resp_effort","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}]}}\n\n',
+    })
+    assert.equal(response.status, 200, JSON.stringify(response.body))
+    assert.equal(outbound.reasoning.effort, effort)
+    assert.equal(finished.length, 1)
+    assert.equal(finished[0].reasoning_effort, effort)
+    assert.equal(finished[0].actual_reasoning_effort, effort)
+  })
+}

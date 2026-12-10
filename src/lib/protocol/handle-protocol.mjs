@@ -1595,6 +1595,7 @@ export function createHandleProtocol(deps) {
       stop_reason: null,
       session_id: null,
       reasoning_effort: null,
+      actual_reasoning_effort: null,
       outbound_session_id: null,
     }
     if (!resume) trackUsage(req, res, logCtx, logBag)
@@ -1683,7 +1684,8 @@ export function createHandleProtocol(deps) {
       typeof logBag.requested_model === 'string'
         ? { sessionId: logBag.session_id, apiKeyId: req.apiKeyRecord.id, model: logBag.requested_model }
         : null
-    logBag.reasoning_effort = reasoningEffortOf(inbound)
+    const inboundReasoningEffort = reasoningEffortOf(inbound)
+    logBag.reasoning_effort = inboundReasoningEffort
     emitRequestPhase(logCtx.request_id, {
       phase: 'routing',
       model: logBag.model,
@@ -3939,6 +3941,12 @@ export function createHandleProtocol(deps) {
         logBag.outbound_headers_source = null
       }
       if (result?.reasoningEffort) logBag.reasoning_effort = result.reasoningEffort
+      if (result?.actualReasoningEffort) {
+        logBag.actual_reasoning_effort = result.actualReasoningEffort
+      } else if (result?.outboundBody) {
+        const apiOutboundEffort = reasoningEffortOf(result.outboundBody)
+        if (apiOutboundEffort) logBag.actual_reasoning_effort = apiOutboundEffort
+      }
       if (result?.stopReason) logBag.stop_reason = result.stopReason
       logBag.account_id = result?.accountId || null
       logBag.final_account_id = result?.accountId || null
@@ -4122,7 +4130,11 @@ export function createHandleProtocol(deps) {
     // Clear each attempt so a failed retry cannot retain the previous hop's snapshot.
     const noteOutboundEnvelope = (envelope, meta = null) => {
       if (logCtx.capture_outbound) logBag.outbound_body = envelope?.body ?? null
-      if (envelope?.body) logBag.reasoning_effort = loggedReasoningEffort(envelope.body)
+      if (envelope?.body) {
+        const outboundEffort = loggedReasoningEffort(envelope.body)
+        logBag.actual_reasoning_effort = outboundEffort
+        logBag.reasoning_effort = inboundReasoningEffort || outboundEffort || null
+      }
       logBag.worker_envelope_headers = envelope?.headers ? redactHeaders(envelope.headers) : null
       logBag.outbound_headers = null
       logBag.outbound_headers_source = 'unavailable'
@@ -4158,6 +4170,7 @@ export function createHandleProtocol(deps) {
         logBag.outbound_body = extra.body
         logBag.outbound_body_source = 'cli_final'
         logBag.outbound_body_truncated = extra.body_truncated === true
+        logBag.actual_reasoning_effort = loggedReasoningEffort(extra.body)
       }
     }
     // Prewarm thinking signature owners asynchronously (Redis L2 + PG pgPool + L1 negative cache)

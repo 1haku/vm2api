@@ -81,7 +81,7 @@ import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
 import { canonicalImageToolModel, imageGenerationTools } from './image-tool-models.mjs'
 import { isImageToolModelEnabled } from './gpt-model-policy.mjs'
-import { sessionIdForLog } from './log-fields.mjs'
+import { reasoningEffortOf, sessionIdForLog } from './log-fields.mjs'
 import { redactHeaders } from '../admin/request-log.mjs'
 import {
   extractCallerSession,
@@ -1471,6 +1471,12 @@ export async function handleCodexProtocol({
         ),
         req.headers,
       )
+      const outboundEffort = reasoningEffortOf(outboundBody)
+      if (outboundEffort) {
+        logBag.actual_reasoning_effort = outboundEffort
+      } else if (logBag.reasoning_effort === 'none') {
+        logBag.actual_reasoning_effort = 'none'
+      }
       const outboundHeaders = codexKernelHeaders(req.headers, outboundBody, session)
       if (captureOutbound) logBag.outbound_body = outboundBody
       logBag.outbound_headers = redactHeaders(outboundHeaders)

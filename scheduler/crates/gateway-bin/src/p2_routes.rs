@@ -1908,7 +1908,12 @@ pub async fn handle_models_route(
             } else {
                 catalog.retain(|item| {
                     item.get("id").and_then(Value::as_str).is_some_and(|id| {
-                        member_nodes.iter().any(|node| node_serves_model(node, id))
+                        (pool.allowed_models.is_empty()
+                            || scheduler_core::admission::model_matches_pool_allowlist(
+                                &pool.allowed_models,
+                                id,
+                            ))
+                            && member_nodes.iter().any(|node| node_serves_model(node, id))
                     })
                 });
             }
@@ -3456,6 +3461,7 @@ fn action_failure_report(
         quota_headers: None,
         cooldown_scope: None,
         exit_id,
+        ..Default::default()
     }
 }
 
@@ -5227,6 +5233,7 @@ mod tests {
                 member_role: MemberRole::Active,
                 weight_tier_override: None,
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: 0,
             }],
             ..PoolConfig::default()
@@ -5420,6 +5427,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 0,
                 },
                 PoolMemberConfig {
@@ -5430,6 +5438,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 },
             ],
@@ -5445,6 +5454,7 @@ mod tests {
                 member_role: MemberRole::Active,
                 weight_tier_override: None,
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: 0,
             }],
             ..PoolConfig::default()
