@@ -39,6 +39,33 @@ export class SubscriptionsRepo {
       .get(id)
   }
 
+  lockPlan(id) {
+    const plan = this.db.prepare(
+      'SELECT g.id,g.name,g.status FROM groups g JOIN custom_subscription_plans p ON p.group_id=g.id WHERE g.id=? AND g.deleted_at IS NULL FOR UPDATE OF g',
+    ).get(id)
+    if (!plan) throw subscriptionError('订阅方案不存在或已删除', 404, 'subscription_plan_not_found')
+    return plan
+  }
+
+  deletePlan(id, actor) {
+    return withTransaction(this.db, () => {
+      const plan = this.lockPlan(id)
+      const now = iso()
+      const live = this.db.prepare(
+        "SELECT 1 FROM custom_user_subscriptions WHERE group_id=? AND status IN ('active','suspended') AND expires_at>? LIMIT 1",
+      ).get(id, now)
+      if (live) {
+        throw subscriptionError('此方案还有未到期的订阅，请先撤销这些订阅或等到期后再删除', 409, 'subscription_plan_in_use')
+      }
+
+      this.db.prepare("UPDATE groups SET status='disabled',deleted_at=?,updated_at=? WHERE id=?").run(now, now, id)
+      this.db.prepare('DELETE FROM custom_subscription_slots WHERE group_id=?').run(id)
+      this.db.prepare('DELETE FROM custom_subscription_api_endpoints WHERE group_id=?').run(id)
+      this.event('plan_deleted', { group_id: id, actor, detail: { name: plan.name } })
+      return { id }
+    })
+  }
+
   apiResources(groupId) {
     return this.db
       .prepare(
@@ -162,6 +189,7 @@ export class SubscriptionsRepo {
     return withTransaction(this.db, () => {
       let groupId = id
       if (groupId) {
+        this.lockPlan(groupId)
         this.db
           .prepare(
             'UPDATE groups SET name=?,description=?,platform=?,status=?,rate_multiplier=?,updated_at=? WHERE id=?',
@@ -241,7 +269,8 @@ export class SubscriptionsRepo {
     const days = number(input.validity_days, group.default_validity_days, 1, 3650)
     if (!Number.isInteger(days)) throw subscriptionError('有效天数须为整数')
     return withTransaction(this.db, () => {
-      // Lock in stable order, including first assignments where no membership row exists yet.
+      if (this.lockPlan(group.id).status !== 'active') throw subscriptionError('请选择启用的订阅方案')
+      // Lock users in stable order, including first assignments with no membership row yet.
       for (const user of [...users].sort()) {
         if (!this.db.prepare("SELECT id FROM users WHERE id=? AND deleted_at IS NULL AND status='active' FOR UPDATE").get(user))
           throw subscriptionError('所选用户不存在或已停用')
@@ -291,6 +320,13 @@ export class SubscriptionsRepo {
     const days = action === 'renew' ? number(input.days, 30, 1, 3650) : null
     if (days !== null && !Number.isInteger(days)) throw subscriptionError('续期天数须为整数')
     return withTransaction(this.db, () => {
+      const memberships = ids.map((id) => {
+        const sub = this.db.prepare('SELECT * FROM custom_user_subscriptions WHERE id=?').get(id)
+        if (!sub) throw subscriptionError('所选订阅不存在，请刷新后重试', 404)
+        return sub
+      })
+      const groups = [...new Set(memberships.map((sub) => sub.group_id))].sort((a, b) => a - b)
+      for (const groupId of groups) this.lockPlan(groupId)
       for (const id of ids) {
         const sub = this.db.prepare('SELECT * FROM custom_user_subscriptions WHERE id=?').get(id)
         if (!sub) throw subscriptionError('所选订阅不存在，请刷新后重试', 404)
@@ -318,6 +354,9 @@ export class SubscriptionsRepo {
 
   update(id, input, actor) {
     return withTransaction(this.db, () => {
+      const membership = this.db.prepare('SELECT group_id FROM custom_user_subscriptions WHERE id=?').get(id)
+      if (!membership) throw subscriptionError('订阅不存在', 404)
+      this.lockPlan(membership.group_id)
       const sub = this.db.prepare('SELECT * FROM custom_user_subscriptions WHERE id=? FOR UPDATE').get(id)
       if (!sub) throw subscriptionError('订阅不存在', 404)
       if (sub.status === 'revoked' && (input.action === 'renew' || ['active', 'suspended'].includes(input.status)))
@@ -393,7 +432,7 @@ export class SubscriptionsRepo {
   list(userId) {
     const rows = this.db
       .prepare(
-        `SELECT s.*,g.name AS plan_name,g.platform,g.status AS plan_status,p.daily_limit_usd,p.weekly_limit_usd,p.subscription_concurrency,p.group_rpm_limit,p.user_rpm_limit,p.weekly_reset_mode,p.weekly_reset_vm_id,p.weekly_window_start,p.weekly_window_end,p.weekly_source_account,g.rate_multiplier,u.username FROM custom_user_subscriptions s JOIN groups g ON g.id=s.group_id JOIN custom_subscription_plans p ON p.group_id=g.id JOIN users u ON u.id=s.user_id ${userId ? 'WHERE s.user_id=?' : ''} ORDER BY s.created_at DESC`,
+        `SELECT s.*,g.name AS plan_name,g.platform,CASE WHEN g.deleted_at IS NULL THEN g.status ELSE 'deleted' END AS plan_status,p.daily_limit_usd,p.weekly_limit_usd,p.subscription_concurrency,p.group_rpm_limit,p.user_rpm_limit,p.weekly_reset_mode,p.weekly_reset_vm_id,p.weekly_window_start,p.weekly_window_end,p.weekly_source_account,g.rate_multiplier,u.username FROM custom_user_subscriptions s JOIN groups g ON g.id=s.group_id JOIN custom_subscription_plans p ON p.group_id=g.id JOIN users u ON u.id=s.user_id ${userId ? 'WHERE s.user_id=?' : ''} ORDER BY s.created_at DESC`,
       )
       .all(...(userId ? [userId] : []))
     return rows.map((s) => ({

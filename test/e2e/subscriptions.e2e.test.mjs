@@ -393,3 +393,73 @@ test('two subscribers share a slot, cannot see each other, and revocation invali
     await gw.stop()
   }
 })
+
+test('administrators can delete unused plans and retain subscription history', async () => {
+  const gw = await startGateway()
+  try {
+    const user = await api(gw, 'POST', '/api/panel/users', {
+      body: { username: 'plan-history', password: 'test-password-123', role: 'user' },
+    })
+    const userId = user.json.data.item.id
+    const input = { name: 'Retiring plan', platform: 'claude', vm_ids: ['vm-sim-01'] }
+    const provision = await api(gw, 'POST', '/api/panel/subscriptions/provision', {
+      body: { plan: input, user_ids: [userId], validity_days: 7 },
+    })
+    assert.equal(provision.status, 200, provision.text)
+    const { plan, ids: [subId] } = provision.json.data
+    const path = '/api/panel/subscription-plans/' + plan.id
+    const subPath = '/api/panel/subscriptions/' + subId
+    const key = await api(gw, 'POST', '/api/panel/api-keys', {
+      body: { name: 'historic-key', user_id: userId, group_id: plan.id },
+    })
+    assert.equal(key.status, 201, key.text)
+    const send = () => api(gw, 'POST', '/v1/messages', {
+      headers: { authorization: 'Bearer ' + key.json.item.key },
+      body: { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hello' }], max_tokens: 10 },
+    })
+    assert.equal((await send()).status, 200)
+    const before = (await api(gw, 'GET', '/api/panel/subscriptions')).json.data.items.find((row) => row.id === subId)
+    assert.ok(before.daily_used > 0)
+    const tenant = await api(gw, 'POST', '/api/panel/login', {
+      body: { username: 'plan-history', password: 'test-password-123' },
+    })
+    assert.equal(tenant.status, 200, tenant.text)
+    const tenantDenied = await api(gw, 'DELETE', path, {
+      headers: { authorization: 'Bearer ' + tenant.json.token },
+    })
+    assert.equal(tenantDenied.status, 403, tenantDenied.text)
+    assert.equal((await api(gw, 'DELETE', '/api/panel/subscription-plans/1')).status, 404)
+    const denied = await api(gw, 'DELETE', path)
+    assert.equal(denied.status, 409, denied.text)
+    assert.equal(denied.json.error.code, 'subscription_plan_in_use')
+    assert.equal((await api(gw, 'PATCH', subPath, { body: { status: 'suspended' } })).status, 200)
+    assert.equal((await api(gw, 'DELETE', path)).status, 409)
+
+    assert.equal((await api(gw, 'PATCH', subPath, { body: { status: 'revoked' } })).status, 200)
+    const deleted = await api(gw, 'DELETE', path)
+    assert.equal(deleted.status, 200, deleted.text)
+    assert.equal((await api(gw, 'DELETE', path)).status, 404)
+    const plans = await api(gw, 'GET', '/api/panel/subscription-plans')
+    assert.ok(!plans.json.data.items.some((row) => row.id === plan.id))
+    const subscriptions = await api(gw, 'GET', '/api/panel/subscriptions')
+    const history = subscriptions.json.data.items.find((row) => row.id === subId)
+    assert.equal(history.plan_name, input.name)
+    assert.equal(history.plan_status, 'deleted')
+    assert.equal(history.availability.code, 'plan_deleted')
+    assert.equal(history.status, 'revoked')
+    assert.equal(history.daily_used, before.daily_used)
+    assert.equal((await send()).status, 403)
+    const events = await api(gw, 'GET', '/api/panel/subscriptions/events')
+    assert.ok(events.json.data.items.some((row) => row.group_id === plan.id && row.action === 'plan_deleted'))
+    const assigned = await api(gw, 'POST', '/api/panel/subscriptions', { body: { group_id: plan.id, user_ids: [userId] } })
+    assert.equal(assigned.status, 400)
+    assert.equal((await api(gw, 'PATCH', subPath, { body: { action: 'renew', days: 7 } })).status, 404)
+
+    const replacement = await api(gw, 'POST', '/api/panel/subscription-plans', { body: input })
+    assert.equal(replacement.status, 200, replacement.text)
+    assert.notEqual(replacement.json.data.id, plan.id)
+    assert.equal((await api(gw, 'DELETE', '/api/panel/subscription-plans/' + replacement.json.data.id)).status, 200)
+  } finally {
+    await gw.stop()
+  }
+})

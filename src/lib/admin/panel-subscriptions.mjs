@@ -8,6 +8,7 @@ import { subscriptionOverview } from './subscription-overview.mjs'
 
 // This is a configuration readiness summary, not an upstream health probe.
 export function subscriptionAvailability(sub, slots = [], pending = 0, apiReady = false) {
+  if (sub.plan_status === 'deleted') return { code: 'plan_deleted', message: '订阅方案已删除' }
   if (sub.plan_status !== 'active') return { code: 'plan_disabled', message: '方案已停用，请联系管理员' }
   if (sub.status !== 'active')
     return {
@@ -166,7 +167,7 @@ export async function handleSubscriptionPanel(req, res, { path, json, readBody, 
       }
     } else {
       if (!admin) throw subscriptionError('仅管理员可执行此操作', 403)
-      const body = req.method === 'GET' ? {} : await readBody(req, 32768)
+      const body = ['GET', 'DELETE'].includes(req.method) ? {} : await readBody(req, 32768)
       if (path === '/api/panel/subscriptions/admin-overview' && req.method === 'GET') {
         const days = Number(new URL(req.url, 'http://localhost').searchParams.get('days') || 1)
         const slots = listVms(projectRoot)
@@ -204,6 +205,10 @@ export async function handleSubscriptionPanel(req, res, { path, json, readBody, 
         }
         primeWeeklySource({ ...old, ...body })
         result = repo.savePlan(body, req.panelUserId || 'master', id)
+      } else if (/^\/api\/panel\/subscription-plans\/\d+$/.test(path) && req.method === 'DELETE') {
+        const id = Number(path.split('/').pop())
+        if (!Number.isSafeInteger(id) || id < 1) throw subscriptionError('无效的订阅方案编号')
+        result = repo.deletePlan(id, req.panelUserId || 'master')
       } else if (path === '/api/panel/subscriptions' && req.method === 'POST') {
         result = { ids: repo.assign(body, req.panelUserId || 'master') }
       } else if (/^\/api\/panel\/subscriptions\/[^/]+$/.test(path) && req.method === 'PATCH') {

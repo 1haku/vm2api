@@ -18,6 +18,7 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Progress } from '@/components/ui/progress'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
 import { StatCard } from '@/components/stat-card'
 import { plaintextFromPayload } from '@/features/keys/key-format'
@@ -111,6 +112,7 @@ export function SubscriptionsPage() {
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('all')
   const [planOpen, setPlanOpen] = useState(false)
+  const [deletePlan, setDeletePlan] = useState<Plan | null>(null)
   const [editId, setEditId] = useState<number | null>(null)
   const [draft, setDraft] = useState(emptyPlan)
   const [wizard, setWizard] = useState<WizardPreset | null>(null)
@@ -181,6 +183,19 @@ export function SubscriptionsPage() {
     },
     onError: (e: Error) => toast.error(e.message),
   })
+  const removePlan = useMutation({
+    mutationFn: (id: number) =>
+      api(`/api/panel/subscription-plans/${id}`, { method: 'DELETE' }),
+    onSuccess: async () => {
+      setDeletePlan(null)
+      toast.success('已删除订阅方案')
+      await Promise.all([
+        refresh(),
+        qc.invalidateQueries({ queryKey: ['subscription-vms'] }),
+      ])
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
   const key = useMutation({
     mutationFn: (sub: Subscription) =>
       api('/api/panel/api-keys', {
@@ -214,6 +229,7 @@ export function SubscriptionsPage() {
           .includes(search.toLowerCase())) &&
       (filter === 'all' || s.status === filter)
   )
+  const selectable = visible.filter((s) => s.plan_status !== 'deleted')
   const active = items.filter(
     (s) => s.status === 'active' && s.plan_status === 'active'
   )
@@ -356,7 +372,7 @@ export function SubscriptionsPage() {
           </div>
           <div className='mb-3'>
             <BatchActions
-              items={visible.filter((s) => selected.includes(s.id))}
+              items={selectable.filter((s) => selected.includes(s.id))}
               onDone={() => setSelected([])}
             />
           </div>
@@ -370,15 +386,15 @@ export function SubscriptionsPage() {
                       className='size-4 accent-primary'
                       aria-label='选择当前结果（最多100个）'
                       checked={
-                        visible.length > 0 &&
-                        visible
+                        selectable.length > 0 &&
+                        selectable
                           .slice(0, 100)
                           .every((s) => selected.includes(s.id))
                       }
                       onChange={(e) =>
                         setSelected(
                           e.target.checked
-                            ? visible.slice(0, 100).map((s) => s.id)
+                            ? selectable.slice(0, 100).map((s) => s.id)
                             : []
                         )
                       }
@@ -406,7 +422,10 @@ export function SubscriptionsPage() {
                         type='checkbox'
                         className='size-4 accent-primary'
                         aria-label={`选择 ${s.username} ${s.plan_name}`}
-                        checked={selected.includes(s.id)}
+                        disabled={s.plan_status === 'deleted'}
+                        checked={
+                          s.plan_status !== 'deleted' && selected.includes(s.id)
+                        }
                         onChange={(e) =>
                           setSelected((v) =>
                             e.target.checked
@@ -461,9 +480,11 @@ export function SubscriptionsPage() {
                             : 'outline'
                         }
                       >
-                        {s.plan_status === 'disabled'
-                          ? '方案已停用'
-                          : statusName[s.status] || s.status}
+                        {s.plan_status === 'deleted'
+                          ? '方案已删除'
+                          : s.plan_status === 'disabled'
+                            ? '方案已停用'
+                            : statusName[s.status] || s.status}
                       </Badge>
                     </td>
                     <td className='min-w-44 p-4'>
@@ -479,7 +500,7 @@ export function SubscriptionsPage() {
                               创建密钥
                             </Button>
                           )}
-                        {admin && (
+                        {admin && s.plan_status !== 'deleted' && (
                           <>
                             {s.status === 'revoked' && (
                               <Button
@@ -613,6 +634,13 @@ export function SubscriptionsPage() {
               >
                 分配给用户
               </Button>
+              <Button
+                className='ml-2'
+                variant='ghost'
+                onClick={() => setDeletePlan(p)}
+              >
+                删除方案
+              </Button>
             </div>
           ))}
           {!plans.data?.items.length && (
@@ -649,6 +677,7 @@ export function SubscriptionsPage() {
                     revoked: '撤销',
                     plan_created: '创建方案',
                     plan_updated: '修改方案',
+                    plan_deleted: '删除方案',
                     official_weekly_reset: '跟随官方提前重置额度',
                     interrupted_reservation_released:
                       '中断请求待核查（已释放预留）',
@@ -665,6 +694,22 @@ export function SubscriptionsPage() {
           )}
         </div>
       )}
+      <ConfirmDialog
+        open={deletePlan !== null}
+        onOpenChange={(open) => {
+          if (!open && !removePlan.isPending) setDeletePlan(null)
+        }}
+        title={`删除订阅方案「${deletePlan?.name ?? ''}」？`}
+        desc='只有未分配用户、订阅均已到期或已撤销的方案可以删除。删除会解除方案的资源绑定，并保留历史订阅和用量。'
+        confirmText='删除方案'
+        cancelBtnText='取消'
+        destructive
+        isLoading={removePlan.isPending}
+        handleConfirm={() => {
+          if (deletePlan) removePlan.mutate(deletePlan.id)
+        }}
+      />
+
       <Dialog open={planOpen} onOpenChange={setPlanOpen}>
         <DialogContent className='max-h-[90vh] overflow-y-auto sm:max-w-xl'>
           <DialogHeader>
