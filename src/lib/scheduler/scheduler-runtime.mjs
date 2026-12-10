@@ -532,7 +532,7 @@ export function classifyErrorClass({
     return 'transport'
   }
   if (
-    /permanent_ban|account_banned|organization_disabled|oauth_revoked|invalid_grant|token_revoked|account_ineligible|verification_required|location_unsupported/.test(
+    /permanent_ban|account_banned|organization_disabled|oauth_revoked|invalid_grant|token_revoked|account_ineligible|account_suspended|account_tos_disabled|tos_violation/.test(
       sig,
     )
   ) {
@@ -561,7 +561,7 @@ export function classifyErrorClass({
   if (
     st === 401 ||
     st === 403 ||
-    /auth_error|authentication|unauthorized|permission_denied|oauth_required|credential_refresh_failed|oauth_refresh_failed|refresh_failed|invalid_refresh_token|credential_required/.test(
+    /auth_error|authentication|unauthorized|permission_denied|oauth_required|credential_refresh_failed|oauth_refresh_failed|refresh_failed|invalid_refresh_token|credential_required|verification_required|location_unsupported/.test(
       sig,
     )
   ) {

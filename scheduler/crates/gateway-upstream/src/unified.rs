@@ -46,6 +46,7 @@ use crate::log_fields::{
     resolve_gemini_logged_reasoning_effort, session_id_for_log,
 };
 use crate::media_materialize::{RemoteImageMaterializeOptions, materialize_remote_image_sources};
+use crate::output_limiter::ClientOutputLimiter;
 use crate::pricing::{
     AdvisorIterationUsage, ImageUsageInput, PriceCatalog, PricingChannelContext,
     UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush_for_request,
@@ -61,7 +62,7 @@ use gateway_ir::{
     DirectiveOrigin, DirectivePos, DirectiveRole, FlatBlock, FlatItem, FlatResultCollector,
     FlatRole, FlatStopReason, FlatStreamEvent, FlatToolDef, FlatUsage, NormalizedFlatRequest,
     OfficialCcOriginTier, ReminderWrapper, SealedBlob, SlotContext, SystemDirective, TargetChannel,
-    VendorProto, VendorSignature, WireProtocol,
+    ThinkingMode, VendorProto, VendorSignature, WireProtocol,
 };
 use gateway_platform::api_direct::{
     AnthropicApiDirectBuilder, GeminiApiDirectBuilder, OpenAiApiDirectBuilder,
@@ -77,7 +78,12 @@ use gateway_platform::codex_oauth::{
 use gateway_platform::gemini_native::{
     GeminiNativeBuilder, GeminiObservedToolCall, GeminiProviderResultMeta,
     GeminiUpstreamEventDecoder, derive_scoped_gemini_conversation_id_with_reset,
-    is_valid_gemini_conversation_id,
+    is_valid_gemini_conversation_id, resolve_gemini_default_google_search,
+};
+use gateway_platform::google_interactions::{
+    GoogleAiPlanConfig, GoogleAiPlanDefaultTransport, GoogleAiPlanTransportMode,
+    GoogleInteractionsBuilder, GoogleInteractionsErrorKind, GoogleInteractionsUpstreamEventDecoder,
+    classify_google_interactions_error, is_google_ai_plan_model, resolve_google_ai_plan_model,
 };
 use gateway_platform::{DecodeError, PlatformBuilder, UnfitFeatureKey, UpstreamEventDecoder};
 use gateway_proto::health_probe::{
@@ -139,8 +145,8 @@ use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, ClientSystemPolicy, ErrorClass, FailureReport, HeartbeatRequest,
-    ModelFamily, NodeKey, NodeType, PoolBindingMode, PoolId, PromptPolicySource, QuotaHeaders,
-    ReleaseOutcome, ResolvedPromptPolicy, SystemPromptMode,
+    ModelFamily, NodeKey, NodeType, PoolBindingMode, PoolId, PromptPolicySource, ProviderScope,
+    QuotaHeaders, ReleaseOutcome, ResolvedPromptPolicy, SystemPromptMode,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -352,6 +358,7 @@ impl EnabledTargetPlatforms {
             TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm => self.anthropic,
             TargetChannel::CodexOAuth => self.codex,
             TargetChannel::GeminiCrag => self.gemini,
+            TargetChannel::GoogleAiPlan => true,
             TargetChannel::ApiDirect(WireProtocol::Anthropic) => self.api || self.anthropic,
             TargetChannel::ApiDirect(WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses) => {
                 self.api || self.codex
@@ -420,6 +427,42 @@ impl InboundEndpointKind {
             }
             _ => true,
         }
+    }
+}
+
+/// Explicit request-level override for Gemini transport selection (standalone access point
+/// `/v1/google-ai-plan/*` or optional `x-vm2api-gemini-transport` header).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GeminiTransportOverride {
+    GoogleAiPlanOnly,
+    CragGeminiOnly,
+}
+
+/// Resolves an explicit Gemini transport override from the request path (`/v1/google-ai-plan/*`)
+/// or `x-vm2api-gemini-transport` header.
+pub fn resolve_gemini_transport_override(
+    path: &str,
+    headers: &HeaderMap,
+) -> Option<GeminiTransportOverride> {
+    let lower_path = path.trim().to_ascii_lowercase();
+    if lower_path == "/v1/google-ai-plan"
+        || lower_path.starts_with("/v1/google-ai-plan/")
+        || lower_path == "/google-ai-plan"
+        || lower_path.starts_with("/google-ai-plan/")
+    {
+        return Some(GeminiTransportOverride::GoogleAiPlanOnly);
+    }
+    let raw_hdr = headers
+        .get("x-vm2api-gemini-transport")
+        .and_then(|v| v.to_str().ok())?
+        .trim()
+        .to_ascii_lowercase();
+    match raw_hdr.as_str() {
+        "google_ai_plan" | "google-ai-plan" | "official" | "official_forward" => {
+            Some(GeminiTransportOverride::GoogleAiPlanOnly)
+        }
+        "craggemini" | "crag" | "native" => Some(GeminiTransportOverride::CragGeminiOnly),
+        _ => None,
     }
 }
 
@@ -1245,6 +1288,7 @@ enum AnyUpstreamDecoder {
     Responses(ResponsesUpstreamEventDecoder),
     OpenAiChat(OpenAiChatUpstreamEventDecoder),
     Gemini(Box<GeminiUpstreamEventDecoder>),
+    GoogleInteractions(Box<GoogleInteractionsUpstreamEventDecoder>),
 }
 
 impl AnyUpstreamDecoder {
@@ -1259,6 +1303,7 @@ impl AnyUpstreamDecoder {
             Self::Responses(d) => d.decode_chunk(event, data, out),
             Self::OpenAiChat(d) => d.decode_chunk(event, data, out),
             Self::Gemini(d) => d.decode_chunk(event, data, out),
+            Self::GoogleInteractions(d) => d.decode_chunk(event, data, out),
         }
     }
 
@@ -1268,6 +1313,7 @@ impl AnyUpstreamDecoder {
             Self::Responses(d) => d.finish(out),
             Self::OpenAiChat(d) => d.finish(out),
             Self::Gemini(d) => d.finish(out),
+            Self::GoogleInteractions(d) => d.finish(out),
         }
     }
 
@@ -1280,7 +1326,7 @@ impl AnyUpstreamDecoder {
             Self::Anthropic(_) => WireProtocol::Anthropic,
             Self::Responses(_) => WireProtocol::OpenAiResponses,
             Self::OpenAiChat(_) => WireProtocol::OpenAiChat,
-            Self::Gemini(_) => WireProtocol::Gemini,
+            Self::Gemini(_) | Self::GoogleInteractions(_) => WireProtocol::Gemini,
         }
     }
 
@@ -2822,77 +2868,107 @@ fn make_client_stream_encoder(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Events update the active stream's encoding, restoration, and observation state"
+    reason = "Events update the active stream's encoding, restoration, limiter, and observation state"
 )]
 fn encode_stream_events(
     raw_events: Vec<FlatStreamEvent>,
     restorer: &mut SseRedactionRestorer,
+    limiter: &mut Option<ClientOutputLimiter>,
     encoder: &mut dyn ClientStreamEncoder,
     usage: &mut FlatUsage,
     collector: &mut Option<FlatResultCollector>,
     saw_error_event: &mut bool,
     saw_refusal: &mut bool,
+    observed_stop_reason: &mut Option<String>,
     id_map: &AttemptIdMap,
 ) -> BytesMut {
     let mut out_bytes = BytesMut::new();
-    for mut event in raw_events {
-        let mut pre_flushed = Vec::new();
-        restorer.restore_stream_event(&mut event, id_map, &mut pre_flushed);
-        for flushed in pre_flushed {
-            if let Some(collector) = collector.as_mut() {
-                collector.push(flushed.clone());
-            }
-            let _ = encoder.encode(flushed, &mut out_bytes);
-        }
+    let mut emit_one = |event: FlatStreamEvent| {
         if let FlatStreamEvent::Usage(ref event_usage) = event {
             usage.merge_from(event_usage);
         }
         if matches!(event, FlatStreamEvent::Error(_)) {
             *saw_error_event = true;
         }
-        if matches!(
-            event,
-            FlatStreamEvent::Stop {
-                reason: FlatStopReason::Refusal,
-                ..
+        if let FlatStreamEvent::Stop { ref reason, .. } = event {
+            if *reason == FlatStopReason::Refusal {
+                *saw_refusal = true;
             }
-        ) {
-            *saw_refusal = true;
+            if let Some(sr) = flat_stop_reason_to_log(reason) {
+                *observed_stop_reason = Some(sr);
+            }
         }
         if let Some(collector) = collector.as_mut() {
             collector.push(event.clone());
         }
         let _ = encoder.encode(event, &mut out_bytes);
+    };
+
+    for mut event in raw_events {
+        if limiter
+            .as_ref()
+            .is_some_and(ClientOutputLimiter::is_triggered)
+        {
+            break;
+        }
+        let mut pre_flushed = Vec::new();
+        restorer.restore_stream_event(&mut event, id_map, &mut pre_flushed);
+        if let Some(lim) = limiter.as_mut() {
+            let mut filtered = Vec::new();
+            for flushed in pre_flushed {
+                lim.push_event(flushed, &mut filtered);
+            }
+            lim.push_event(event, &mut filtered);
+            for ev in filtered {
+                emit_one(ev);
+            }
+            if lim.is_triggered() {
+                break;
+            }
+        } else {
+            for flushed in pre_flushed {
+                emit_one(flushed);
+            }
+            emit_one(event);
+        }
     }
     out_bytes
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "EOF output shares the active stream's encoding, restoration, and collection state"
+    reason = "EOF output shares the active stream's encoding, restoration, limiter, and collection state"
 )]
 async fn flush_stream_tail(
     tx: &mpsc::Sender<Bytes>,
     tail_events: Vec<FlatStreamEvent>,
     restorer: &mut SseRedactionRestorer,
+    limiter: &mut Option<ClientOutputLimiter>,
     encoder: &mut dyn ClientStreamEncoder,
     usage: &mut FlatUsage,
     collector: &mut Option<FlatResultCollector>,
     saw_error_event: &mut bool,
     saw_refusal: &mut bool,
+    observed_stop_reason: &mut Option<String>,
     id_map: &AttemptIdMap,
     truncated: bool,
     mut debug_resp_tap: Option<&mut DebugResponseCapture>,
 ) -> Result<(), mpsc::error::SendError<Bytes>> {
-    if !tail_events.is_empty() {
+    if !tail_events.is_empty()
+        && !limiter
+            .as_ref()
+            .is_some_and(ClientOutputLimiter::is_triggered)
+    {
         let tail_bytes = encode_stream_events(
             tail_events,
             restorer,
+            limiter,
             encoder,
             usage,
             collector,
             saw_error_event,
             saw_refusal,
+            observed_stop_reason,
             id_map,
         );
         if !tail_bytes.is_empty() {
@@ -2905,22 +2981,48 @@ async fn flush_stream_tail(
     }
 
     // Defensive flush in case upstream closed cleanly without an explicit `Stop` event.
-    let mut remaining_events = Vec::new();
-    restorer.flush_remaining(id_map, &mut remaining_events);
-    if !remaining_events.is_empty() {
-        let mut remaining_bytes = BytesMut::new();
-        for event in remaining_events {
-            if let Some(collector) = collector.as_mut() {
-                collector.push(event.clone());
+    if !limiter
+        .as_ref()
+        .is_some_and(ClientOutputLimiter::is_triggered)
+    {
+        let mut remaining_events = Vec::new();
+        restorer.flush_remaining(id_map, &mut remaining_events);
+        let final_remaining = if let Some(lim) = limiter.as_mut() {
+            let mut filtered = Vec::new();
+            for ev in remaining_events {
+                lim.push_event(ev, &mut filtered);
             }
-            let _ = encoder.encode(event, &mut remaining_bytes);
-        }
-        if !remaining_bytes.is_empty() {
-            let frozen = remaining_bytes.freeze();
-            if let Some(tap) = debug_resp_tap.as_deref_mut() {
-                tap.push_bytes(&frozen);
+            lim.flush_eof(&mut filtered);
+            filtered
+        } else {
+            remaining_events
+        };
+        if !final_remaining.is_empty() {
+            let mut remaining_bytes = BytesMut::new();
+            for event in final_remaining {
+                if let FlatStreamEvent::Usage(ref event_usage) = event {
+                    usage.merge_from(event_usage);
+                }
+                if let FlatStreamEvent::Stop { ref reason, .. } = event {
+                    if *reason == FlatStopReason::Refusal {
+                        *saw_refusal = true;
+                    }
+                    if let Some(sr) = flat_stop_reason_to_log(reason) {
+                        *observed_stop_reason = Some(sr);
+                    }
+                }
+                if let Some(collector) = collector.as_mut() {
+                    collector.push(event.clone());
+                }
+                let _ = encoder.encode(event, &mut remaining_bytes);
             }
-            tx.send(frozen).await?;
+            if !remaining_bytes.is_empty() {
+                let frozen = remaining_bytes.freeze();
+                if let Some(tap) = debug_resp_tap.as_deref_mut() {
+                    tap.push_bytes(&frozen);
+                }
+                tx.send(frozen).await?;
+            }
         }
     }
 
@@ -3462,27 +3564,24 @@ fn proto_to_ir_cache_ttl(ttl: ProtoCacheTtl) -> gateway_ir::CacheTtl {
 
 fn resolve_proto_cache_ttl(draft: &AttemptDraft, routing_raw: &Value) -> ProtoCacheTtl {
     for t in draft.tools() {
-        if let Some(ttl) = t.cache_ttl {
-            return match ttl {
-                gateway_ir::CacheTtl::FiveMin => ProtoCacheTtl::FiveMin,
-                gateway_ir::CacheTtl::OneHour => ProtoCacheTtl::OneHour,
-            };
+        match t.cache_ttl {
+            Some(gateway_ir::CacheTtl::FiveMin) => return ProtoCacheTtl::FiveMin,
+            Some(gateway_ir::CacheTtl::OneHour) => return ProtoCacheTtl::OneHour,
+            Some(gateway_ir::CacheTtl::Omitted) | None => {}
         }
     }
     for d in draft.directives() {
-        if let Some(ttl) = d.cache_ttl() {
-            return match ttl {
-                gateway_ir::CacheTtl::FiveMin => ProtoCacheTtl::FiveMin,
-                gateway_ir::CacheTtl::OneHour => ProtoCacheTtl::OneHour,
-            };
+        match d.cache_ttl() {
+            Some(gateway_ir::CacheTtl::FiveMin) => return ProtoCacheTtl::FiveMin,
+            Some(gateway_ir::CacheTtl::OneHour) => return ProtoCacheTtl::OneHour,
+            Some(gateway_ir::CacheTtl::Omitted) | None => {}
         }
     }
     for it in draft.items() {
-        if let Some(ttl) = it.cache_ttl {
-            return match ttl {
-                gateway_ir::CacheTtl::FiveMin => ProtoCacheTtl::FiveMin,
-                gateway_ir::CacheTtl::OneHour => ProtoCacheTtl::OneHour,
-            };
+        match it.cache_ttl {
+            Some(gateway_ir::CacheTtl::FiveMin) => return ProtoCacheTtl::FiveMin,
+            Some(gateway_ir::CacheTtl::OneHour) => return ProtoCacheTtl::OneHour,
+            Some(gateway_ir::CacheTtl::Omitted) | None => {}
         }
     }
     if let Some(ttl) = draft
@@ -3673,6 +3772,7 @@ fn run_sanitizer_with_prefix_cache(
             Some((ch, "gemini", scoped_key, pol_digest))
         }
         TargetChannel::CodexOAuth
+        | TargetChannel::GoogleAiPlan
         | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
         | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => None,
     };
@@ -3745,6 +3845,10 @@ fn run_sanitizer_with_prefix_cache(
         }
         TargetChannel::GeminiCrag | TargetChannel::ApiDirect(WireProtocol::Gemini) => {
             GeminiWafPreSanitizer::new(gemini_cfg.clone()).sanitize(draft, slot_ctx)?;
+        }
+        TargetChannel::GoogleAiPlan => {
+            // Official Google AI Plan forwarding does not apply CRAGGemini Antigravity WAF
+            // scrubbing; system prompt rewriting happens cleanly inside GoogleInteractionsBuilder.
         }
     }
 
@@ -4380,8 +4484,143 @@ impl FailoverRunner {
                             .as_ref()
                             .is_some_and(Vec::is_empty)
                     }));
+        let gemini_transport_override = resolve_gemini_transport_override(&ctx.path, &ctx.headers);
+        let gap_client = self.google_ai_plan_client().cloned();
+        let gap_config = gap_client
+            .as_ref()
+            .map(|c| c.current_config())
+            .unwrap_or_else(|| GoogleAiPlanConfig::from_routing_json(&routing_snap.raw));
+
+        // Standalone Google AI Plan access point (`/v1/google-ai-plan/*` or
+        // `x-vm2api-gemini-transport: google_ai_plan`) validates authz, model & client upfront and
+        // NEVER falls back to Node `.mjs` or CRAGGemini.
+        if gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly) {
+            if !panel_diagnostics && !ctx.api_key.is_master_session() {
+                if key_cat == "api" {
+                    let err = CanonicalStreamError {
+                        code: CompactString::const_new("gemini_key_required"),
+                        message:
+                            "API-only key is not authorized for Google AI Plan OAuth access point"
+                                .to_owned(),
+                        status: 403,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    };
+                    return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                        inbound_proto,
+                        &err,
+                    )));
+                }
+                let default_virtual = CompactString::const_new("__virtual_gemini__");
+                let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
+                    ctx.api_key.resolve_scheduler_pool_scope(&default_virtual);
+                let is_pool_bound = matches!(pool_binding_mode, PoolBindingMode::StrictPool)
+                    || !allowed_pool_ids.is_empty()
+                    || ctx.api_key.has_pool_binding();
+                if let Some(req_pid) = requested_pool_hdr {
+                    if is_pool_bound
+                        && !allowed_pool_ids.iter().any(|p| p.as_str() == req_pid)
+                        && default_pool_id.as_deref() != Some(req_pid)
+                    {
+                        let err = CanonicalStreamError {
+                            code: CompactString::const_new("pool_forbidden"),
+                            message: format!("API key cannot access pool '{req_pid}'"),
+                            status: 403,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        };
+                        return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                            inbound_proto,
+                            &err,
+                        )));
+                    }
+                }
+                if is_pool_bound || explicit_pool.is_some() {
+                    let snap = self.engine().config_snapshot();
+                    let resolved_pid = explicit_pool.clone().or(default_pool_id);
+                    let pool_err: Option<(&'static str, String)> = match resolved_pid.as_deref() {
+                        None => Some((
+                            "pool_unavailable",
+                            "API key has strict pool binding with no allowed Gemini pool"
+                                .to_owned(),
+                        )),
+                        Some(pid) => match snap.get_pool(pid) {
+                            None => Some((
+                                "pool_unavailable",
+                                format!("Pool '{pid}' is not configured"),
+                            )),
+                            Some(pool) if !pool.enabled => {
+                                Some(("pool_disabled", format!("Pool '{pid}' is disabled")))
+                            }
+                            Some(pool)
+                                if !matches!(
+                                    pool.provider_scope,
+                                    ProviderScope::Google | ProviderScope::Mixed
+                                ) && !pool
+                                    .members
+                                    .iter()
+                                    .any(|m| m.enabled && m.node_type == NodeType::GeminiEnv) =>
+                            {
+                                Some((
+                                    "gemini_key_required",
+                                    format!(
+                                        "Pool '{pid}' does not provide Gemini / Google AI Plan access"
+                                    ),
+                                ))
+                            }
+                            Some(_) => None,
+                        },
+                    };
+                    if let Some((code, message)) = pool_err {
+                        let err = CanonicalStreamError {
+                            code: CompactString::const_new(code),
+                            message,
+                            status: 403,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        };
+                        return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                            inbound_proto,
+                            &err,
+                        )));
+                    }
+                }
+            }
+            if !is_google_ai_plan_model(&facts.requested_model) {
+                let err = CanonicalStreamError {
+                    code: CompactString::const_new("model_not_available_on_google_ai_plan"),
+                    message: format!(
+                        "{} is not available on the Google AI Ultra plan. Choose another model.",
+                        facts.requested_model
+                    ),
+                    status: 400,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    inbound_proto,
+                    &err,
+                )));
+            }
+            if gap_client.is_none() {
+                let err = CanonicalStreamError {
+                    code: CompactString::const_new("google_ai_plan_unavailable"),
+                    message: "Google AI Plan client is not initialized on this gateway".to_owned(),
+                    status: 503,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    inbound_proto,
+                    &err,
+                )));
+            }
+        }
+
         let origin_pool_id: PoolId = explicit_pool.clone().unwrap_or_else(|| {
-            if prefer_virtual_api_pool {
+            if gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly) {
+                CompactString::const_new("__virtual_gemini__")
+            } else if prefer_virtual_api_pool {
                 CompactString::const_new("__virtual_api__")
             } else {
                 CompactString::from(default_virtual_pool)
@@ -4391,9 +4630,11 @@ impl FailoverRunner {
         // Step 1c: Platform cutover gate — smoothly fall back to hosted Node `:8788` if target
         // platform is not enabled in `KIN_RUST_DATAPLANE_PLATFORMS` (evaluated BEFORE inbound
         // policy gates so disabled platforms transparently delegate to Node).
-        if !ctx
-            .enabled_platforms
-            .allows_family_or_api(model_family, ctx.enabled_platforms.api)
+        // Standalone Google AI Plan access point is strictly Rust-native and never falls back to Node.
+        if gemini_transport_override != Some(GeminiTransportOverride::GoogleAiPlanOnly)
+            && !ctx
+                .enabled_platforms
+                .allows_family_or_api(model_family, ctx.enabled_platforms.api)
         {
             return Ok(UnifiedExecutionOutcome::FallbackToNode);
         }
@@ -4455,11 +4696,13 @@ impl FailoverRunner {
             if !group_allows_family {
                 let (code, message) = if model_family == ModelFamily::Gemini
                     && key_cat != "api"
-                    && matches!(
-                        ctx.endpoint_kind,
-                        InboundEndpointKind::Gemini { .. }
-                            | InboundEndpointKind::OpenAiResponsesCompact
-                    ) {
+                    && (gemini_transport_override
+                        == Some(GeminiTransportOverride::GoogleAiPlanOnly)
+                        || matches!(
+                            ctx.endpoint_kind,
+                            InboundEndpointKind::Gemini { .. }
+                                | InboundEndpointKind::OpenAiResponsesCompact
+                        )) {
                     (
                         CompactString::const_new("gemini_key_required"),
                         "This endpoint requires a Gemini or all-access API key.".to_owned(),
@@ -4540,19 +4783,22 @@ impl FailoverRunner {
         // Step 1c1c: Enforce live `routing.codex.{enabled, protocols, convert, clients}` and
         // `routing.gemini.{enabled, protocols}` policy gates (`handle-codex.mjs:860-904`,
         // `codex-restriction.mjs:11-44`, `gemini/routes.mjs:7054`).
-        if let Err(err) = crate::routing_gates::evaluate_platform_routing_gates(
-            model_family,
-            &ctx.endpoint_kind,
-            origin_pool_id.as_str(),
-            panel_diagnostics,
-            &ctx.headers,
-            &ctx.raw_body,
-            &routing_snap.raw,
-        ) {
-            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
-                inbound_proto,
-                &err,
-            )));
+        // Standalone Google AI Plan access point works even when CRAGGemini (`routing.gemini.enabled`) is off.
+        if gemini_transport_override != Some(GeminiTransportOverride::GoogleAiPlanOnly) {
+            if let Err(err) = crate::routing_gates::evaluate_platform_routing_gates(
+                model_family,
+                &ctx.endpoint_kind,
+                origin_pool_id.as_str(),
+                panel_diagnostics,
+                &ctx.headers,
+                &ctx.raw_body,
+                &routing_snap.raw,
+            ) {
+                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    inbound_proto,
+                    &err,
+                )));
+            }
         }
 
         // Step 1c2: Inbound dual-gates (`BlockedClient`, `ClaudeDesktopProbe`, `claude_code_only`)
@@ -4982,12 +5228,15 @@ impl FailoverRunner {
                 }
             };
 
-        // Step 1e: Local token-counting endpoints (`/v1/responses/input_tokens`, Gemini `:countTokens`)
-        // short-circuit cleanly with exact per-protocol response schemas (#22 Rule 6).
-        // Anthropic `/v1/messages/count_tokens` continues into the peek-only upstream forwarding path below.
-        if ctx.endpoint_kind.is_count_tokens()
-            && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
-        {
+        // Step 1e: Local token-counting endpoints (`/v1/responses/input_tokens`, Gemini `:countTokens`,
+        // AND Anthropic `/v1/messages/count_tokens` targeting Gemini / Google AI Plan which have no
+        // Anthropic count_tokens upstream) short-circuit cleanly with exact per-protocol response
+        // schemas (#22 Rule 6) without burning an upstream generation request.
+        let local_count_tokens = ctx.endpoint_kind.is_count_tokens()
+            && (ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
+                || model_family == ModelFamily::Gemini
+                || gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly));
+        if local_count_tokens {
             let mut parsed = match parse_normalized_for_endpoint(
                 &ctx.endpoint_kind,
                 &ctx.raw_body,
@@ -5003,6 +5252,7 @@ impl FailoverRunner {
             self.previous_responses().expand_into_request(&mut parsed);
             let tokens = estimate_flat_request_input_tokens(&parsed);
             let rendered = match ctx.endpoint_kind {
+                InboundEndpointKind::AnthropicCountTokens => render_anthropic_count_tokens(tokens),
                 InboundEndpointKind::OpenAiResponsesInputTokens => {
                     render_responses_input_tokens(tokens)
                 }
@@ -5137,6 +5387,20 @@ impl FailoverRunner {
             None
         };
         let mut attempt_model_gated_nodes: Vec<NodeKey> = Vec::new();
+        let gap_canonical_model =
+            resolve_google_ai_plan_model(facts.requested_model.as_str()).map(|(spec, _)| spec.id);
+        let is_model_only_from_overlay =
+            |snap: &scheduler_core::snapshot::IndexedSnapshot, node_key: &str| -> bool {
+                snap.is_model_only_from_overlay(node_key, facts.requested_model.as_str())
+                    || gap_canonical_model
+                        .is_some_and(|canon| snap.is_model_only_from_overlay(node_key, canon))
+            };
+        let sched_model =
+            if gemini_transport_override != Some(GeminiTransportOverride::CragGeminiOnly) {
+                gap_canonical_model.unwrap_or(facts.requested_model.as_str())
+            } else {
+                facts.requested_model.as_str()
+            };
 
         let build_acq_req = |attempt_no: u32,
                              mut excluded: Vec<NodeKey>,
@@ -5161,9 +5425,16 @@ impl FailoverRunner {
             };
             let (sched_owner_id, strict_tenant_only) =
                 ctx.api_key.resolve_scheduler_owner_scope(panel_diagnostics);
-            let allowed_models = ctx
-                .api_key
-                .effective_scheduler_allowed_models(&facts.requested_model);
+            let mut allowed_models = ctx.api_key.effective_scheduler_allowed_models(sched_model);
+            if sched_model != facts.requested_model.as_str()
+                && ctx.api_key.allows_model(&facts.requested_model)
+                && !allowed_models.is_empty()
+                && !allowed_models
+                    .iter()
+                    .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(sched_model))
+            {
+                allowed_models.push(CompactString::from(sched_model));
+            }
             let lower_model = facts.requested_model.to_ascii_lowercase();
             let now_ms = self.engine().now_ms();
             let mut model_gated_node_keys = collect_model_gated_nodes_for_request(
@@ -5181,6 +5452,66 @@ impl FailoverRunner {
             for nk in &model_gated_node_keys {
                 if pinned_node_key.as_ref() != Some(nk) && !excluded.contains(nk) {
                     excluded.push(nk.clone());
+                }
+            }
+            // Google AI Plan / dual-transport candidate filtering:
+            // - Standalone `GoogleAiPlanOnly`: only GeminiEnv accounts with ready Google AI Plan OAuth credentials.
+            // - Explicit `CragGeminiOnly`: exclude standalone-only Google AI Plan accounts.
+            // - Normal routes: exclude standalone-only or strict `google_ai_plan` accounts when the
+            //   requested model is outside the 4-model catalog or Google AI Plan OAuth is not ready.
+            if let Some(ref gap) = gap_client {
+                let gap_store = gap.store();
+                let model_in_gap_catalog = is_google_ai_plan_model(facts.requested_model.as_str());
+                let snap = self.engine().config_snapshot();
+                let snap_nodes = &snap.raw.nodes;
+                for n in snap_nodes {
+                    if pinned_node_key.as_ref() == Some(&n.node_key) {
+                        continue;
+                    }
+                    let should_exclude = match gemini_transport_override {
+                        Some(GeminiTransportOverride::GoogleAiPlanOnly) => {
+                            n.node_type != NodeType::GeminiEnv
+                                || !gap_store.is_account_ready(n.node_id.as_str())
+                        }
+                        Some(GeminiTransportOverride::CragGeminiOnly) => {
+                            n.node_type == NodeType::GeminiEnv
+                                && (gap_store.is_standalone_env(n.node_id.as_str())
+                                    || self.engine().is_node_crag_unavailable(n.node_key.as_str())
+                                    || is_model_only_from_overlay(&snap, n.node_key.as_str()))
+                        }
+                        None => {
+                            if n.node_type == NodeType::GeminiEnv {
+                                let eid = n.node_id.as_str();
+                                let is_standalone = gap_store.is_standalone_env(eid);
+                                let strict_gap = gap_store.get_transport_mode(eid)
+                                    == GoogleAiPlanTransportMode::GoogleAiPlan;
+                                if is_standalone || strict_gap {
+                                    !model_in_gap_catalog || !gap_store.is_account_ready(eid)
+                                } else {
+                                    let (planned_ch, _) = resolve_gemini_target_channel_plan(
+                                        eid,
+                                        facts.requested_model.as_str(),
+                                        None,
+                                        Some(gap.as_ref()),
+                                        &gap_config,
+                                    );
+                                    planned_ch == TargetChannel::GeminiCrag
+                                        && (self
+                                            .engine()
+                                            .is_node_crag_unavailable(n.node_key.as_str())
+                                            || is_model_only_from_overlay(
+                                                &snap,
+                                                n.node_key.as_str(),
+                                            ))
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if should_exclude && !excluded.contains(&n.node_key) {
+                        excluded.push(n.node_key.clone());
+                    }
                 }
             }
             let skip_session_gate = is_anthropic_count_tokens
@@ -5215,7 +5546,7 @@ impl FailoverRunner {
                     strict_tenant_only,
                     allowed_node_keys,
                 },
-                model: CompactString::from(facts.requested_model.as_str()),
+                model: CompactString::from(sched_model),
                 model_family,
                 protocol: CompactString::from(inbound_proto.as_str()),
                 // On failover `switch_to` (`attempt_no > 1`), clear sticky `machine_id` so a bad/full
@@ -5347,12 +5678,36 @@ impl FailoverRunner {
                 active_guard.set_exit_id(attempt_exit_id.clone());
             }
 
-            let target_channel = resolve_target_channel(
-                node.node_type,
-                inbound_proto,
-                vm_rec.as_deref(),
-                ep_rec.as_deref(),
-            );
+            let (initial_target_channel, allow_fallback_to_crag) =
+                if node.node_type == NodeType::GeminiEnv {
+                    let (ch, raw_fallback) = resolve_gemini_target_channel_plan(
+                        node.node_id.as_str(),
+                        facts.requested_model.as_str(),
+                        gemini_transport_override,
+                        gap_client.as_deref(),
+                        &gap_config,
+                    );
+                    let can_fallback_to_crag = raw_fallback
+                        && !self
+                            .engine()
+                            .is_node_crag_unavailable(node.node_key.as_str())
+                        && !is_model_only_from_overlay(
+                            &self.engine().config_snapshot(),
+                            node.node_key.as_str(),
+                        );
+                    (ch, can_fallback_to_crag)
+                } else {
+                    (
+                        resolve_target_channel(
+                            node.node_type,
+                            inbound_proto,
+                            vm_rec.as_deref(),
+                            ep_rec.as_deref(),
+                        ),
+                        false,
+                    )
+                };
+            let mut target_channel = initial_target_channel;
             // If the selected target channel belongs to a platform not enabled in
             // `KIN_RUST_DATAPLANE_PLATFORMS` on the initial attempt, release lease and fall back to Node!
             if attempt_idx == 1 && !ctx.enabled_platforms.allows_target_channel(target_channel) {
@@ -5533,6 +5888,7 @@ impl FailoverRunner {
             // self-heal, Anthropic Sticky Rejected Betas 400 strip-and-retry, AND intra-endpoint
             // `ApiEndpoint` multi-subkey rotation on retryable errors!
             let mut codex_schema_retried = false;
+            let mut auto_fallback_to_crag_used = false;
             let mut beta_strip_retries = 0u8;
             let mut excluded_sub_keys: HashSet<String> = HashSet::new();
             let max_sub_key_retries = ep_rec
@@ -5544,6 +5900,7 @@ impl FailoverRunner {
                 .is_some_and(|hk| *hk == node.node_key);
             let mut hop_in_slot = 0usize;
             loop {
+                slot_ctx.channel = target_channel;
                 total_hops += 1;
                 hop_in_slot += 1;
                 let hop_started_at = Instant::now();
@@ -6047,6 +6404,20 @@ impl FailoverRunner {
                             return Ok(UnifiedExecutionOutcome::Immediate(rendered_err));
                         }
                         Err(e) => {
+                            if target_channel == TargetChannel::GoogleAiPlan
+                                && allow_fallback_to_crag
+                                && !auto_fallback_to_crag_used
+                            {
+                                tracing::warn!(
+                                    request_id = %ctx.request_id,
+                                    env_id = %node.node_id,
+                                    error = %e,
+                                    "google_ai_plan dispatch failed; auto-falling back to craggemini on same account"
+                                );
+                                auto_fallback_to_crag_used = true;
+                                target_channel = TargetChannel::GeminiCrag;
+                                continue;
+                            }
                             if matches!(target_channel, TargetChannel::ApiDirect(_)) {
                                 if let (Some(ep), Some(kid)) = (
                                     ep_rec.as_ref(),
@@ -6262,11 +6633,110 @@ impl FailoverRunner {
                         continue;
                     }
 
+                    let is_ctx_overflow_precheck = is_context_length_exceeded_message(&err_text);
+                    if target_channel == TargetChannel::GoogleAiPlan
+                        && allow_fallback_to_crag
+                        && !auto_fallback_to_crag_used
+                        && !is_ctx_overflow_precheck
+                    {
+                        tracing::warn!(
+                            request_id = %ctx.request_id,
+                            env_id = %node.node_id,
+                            status = up_status.as_u16(),
+                            "google_ai_plan returned non-2xx; auto-falling back to craggemini on same account"
+                        );
+                        auto_fallback_to_crag_used = true;
+                        target_channel = TargetChannel::GeminiCrag;
+                        continue;
+                    }
+
                     let is_gemini_channel = matches!(
                         target_channel,
-                        TargetChannel::GeminiCrag | TargetChannel::ApiDirect(WireProtocol::Gemini)
+                        TargetChannel::GeminiCrag
+                            | TargetChannel::GoogleAiPlan
+                            | TargetChannel::ApiDirect(WireProtocol::Gemini)
                     );
-                    let class = if is_gemini_channel {
+                    let mut gap_cooldown_scope: Option<CompactString> = None;
+                    let mut gap_classified_message: Option<String> = None;
+                    let class = if target_channel == TargetChannel::GoogleAiPlan {
+                        let classified = classify_google_interactions_error(
+                            up_status.as_u16(),
+                            &up_headers,
+                            &err_text,
+                            &upstream_model,
+                        );
+                        gap_classified_message = Some(classified.message.clone());
+                        let (err_class, retryable, retry_same, reason_code) = match classified.kind
+                        {
+                            GoogleInteractionsErrorKind::RateLimitPerMinute => (
+                                ErrorClass::RateLimit429,
+                                true,
+                                false,
+                                "google_ai_plan_rate_limit",
+                            ),
+                            GoogleInteractionsErrorKind::DailyLimitReached => {
+                                gap_cooldown_scope =
+                                    Some(CompactString::from(upstream_model.as_str()));
+                                (
+                                    ErrorClass::QuotaExhausted,
+                                    true,
+                                    false,
+                                    "google_ai_plan_daily_limit",
+                                )
+                            }
+                            GoogleInteractionsErrorKind::ModelNotOnPlan => (
+                                ErrorClass::RequestProtocol,
+                                false,
+                                false,
+                                "google_ai_plan_model_not_on_plan",
+                            ),
+                            GoogleInteractionsErrorKind::ReauthRequired => (
+                                ErrorClass::AuthError,
+                                true,
+                                false,
+                                "google_ai_plan_reauth_required",
+                            ),
+                            GoogleInteractionsErrorKind::ServiceDisabled => (
+                                ErrorClass::RequestProtocol,
+                                false,
+                                false,
+                                "google_ai_plan_service_disabled",
+                            ),
+                            GoogleInteractionsErrorKind::PlanIneligible => (
+                                ErrorClass::AuthError,
+                                true,
+                                false,
+                                "google_ai_plan_ineligible",
+                            ),
+                            GoogleInteractionsErrorKind::Other => {
+                                let base = classify_gemini_upstream_response(
+                                    up_status,
+                                    &up_headers,
+                                    Some(&err_text),
+                                    self.engine().now_ms(),
+                                );
+                                (
+                                    base.error_class,
+                                    base.retryable,
+                                    base.retry_same_account,
+                                    "google_ai_plan_upstream_error",
+                                )
+                            }
+                        };
+                        crate::quota_headers::UpstreamHttpClassification {
+                            error_class: err_class,
+                            reason: CompactString::const_new(reason_code),
+                            retryable,
+                            retry_same_account: retry_same,
+                            retry_after_sec: classified.retry_after_secs,
+                            auth_dead: matches!(
+                                classified.kind,
+                                GoogleInteractionsErrorKind::ReauthRequired
+                                    | GoogleInteractionsErrorKind::PlanIneligible
+                            ),
+                            refusal: false,
+                        }
+                    } else if is_gemini_channel {
                         classify_gemini_upstream_response(
                             up_status,
                             &up_headers,
@@ -6299,6 +6769,7 @@ impl FailoverRunner {
                                     "openai"
                                 }
                                 TargetChannel::GeminiCrag
+                                | TargetChannel::GoogleAiPlan
                                 | TargetChannel::ApiDirect(WireProtocol::Gemini) => "gemini",
                                 _ => "anthropic",
                             };
@@ -6315,11 +6786,12 @@ impl FailoverRunner {
                         }
                     }
 
-                    // Google 429 failover + poison stop-loss:
+                    // Google 429 failover + optional poison stop-loss (default off):
                     // Cool the failing account and switch to another healthy account first;
-                    // only trigger session stop-loss if multiple distinct accounts hit the same
-                    // 429 (poison request) or no switch budget remains.
-                    if gemini_ban_eligible_429 {
+                    // only trigger session stop-loss when `refusal_gemini_429_block_enabled` is
+                    // explicitly enabled and multiple distinct accounts hit the same 429 or no
+                    // switch budget remains.
+                    if gemini_ban_eligible_429 && self.pre_dispatch().gemini_429_block_enabled() {
                         gemini_429_nodes_hit.insert(node.node_key.clone());
                         if gemini_429_nodes_hit.len() >= 2 || !can_switch_next(distinct_nodes.len())
                         {
@@ -6398,7 +6870,9 @@ impl FailoverRunner {
                     }
                     let canonical = CanonicalStreamError {
                         code: class.reason.clone(),
-                        message: extract_readable_upstream_error(&err_text, up_status),
+                        message: gap_classified_message.unwrap_or_else(|| {
+                            extract_readable_upstream_error(&err_text, up_status)
+                        }),
                         status: up_status.as_u16(),
                         retryable: class.retryable && !is_ctx_overflow,
                         is_context_length_exceeded: is_ctx_overflow,
@@ -6406,9 +6880,15 @@ impl FailoverRunner {
 
                     // Persist upstream 400/403/422 policy refusals & blockable 400 session cooldowns
                     // back into the Risk DB (`refusal_device_blocks` / `refusal_session_blocks`).
+                    let skip_gap_refusal = target_channel == TargetChannel::GoogleAiPlan
+                        && matches!(
+                            canonical.code.as_str(),
+                            "google_ai_plan_service_disabled" | "google_ai_plan_model_not_on_plan"
+                        );
                     if matches!(up_status.as_u16(), 400 | 403 | 422)
                         && !is_ctx_overflow
                         && !canonical.retryable
+                        && !skip_gap_refusal
                     {
                         let risk_principal = RiskPrincipal {
                             api_key_id: Some(ctx.api_key.id.clone()),
@@ -6449,7 +6929,8 @@ impl FailoverRunner {
                         error_class: failure_error_class,
                         retry_after_sec: class.retry_after_sec,
                         quota_headers: non_2xx_quota_headers,
-                        cooldown_scope: is_individual_quota.then(|| CompactString::const_new("*")),
+                        cooldown_scope: gap_cooldown_scope
+                            .or_else(|| is_individual_quota.then(|| CompactString::const_new("*"))),
                         retry_same_account: class.retry_same_account,
                     };
                     let attempt_log = make_attempt_log(
@@ -6654,6 +7135,26 @@ impl FailoverRunner {
                         lower == "priority" || lower == "fast"
                     });
 
+                // Client-facing `stop_sequences` & smaller `max_tokens` guard for CC native channels
+                // whose outbound payload intentionally strips `stop_sequences` and normalizes
+                // `max_tokens` to the official 2.1.337 CLI baseline.
+                let mut client_output_limiter = if matches!(
+                    target_channel,
+                    TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                ) {
+                    ClientOutputLimiter::new(
+                        &draft.params().stop_sequences,
+                        draft.params().max_tokens,
+                        attempt_meta.outbound_max_tokens,
+                        !matches!(
+                            draft.params().thinking,
+                            ThinkingMode::Unspecified | ThinkingMode::Disabled
+                        ),
+                    )
+                } else {
+                    None
+                };
+
                 // Step 5: Symmetric Response Anti-Rectification (`holdWriter` + Shared Event Chain).
                 if !facts.stream {
                     // --- Non-Streaming Client (`stream = false`) ---
@@ -6669,6 +7170,7 @@ impl FailoverRunner {
                                 | TargetChannel::CcNativeShm
                                 | TargetChannel::ApiDirect(WireProtocol::Anthropic)
                         )
+                        && client_output_limiter.is_none()
                         && !draft.id_map.has_redactions()
                         && !draft.id_map.has_tool_param_rewrites()
                         && !draft.id_map.has_text_path_rewrites();
@@ -6907,6 +7409,7 @@ impl FailoverRunner {
                         &slot_ctx.account_id,
                         &upstream_model,
                         &draft.id_map,
+                        &mut client_output_limiter,
                     )
                     .await;
 
@@ -7105,7 +7608,23 @@ impl FailoverRunner {
                             return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                         }
                         Err(err) => {
+                            if target_channel == TargetChannel::GoogleAiPlan
+                                && allow_fallback_to_crag
+                                && !auto_fallback_to_crag_used
+                                && !err.is_context_length_exceeded
+                            {
+                                tracing::warn!(
+                                    request_id = %ctx.request_id,
+                                    env_id = %node.node_id,
+                                    error = %err.message,
+                                    "google_ai_plan non-stream failed; auto-falling back to craggemini on same account"
+                                );
+                                auto_fallback_to_crag_used = true;
+                                target_channel = TargetChannel::GeminiCrag;
+                                continue;
+                            }
                             if target_channel == TargetChannel::GeminiCrag
+                                && self.pre_dispatch().gemini_429_block_enabled()
                                 && is_gemini_ban_eligible_429_message(
                                     err.status,
                                     Some(err.code.as_str()),
@@ -7228,6 +7747,7 @@ impl FailoverRunner {
                                 | TargetChannel::CcNativeShm
                                 | TargetChannel::ApiDirect(WireProtocol::Anthropic)
                         )
+                        && client_output_limiter.is_none()
                         && !draft.id_map.has_tool_param_rewrites()
                         && !draft.id_map.has_text_path_rewrites()
                         && evaluate_raw_sse_fast_path_parity(&RawSseGateInput {
@@ -7824,7 +8344,23 @@ impl FailoverRunner {
                         match hold_res {
                             Ok(v) => v,
                             Err(err) => {
+                                if target_channel == TargetChannel::GoogleAiPlan
+                                    && allow_fallback_to_crag
+                                    && !auto_fallback_to_crag_used
+                                    && !err.is_context_length_exceeded
+                                {
+                                    tracing::warn!(
+                                        request_id = %ctx.request_id,
+                                        env_id = %node.node_id,
+                                        error = %err.message,
+                                        "google_ai_plan pre-commit stream failed; auto-falling back to craggemini on same account"
+                                    );
+                                    auto_fallback_to_crag_used = true;
+                                    target_channel = TargetChannel::GeminiCrag;
+                                    continue;
+                                }
                                 if target_channel == TargetChannel::GeminiCrag
+                                    && self.pre_dispatch().gemini_429_block_enabled()
                                     && is_gemini_ban_eligible_429_message(
                                         err.status,
                                         Some(err.code.as_str()),
@@ -8035,6 +8571,7 @@ impl FailoverRunner {
                         gateway_proto::stream_keepalive_ms(Some(&routing_snap.raw), Some(15_000));
                     let hb_engine = Arc::clone(self.engine());
                     tokio::spawn(async move {
+                        let mut up_stream = Some(up_stream);
                         let mut inflight_guard = inflight_guard;
                         let mut debug_resp_tap = log_cfg.is_debug().then(|| {
                             DebugResponseCapture::new(
@@ -8070,13 +8607,21 @@ impl FailoverRunner {
                         let first_bytes = encode_stream_events(
                             initial_events,
                             &mut restorer,
+                            &mut client_output_limiter,
                             encoder.as_mut(),
                             &mut usage,
                             &mut collector,
                             &mut saw_error_event,
                             &mut saw_refusal,
+                            &mut observed_stop_reason,
                             &id_map,
                         );
+                        let mut limiter_triggered = client_output_limiter
+                            .as_ref()
+                            .is_some_and(ClientOutputLimiter::is_triggered);
+                        if limiter_triggered {
+                            up_stream.take();
+                        }
                         if !first_bytes.is_empty() {
                             let frozen = first_bytes.freeze();
                             if let Some(tap) = debug_resp_tap.as_mut() {
@@ -8100,7 +8645,7 @@ impl FailoverRunner {
                             }
                         }
 
-                        if !stream_already_eof {
+                        if !stream_already_eof && !limiter_triggered {
                             let mut keepalive_interval =
                                 (conv_keepalive_interval_ms > 0).then(|| {
                                     let mut iv = tokio::time::interval(Duration::from_millis(
@@ -8125,7 +8670,7 @@ impl FailoverRunner {
                                 tokio::select! {
                                     biased;
                                     _ = tx.closed() => {
-                                        drop(up_stream);
+                                        up_stream.take();
                                         if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
                                             clear_gemini_continuation_ids(
                                                 &gemini_cont_store,
@@ -8161,13 +8706,18 @@ impl FailoverRunner {
                                                 tap.push_bytes(&frozen);
                                             }
                                             if tx.send(frozen).await.is_err() {
-                                                drop(up_stream);
+                                                up_stream.take();
                                                 let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                                                 return;
                                             }
                                         }
                                     }
-                                    chunk_opt = up_stream.next_chunk() => {
+                                    chunk_opt = async {
+                                        match up_stream.as_mut() {
+                                            Some(s) => s.next_chunk().await,
+                                            None => None,
+                                        }
+                                    } => {
                                         match chunk_opt {
                                             Some(Ok(chunk)) => {
                                                 if let Some(iv) = keepalive_interval.as_mut() {
@@ -8212,13 +8762,21 @@ impl FailoverRunner {
                                                 let out_bytes = encode_stream_events(
                                                     raw_evs,
                                                     &mut restorer,
+                                                    &mut client_output_limiter,
                                                     encoder.as_mut(),
                                                     &mut usage,
                                                     &mut collector,
                                                     &mut saw_error_event,
                                                     &mut saw_refusal,
+                                                    &mut observed_stop_reason,
                                                     &id_map,
                                                 );
+                                                limiter_triggered = client_output_limiter
+                                                    .as_ref()
+                                                    .is_some_and(ClientOutputLimiter::is_triggered);
+                                                if limiter_triggered {
+                                                    up_stream.take();
+                                                }
                                                 if !out_bytes.is_empty() {
                                                     let frozen = out_bytes.freeze();
                                                     if let Some(tap) = debug_resp_tap.as_mut() {
@@ -8229,7 +8787,7 @@ impl FailoverRunner {
                                                         return;
                                                     }
                                                 }
-                                                if truncated {
+                                                if truncated || limiter_triggered {
                                                     break;
                                                 }
                                             }
@@ -8246,7 +8804,30 @@ impl FailoverRunner {
                             }
                         }
 
-                        if !truncated {
+                        if limiter_triggered {
+                            if flush_stream_tail(
+                                &tx,
+                                Vec::new(),
+                                &mut restorer,
+                                &mut client_output_limiter,
+                                encoder.as_mut(),
+                                &mut usage,
+                                &mut collector,
+                                &mut saw_error_event,
+                                &mut saw_refusal,
+                                &mut observed_stop_reason,
+                                &id_map,
+                                false,
+                                debug_resp_tap.as_mut(),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                let _ =
+                                    lease_guard.release_aborted(Some("client_disconnected".into()));
+                                return;
+                            }
+                        } else if !truncated {
                             let mut tail_evs = Vec::new();
                             if upstream_is_sse {
                                 for (ev_name, data) in framer.finish_eof() {
@@ -8285,11 +8866,13 @@ impl FailoverRunner {
                                 &tx,
                                 tail_evs,
                                 &mut restorer,
+                                &mut client_output_limiter,
                                 encoder.as_mut(),
                                 &mut usage,
                                 &mut collector,
                                 &mut saw_error_event,
                                 &mut saw_refusal,
+                                &mut observed_stop_reason,
                                 &id_map,
                                 truncated,
                                 debug_resp_tap.as_mut(),
@@ -8813,6 +9396,7 @@ impl FailoverRunner {
                         has_tools,
                         outbound_capture,
                         effective_cache_ttl: Some(sent_cache_ttl),
+                        outbound_max_tokens: Some(outbound.payload.max_tokens),
                     };
                     let ep = ApiEndpointRecord {
                         id: slot_ctx.slot_id.clone(),
@@ -8900,6 +9484,7 @@ impl FailoverRunner {
                     has_tools,
                     outbound_capture,
                     effective_cache_ttl: Some(sent_cache_ttl),
+                    outbound_max_tokens: Some(outbound.payload.max_tokens),
                 };
                 let mut hdr_map = BTreeMap::new();
                 for (k, v) in &outbound.headers {
@@ -9104,6 +9689,7 @@ impl FailoverRunner {
                     has_tools,
                     outbound_capture,
                     effective_cache_ttl: None,
+                    outbound_max_tokens: None,
                 };
 
                 let default_vm;
@@ -9131,7 +9717,9 @@ impl FailoverRunner {
                 ))
             }
             TargetChannel::GeminiCrag => {
+                let default_google_search = resolve_gemini_default_google_search(routing_raw);
                 let outbound = GeminiNativeBuilder::default()
+                    .with_default_google_search(default_google_search)
                     .fill(draft, slot_ctx)
                     .map_err(|e| {
                         GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
@@ -9213,12 +9801,76 @@ impl FailoverRunner {
                     has_tools,
                     outbound_capture,
                     effective_cache_ttl: None,
+                    outbound_max_tokens: None,
                 };
                 Ok((
                     resp.status,
                     resp.headers,
                     UnifiedRawStream::CodexOrGemini(resp.body),
                     AnyUpstreamDecoder::Gemini(Box::new(dec)),
+                    attempt_meta,
+                ))
+            }
+            TargetChannel::GoogleAiPlan => {
+                let gap_client = self.google_ai_plan_client().ok_or_else(|| {
+                    GatewayError::Upstream(
+                        "Google AI Plan client is not initialized on FailoverRunner".to_owned(),
+                    )
+                })?;
+                let gap_cfg = GoogleAiPlanConfig::from_routing_json(routing_raw);
+                let outbound = GoogleInteractionsBuilder::new(gap_cfg.clone())
+                    .fill(draft, slot_ctx)
+                    .map_err(|e| {
+                        GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
+                            e.to_string(),
+                        ))
+                    })?;
+                let upstream_model = outbound.payload.model.clone();
+                let reasoning_effort = outbound
+                    .payload
+                    .generation_config
+                    .as_ref()
+                    .and_then(|gc| gc.get("thinking_level"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let has_tools = !draft.tools().is_empty()
+                    || outbound
+                        .payload
+                        .tools
+                        .as_ref()
+                        .is_some_and(|t| !t.is_empty());
+                let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                    body: serde_json::to_value(&outbound.payload).ok(),
+                    body_source: Some("gateway"),
+                    headers: Some(header_map_to_btree(&outbound.headers)),
+                    cli_final_headers: None,
+                });
+                let resp = gap_client
+                    .dispatch_interactions(
+                        slot_ctx.slot_id.as_str(),
+                        &outbound,
+                        Some(&gap_cfg),
+                        None,
+                        Some(Duration::from_millis(gap_cfg.header_timeout_ms)),
+                        Some(Duration::from_millis(gap_cfg.stream_idle_timeout_ms)),
+                    )
+                    .await?;
+                let dec = GoogleInteractionsUpstreamEventDecoder::new(upstream_model.clone())
+                    .with_account_id(slot_ctx.account_id.clone());
+                let attempt_meta = DispatchedAttemptMeta {
+                    upstream_model,
+                    outbound_session_id: session_id_for_log(fallback_session_seed),
+                    reasoning_effort,
+                    has_tools,
+                    outbound_capture,
+                    effective_cache_ttl: None,
+                    outbound_max_tokens: None,
+                };
+                Ok((
+                    resp.status,
+                    resp.headers,
+                    UnifiedRawStream::CodexOrGemini(resp.body),
+                    AnyUpstreamDecoder::GoogleInteractions(Box::new(dec)),
                     attempt_meta,
                 ))
             }
@@ -9314,6 +9966,7 @@ impl FailoverRunner {
                             has_tools,
                             outbound_capture,
                             effective_cache_ttl: Some(sent_cache_ttl),
+                            outbound_max_tokens: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -9400,6 +10053,7 @@ impl FailoverRunner {
                             has_tools: !draft.tools().is_empty(),
                             outbound_capture,
                             effective_cache_ttl: None,
+                            outbound_max_tokens: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -9492,6 +10146,7 @@ impl FailoverRunner {
                             has_tools: !draft.tools().is_empty(),
                             outbound_capture,
                             effective_cache_ttl: None,
+                            outbound_max_tokens: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -9556,6 +10211,7 @@ impl FailoverRunner {
                             has_tools,
                             outbound_capture,
                             effective_cache_ttl: None,
+                            outbound_max_tokens: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -10203,6 +10859,7 @@ async fn collect_full_response_from_upstream(
     origin_account_id: &CompactString,
     upstream_model: &str,
     id_map: &AttemptIdMap,
+    limiter: &mut Option<ClientOutputLimiter>,
 ) -> Result<
     (
         CollectedFlatResponse,
@@ -10213,7 +10870,52 @@ async fn collect_full_response_from_upstream(
 > {
     let mut extra_billing = ExtraBillingUsage::default();
     let mut json_usage_iterations: Option<Vec<Value>> = None;
-    let (raw_events, json_service_tier) = if !upstream_is_sse && !decoder.is_gemini() {
+    let mut restorer = SseRedactionRestorer::new();
+    let mut collector = FlatResultCollector::new();
+    let mut explicit_stream_err: Option<CanonicalStreamError> = None;
+
+    let push_batch = |events: Vec<FlatStreamEvent>,
+                      restorer: &mut SseRedactionRestorer,
+                      limiter: &mut Option<ClientOutputLimiter>,
+                      collector: &mut FlatResultCollector,
+                      explicit_stream_err: &mut Option<CanonicalStreamError>| {
+        for mut ev in events {
+            if limiter
+                .as_ref()
+                .is_some_and(ClientOutputLimiter::is_triggered)
+            {
+                break;
+            }
+            let mut pre_flushed = Vec::new();
+            restorer.restore_stream_event(&mut ev, id_map, &mut pre_flushed);
+            if let Some(lim) = limiter.as_mut() {
+                let mut filtered = Vec::new();
+                for pf in pre_flushed {
+                    lim.push_event(pf, &mut filtered);
+                }
+                lim.push_event(ev, &mut filtered);
+                for fev in filtered {
+                    if let FlatStreamEvent::Error(ref ce) = fev {
+                        *explicit_stream_err = Some(ce.clone());
+                    }
+                    collector.push(fev);
+                }
+                if lim.is_triggered() {
+                    break;
+                }
+            } else {
+                for pf in pre_flushed {
+                    collector.push(pf);
+                }
+                if let FlatStreamEvent::Error(ref ce) = ev {
+                    *explicit_stream_err = Some(ce.clone());
+                }
+                collector.push(ev);
+            }
+        }
+    };
+
+    let json_service_tier = if !upstream_is_sse && !decoder.is_gemini() {
         let bytes = up_stream
             .collect_bounded(MAX_UPSTREAM_JSON_BYTES)
             .await
@@ -10236,7 +10938,7 @@ async fn collect_full_response_from_upstream(
                 }
             }
         }
-        decode_nonstreaming_upstream_json(
+        let (evs, st) = decode_nonstreaming_upstream_json(
             decoder.vendor_wire_protocol(),
             Some(origin_account_id),
             upstream_model,
@@ -10248,11 +10950,18 @@ async fn collect_full_response_from_upstream(
             status: 502,
             retryable: true,
             is_context_length_exceeded: false,
-        })?
+        })?;
+        push_batch(
+            evs,
+            &mut restorer,
+            limiter,
+            &mut collector,
+            &mut explicit_stream_err,
+        );
+        st
     } else {
         let mut framer = SseEventFramer::default();
         let mut utf8_rem = Vec::new();
-        let mut evs = Vec::new();
         while let Some(chunk_res) = up_stream.next_chunk().await {
             let chunk = chunk_res.map_err(|e| CanonicalStreamError {
                 code: CompactString::const_new("upstream_truncated"),
@@ -10261,6 +10970,7 @@ async fn collect_full_response_from_upstream(
                 retryable: false,
                 is_context_length_exceeded: false,
             })?;
+            let mut evs = Vec::new();
             if upstream_is_sse {
                 for (ev_name, data) in framer.push_bytes(&chunk) {
                     extra_billing.maybe_merge_raw_str(&data);
@@ -10293,52 +11003,82 @@ async fn collect_full_response_from_upstream(
                         })?;
                 }
             }
-        }
-        if upstream_is_sse {
-            for (ev_name, data) in framer.finish_eof() {
-                extra_billing.maybe_merge_raw_str(&data);
-                decoder
-                    .decode_chunk(ev_name.as_deref(), &data, &mut evs)
-                    .map_err(|e| CanonicalStreamError {
-                        code: CompactString::const_new("upstream_decode_error"),
-                        message: e.to_string(),
-                        status: 502,
-                        retryable: false,
-                        is_context_length_exceeded: false,
-                    })?;
+            push_batch(
+                evs,
+                &mut restorer,
+                limiter,
+                &mut collector,
+                &mut explicit_stream_err,
+            );
+            if limiter
+                .as_ref()
+                .is_some_and(ClientOutputLimiter::is_triggered)
+            {
+                break;
             }
         }
-        decoder.finish(&mut evs).map_err(|e| CanonicalStreamError {
-            code: CompactString::const_new("upstream_truncated"),
-            message: e.to_string(),
-            status: 502,
-            retryable: false,
-            is_context_length_exceeded: false,
-        })?;
-        (evs, decoder.upstream_service_tier())
+        if !limiter
+            .as_ref()
+            .is_some_and(ClientOutputLimiter::is_triggered)
+        {
+            let mut tail_evs = Vec::new();
+            if upstream_is_sse {
+                for (ev_name, data) in framer.finish_eof() {
+                    extra_billing.maybe_merge_raw_str(&data);
+                    decoder
+                        .decode_chunk(ev_name.as_deref(), &data, &mut tail_evs)
+                        .map_err(|e| CanonicalStreamError {
+                            code: CompactString::const_new("upstream_decode_error"),
+                            message: e.to_string(),
+                            status: 502,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        })?;
+                }
+            }
+            decoder
+                .finish(&mut tail_evs)
+                .map_err(|e| CanonicalStreamError {
+                    code: CompactString::const_new("upstream_truncated"),
+                    message: e.to_string(),
+                    status: 502,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                })?;
+            push_batch(
+                tail_evs,
+                &mut restorer,
+                limiter,
+                &mut collector,
+                &mut explicit_stream_err,
+            );
+        }
+        decoder.upstream_service_tier()
     };
 
-    let mut restorer = SseRedactionRestorer::new();
-    let mut collector = FlatResultCollector::new();
     collector.set_usage_iterations(
         json_usage_iterations.or_else(|| decoder.usage_iterations().map(|s| s.to_vec())),
     );
-    let mut explicit_stream_err: Option<CanonicalStreamError> = None;
-    for mut ev in raw_events {
-        let mut pre_flushed = Vec::new();
-        restorer.restore_stream_event(&mut ev, id_map, &mut pre_flushed);
-        for pf in pre_flushed {
-            collector.push(pf);
+    if !limiter
+        .as_ref()
+        .is_some_and(ClientOutputLimiter::is_triggered)
+    {
+        let mut eof_flushed = Vec::new();
+        restorer.flush_remaining(id_map, &mut eof_flushed);
+        if let Some(lim) = limiter.as_mut() {
+            let mut filtered = Vec::new();
+            for pf in eof_flushed {
+                lim.push_event(pf, &mut filtered);
+            }
+            lim.flush_eof(&mut filtered);
+            for fev in filtered {
+                collector.push(fev);
+            }
+        } else {
+            for pf in eof_flushed {
+                collector.push(pf);
+            }
         }
-        if let FlatStreamEvent::Error(ref ce) = ev {
-            explicit_stream_err = Some(ce.clone());
-        }
-        collector.push(ev);
-    }
-    let mut eof_flushed = Vec::new();
-    restorer.flush_remaining(id_map, &mut eof_flushed);
-    for pf in eof_flushed {
-        collector.push(pf);
     }
 
     let collected = collector.finish().map_err(|ir_err| {
@@ -10398,12 +11138,75 @@ fn extract_readable_upstream_error(raw: &str, status: StatusCode) -> String {
     }
 }
 
+fn resolve_gemini_target_channel_plan(
+    env_id: &str,
+    requested_model: &str,
+    override_mode: Option<GeminiTransportOverride>,
+    gap_client: Option<&crate::google_ai_plan::GoogleAiPlanClient>,
+    gap_config: &GoogleAiPlanConfig,
+) -> (TargetChannel, bool) {
+    match override_mode {
+        Some(GeminiTransportOverride::GoogleAiPlanOnly) => {
+            return (TargetChannel::GoogleAiPlan, false);
+        }
+        Some(GeminiTransportOverride::CragGeminiOnly) => {
+            return (TargetChannel::GeminiCrag, false);
+        }
+        None => {}
+    }
+
+    let Some(client) = gap_client else {
+        return (TargetChannel::GeminiCrag, false);
+    };
+    let store = client.store();
+    if store.is_standalone_env(env_id) {
+        return (TargetChannel::GoogleAiPlan, false);
+    }
+
+    let model_supported = is_google_ai_plan_model(requested_model);
+    let cred_ready = store.is_account_ready(env_id);
+    match store.get_transport_mode(env_id) {
+        GoogleAiPlanTransportMode::CragGemini => (TargetChannel::GeminiCrag, false),
+        GoogleAiPlanTransportMode::GoogleAiPlan => (TargetChannel::GoogleAiPlan, false),
+        GoogleAiPlanTransportMode::AutoFallback => {
+            if model_supported && cred_ready {
+                (TargetChannel::GoogleAiPlan, true)
+            } else {
+                (TargetChannel::GeminiCrag, false)
+            }
+        }
+        GoogleAiPlanTransportMode::Inherit => {
+            if !gap_config.enabled {
+                return (TargetChannel::GeminiCrag, false);
+            }
+            match gap_config.default_transport {
+                GoogleAiPlanDefaultTransport::CragGemini => (TargetChannel::GeminiCrag, false),
+                GoogleAiPlanDefaultTransport::GoogleAiPlan => {
+                    if model_supported && cred_ready {
+                        (TargetChannel::GoogleAiPlan, false)
+                    } else {
+                        (TargetChannel::GeminiCrag, false)
+                    }
+                }
+                GoogleAiPlanDefaultTransport::AutoFallback => {
+                    if model_supported && cred_ready {
+                        (TargetChannel::GoogleAiPlan, true)
+                    } else {
+                        (TargetChannel::GeminiCrag, false)
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn target_channel_via(ch: TargetChannel) -> &'static str {
     match ch {
         TargetChannel::CcNativeCrag => "crag-uds",
         TargetChannel::CcNativeShm => "shm",
         TargetChannel::CodexOAuth => "codex-uds",
         TargetChannel::GeminiCrag => "craggemini",
+        TargetChannel::GoogleAiPlan => "google-ai-plan",
         TargetChannel::ApiDirect(_) => "api-direct",
     }
 }
@@ -10411,6 +11214,7 @@ fn target_channel_via(ch: TargetChannel) -> &'static str {
 fn target_channel_auth_method(ch: TargetChannel) -> Option<&'static str> {
     match ch {
         TargetChannel::GeminiCrag
+        | TargetChannel::GoogleAiPlan
         | TargetChannel::CodexOAuth
         | TargetChannel::CcNativeCrag
         | TargetChannel::CcNativeShm => Some("oauth"),
@@ -10419,7 +11223,7 @@ fn target_channel_auth_method(ch: TargetChannel) -> Option<&'static str> {
 }
 
 fn canonical_logged_vm_id(ch: TargetChannel, slot_id: &str) -> String {
-    if ch == TargetChannel::GeminiCrag {
+    if matches!(ch, TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan) {
         gateway_store::canonical_gemini_vm_id(slot_id)
     } else {
         slot_id.trim().to_owned()
@@ -10427,7 +11231,7 @@ fn canonical_logged_vm_id(ch: TargetChannel, slot_id: &str) -> String {
 }
 
 fn canonical_logged_usage_account_id(ch: TargetChannel, slot_id: &str, account_id: &str) -> String {
-    if ch == TargetChannel::GeminiCrag {
+    if matches!(ch, TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan) {
         gateway_store::canonical_gemini_usage_account_id(slot_id, account_id)
     } else {
         account_id.trim().to_owned()
@@ -10451,6 +11255,7 @@ struct DispatchedAttemptMeta {
     has_tools: bool,
     outbound_capture: Option<DebugOutboundCapture>,
     effective_cache_ttl: Option<ProtoCacheTtl>,
+    outbound_max_tokens: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -10812,15 +11617,19 @@ mod tests {
             events: Vec<FlatStreamEvent>,
             truncated: bool,
         ) -> Result<(), mpsc::error::SendError<Bytes>> {
+            let mut no_limiter = None;
+            let mut observed_stop_reason = None;
             flush_stream_tail(
                 tx,
                 events,
                 &mut self.restorer,
+                &mut no_limiter,
                 &mut self.encoder,
                 &mut self.usage,
                 &mut self.collector,
                 &mut self.saw_error_event,
                 &mut self.saw_refusal,
+                &mut observed_stop_reason,
                 &self.id_map,
                 truncated,
                 None,
@@ -15866,5 +16675,392 @@ mod tests {
 
         uds_handle.abort();
         mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cc_native_stop_sequences_and_max_tokens_enforced_downstream_while_preserving_cli_outbound()
+     {
+        use http_body_util::{BodyExt, Full};
+        use hyper::server::conn::http1 as hyper_http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use scheduler_core::{EngineOptions, SchedulerEngine};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+
+        struct LimiterStubLicense;
+        impl gateway_risk::CragLicenseVerifier for LimiterStubLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        let captured_outbound: Arc<std::sync::Mutex<Vec<Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured_outbound);
+
+        let sse_body = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_lim_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Alpha beta gamma ST\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OP_HERE delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":40}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_url = format!("http://{}", listener.local_addr().unwrap());
+        let server_handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap = Arc::clone(&cap_clone);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let cap = Arc::clone(&cap);
+                        async move {
+                            let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                                cap.lock().unwrap().push(v);
+                            }
+                            Ok::<_, std::convert::Infallible>(
+                                hyper::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "text/event-stream")
+                                    .body(Full::new(Bytes::from_static(sse_body.as_bytes())))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        struct LimiterFleet {
+            vms: Vec<gateway_store::VmRuntimeRecord>,
+        }
+        impl FleetSnapshotStore for LimiterFleet {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot::default())
+            }
+            fn get_vm(&self, vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms
+                    .iter()
+                    .find(|v| v.vm_id.as_str() == vm_id)
+                    .cloned()
+                    .map(Arc::new)
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms.iter().cloned().map(Arc::new).collect()
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(
+                &self,
+                _: &std::path::Path,
+            ) -> Result<Arc<str>, gateway_store::StoreError> {
+                Ok(Arc::from("uds-internal-tok"))
+            }
+        }
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-lim"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: NodeKey::from("claude_vm:vm-lim-1"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-lim-1"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 8,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: NodeKey::from("claude_vm:vm-lim-1"),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-lim-1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let fleet = Arc::new(LimiterFleet {
+            vms: vec![gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm-lim-1"),
+                node_key: CompactString::const_new("claude_vm:vm-lim-1"),
+                account_id: Some(CompactString::const_new(
+                    "11111111-1111-4111-8111-222222222222",
+                )),
+                dataplane: CompactString::const_new("http_mock"),
+                persona_preset: Some("official_full".to_owned()),
+                proxy_url: Some(mock_url),
+                ..Default::default()
+            }],
+        });
+        let crag_client = Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet.clone(),
+            Arc::new(LimiterStubLicense),
+        ));
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(QaTestAuthStore),
+            fleet,
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            crag_client,
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak-lim"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({ "category": "api" })),
+            allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+            ..Default::default()
+        };
+
+        // 1. Streaming `stop_sequences`: outbound has NO `stop_sequences`, downstream SSE stops cleanly
+        let out_stop_sse = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-stop-sse"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-opus-5-5",
+                        "stream": true,
+                        "max_tokens": 128000,
+                        "stop_sequences": ["STOP_HERE"],
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }))
+                    .unwrap(),
+                ),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(mut stream_resp) = out_stop_sse else {
+            panic!("expected streaming response");
+        };
+        let mut sse_text = String::new();
+        while let Some(chunk) = stream_resp.body_rx.recv().await {
+            sse_text.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+        let concat_sse_deltas = |raw: &str| -> String {
+            raw.lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|json_str| serde_json::from_str::<Value>(json_str).ok())
+                .filter(|v| v["type"] == "content_block_delta")
+                .filter_map(|v| v["delta"]["text"].as_str().map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(
+            concat_sse_deltas(&sse_text),
+            "Alpha beta gamma ",
+            "unexpected concatenated SSE text: {sse_text}"
+        );
+        assert!(
+            !sse_text.contains("delta epsilon"),
+            "trailing text leaked past stop_sequence: {sse_text}"
+        );
+        assert!(
+            sse_text.contains("\"stop_reason\":\"stop_sequence\""),
+            "missing stop_sequence reason: {sse_text}"
+        );
+        assert!(
+            sse_text.contains("\"stop_sequence\":\"STOP_HERE\""),
+            "missing matched stop_sequence: {sse_text}"
+        );
+        assert!(
+            sse_text.contains("event: message_stop"),
+            "missing message_stop: {sse_text}"
+        );
+
+        // 2. Streaming `max_tokens: 6`: outbound STILL sends 128000, downstream truncates with `max_tokens`
+        let out_max_sse = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-max-sse"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-opus-5-5",
+                        "stream": true,
+                        "max_tokens": 6,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }))
+                    .unwrap(),
+                ),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(mut max_stream) = out_max_sse else {
+            panic!("expected streaming response");
+        };
+        let mut max_sse_text = String::new();
+        while let Some(chunk) = max_stream.body_rx.recv().await {
+            max_sse_text.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+        assert!(
+            max_sse_text.contains("\"stop_reason\":\"max_tokens\""),
+            "missing max_tokens stop_reason: {max_sse_text}"
+        );
+        assert!(
+            !max_sse_text.contains("sigma tau"),
+            "output not truncated at max_tokens: {max_sse_text}"
+        );
+        assert!(
+            max_sse_text.contains("event: message_stop"),
+            "missing message_stop: {max_sse_text}"
+        );
+
+        // 3. Non-streaming `stop_sequences` & `max_tokens`
+        let out_stop_json = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-stop-json"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-opus-5-5",
+                        "stream": false,
+                        "max_tokens": 128000,
+                        "stop_sequences": ["STOP_HERE"],
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }))
+                    .unwrap(),
+                ),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp_stop) = out_stop_json else {
+            panic!("expected immediate response");
+        };
+        let stop_body: Value = serde_json::from_slice(&resp_stop.body).unwrap();
+        assert_eq!(stop_body["stop_reason"], "stop_sequence");
+        assert_eq!(stop_body["stop_sequence"], "STOP_HERE");
+        assert_eq!(stop_body["content"][0]["text"], "Alpha beta gamma ");
+
+        let out_max_json = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-max-json"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-opus-5-5",
+                        "stream": false,
+                        "max_tokens": 6,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }))
+                    .unwrap(),
+                ),
+                api_key,
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp_max) = out_max_json else {
+            panic!("expected immediate response");
+        };
+        let max_body: Value = serde_json::from_slice(&resp_max.body).unwrap();
+        assert_eq!(max_body["stop_reason"], "max_tokens");
+        assert!(max_body["stop_sequence"].is_null());
+        assert!(
+            !max_body["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("sigma tau")
+        );
+
+        // Verify ALL 4 outbound requests preserved official 2.1.337 CLI structure!
+        let outs = captured_outbound.lock().unwrap();
+        assert_eq!(outs.len(), 4);
+        for body in outs.iter() {
+            assert!(
+                body.get("stop_sequences").is_none(),
+                "outbound must never leak stop_sequences"
+            );
+            assert_eq!(
+                body["max_tokens"], 128_000,
+                "outbound must preserve 128000 CLI baseline"
+            );
+        }
+
+        server_handle.abort();
     }
 }
