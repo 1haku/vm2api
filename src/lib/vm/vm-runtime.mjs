@@ -145,6 +145,37 @@ const PUBLIC_IP = process.env.PUBLIC_HOST || '166.88.96.199'
 const MODULE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
 const CRAG_V2_SECCOMP_PATH = fileURLToPath(new URL('./crag-v2-seccomp.json', import.meta.url))
 const CRAG_V2_SECCOMP = JSON.parse(fs.readFileSync(CRAG_V2_SECCOMP_PATH, 'utf8'))
+const PRIVATE_QEMU_DIR = fileURLToPath(new URL('../../config/arm64-private-qemu/', import.meta.url))
+
+// Local opt-in for one Docker guest only. Never change host binfmt or accept a path from a slot.
+function privateQemu(vm, { arch = process.arch, qemuDir = PRIVATE_QEMU_DIR } = {}) {
+  if (arch !== 'arm64' || !vm?.id || vm.node_id || isKvmRuntime(vm) || isHostRuntime(vm)) return null
+  const selected = path.join(qemuDir, 'slot')
+  if (!fs.existsSync(selected) || fs.readFileSync(selected, 'utf8').trim() !== vm.id) return null
+  const profile = structuredClone(CRAG_V2_SECCOMP)
+  // MS_NOSUID | MS_NODEV | MS_NOEXEC for the launcher's private binfmt_misc mount.
+  profile.syscalls.push({
+    names: ['mount'], action: 'SCMP_ACT_ALLOW', args: [{ index: 3, value: 14, op: 'SCMP_CMP_EQ' }],
+  })
+  return { dir: qemuDir, profile, file: path.join(qemuDir, 'seccomp.json') }
+}
+
+function privateQemuArgs(qemu, hostOf = (file) => file) {
+  if (!qemu) return []
+  if (!isDeepStrictEqual(JSON.parse(fs.readFileSync(qemu.file, 'utf8')), qemu.profile))
+    throw new Error('Private QEMU seccomp profile does not match this release')
+  const args = ['--entrypoint', '/opt/private-start', '--ulimit', 'core=0:0', '-e', 'QEMU_GUEST_BASE=0x800000000000']
+  for (const [name, target, digest] of [
+    ['private-start', 'private-start', '34e56b7045df78db233b071c78326d1a3d5e585f019ae4e897c8ce86a46aaf48'],
+    ['qemu-base', 'qemu', '225785393ca534aed2bdb39ba2cee64e9f0c0474cecbedc3bace12c16cba2798'],
+  ]) {
+    const file = path.join(qemu.dir, name)
+    if (!fs.lstatSync(file).isFile() || crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') !== digest)
+      throw new Error('Unexpected private QEMU artifact: ' + name)
+    args.push('--mount', `type=bind,source=${hostOf(file)},target=/opt/${target},readonly`)
+  }
+  return args
+}
 const KVM_VSOCK_SECCOMP_PATH = fileURLToPath(new URL('./kvm-vsock-seccomp.json', import.meta.url))
 const KVM_VSOCK_SECCOMP = JSON.parse(fs.readFileSync(KVM_VSOCK_SECCOMP_PATH, 'utf8'))
 function apparmorUserNamespaceRestricted() {
@@ -590,13 +621,15 @@ export function cragDockerSandboxArgs(vm, routing = {}, options = {}) {
     return ['--security-opt', 'no-new-privileges', '--init']
   }
   const profile = cragDockerAppArmorProfile(options)
+  const qemu = privateQemu(vm, options)
   return [
     '--security-opt',
     'no-new-privileges',
     '--init',
     '--security-opt',
-    `seccomp=${CRAG_V2_SECCOMP_PATH}`,
+    `seccomp=${qemu?.file ?? CRAG_V2_SECCOMP_PATH}`,
     ...(profile ? ['--security-opt', `apparmor=${profile}`] : []),
+    ...privateQemuArgs(qemu, options.hostOf),
   ]
 }
 
@@ -668,11 +701,12 @@ export function nativeSlotSandboxNeedsRecreate(existing, vm, routing = {}, optio
     )
     return hasLegacyOverride || existing.init !== true
   }
+  const qemu = privateQemu(vm, options)
   const seccompOk = opts.some((option) => {
-    if (option === `seccomp=${CRAG_V2_SECCOMP_PATH}`) return true
+    if (option === `seccomp=${qemu?.file ?? CRAG_V2_SECCOMP_PATH}`) return true
     if (!option.startsWith('seccomp=')) return false
     try {
-      return isDeepStrictEqual(JSON.parse(option.slice('seccomp='.length)), CRAG_V2_SECCOMP)
+      return isDeepStrictEqual(JSON.parse(option.slice('seccomp='.length)), qemu?.profile ?? CRAG_V2_SECCOMP)
     } catch {
       return false
     }
@@ -2297,7 +2331,7 @@ async function startVmRuntimeAdmitted(
       '--read-only',
       '--tmpfs',
       `/tmp:rw,noexec,nosuid,size=${nativeMultisession ? '64m' : '32m'}`,
-      ...cragDockerSandboxArgs(vm, resolvedRouting, { capabilities: activeCragCaps }),
+      ...cragDockerSandboxArgs(vm, resolvedRouting, { capabilities: activeCragCaps, hostOf }),
       '--cap-drop',
       'ALL',
       '--label',
