@@ -72,7 +72,7 @@ function accountIdFromToken(accessToken) {
   return firstString(openaiIdentityFromJwt(accessToken).chatgpt_account_id)
 }
 
-export function buildOpenaiQuotaHeaders({ accessToken, accountId, fedRamp = false } = {}) {
+export function buildOpenaiQuotaHeaders({ accessToken, accountId, fedRamp = false, userAgent = '' } = {}) {
   const headers = {
     authorization: `Bearer ${String(accessToken || '').trim()}`,
     accept: 'application/json',
@@ -87,6 +87,8 @@ export function buildOpenaiQuotaHeaders({ accessToken, accountId, fedRamp = fals
   const account = firstString(accountIdFromToken(accessToken), accountId)
   if (account) headers['chatgpt-account-id'] = account
   if (fedRamp) headers['x-openai-fedramp'] = 'true'
+  // Panel `codex.user_agent` override; `auto` sends none, as before.
+  if (userAgent) headers['user-agent'] = userAgent
   return headers
 }
 
@@ -318,7 +320,7 @@ async function rotateIfNeeded(
   projectRoot,
   vmId,
   fetchImpl,
-  { slotRegistry = null, lifecycleTracker = null } = {},
+  { slotRegistry = null, lifecycleTracker = null, userAgent = undefined } = {},
 ) {
   if (!slot.refresh) return slot
   const trackers = getCodexSlotTrackers()
@@ -346,6 +348,7 @@ async function rotateIfNeeded(
         proxyUrl: slot.proxyUrl,
         fetchImpl,
         timeoutMs: OPENAI_QUOTA_TIMEOUT_MS,
+        userAgent,
       })
       if (!result?.ok) return result
       const latest = readCodexAccounts(projectRoot, vmId)[0] || {}
@@ -579,6 +582,7 @@ export async function refreshStaleCodexCreditsForVm(
     signal = null,
     deadline = null,
     cooldownMs = CODEX_CREDITS_REFRESH_COOLDOWN_MS,
+    userAgent = '',
   } = {},
 ) {
   if (!projectRoot || !vmId) return { ok: false, refreshed: false, spendable: false, error: 'invalid_args' }
@@ -620,6 +624,7 @@ export async function refreshStaleCodexCreditsForVm(
           rotate,
           policy,
           now,
+          userAgent,
         })
         const finishNow = currentNow()
         const vmAfter = getVm(projectRoot, vmId)
@@ -781,6 +786,7 @@ async function queryUpstream(
     lifecycleTracker = null,
     sharedKernel = null,
     callAccountOp = null,
+    userAgent = '',
   } = {},
 ) {
   let pack = null
@@ -819,7 +825,8 @@ async function queryUpstream(
       return fail('proxy_required', 'GPT 槽未绑定 SOCKS5', 400)
     }
     let current = slot
-    const headersOf = (access) => buildOpenaiQuotaHeaders({ accessToken: access, accountId: current.accountId })
+    const headersOf = (access) =>
+      buildOpenaiQuotaHeaders({ accessToken: access, accountId: current.accountId, userAgent })
 
     const run = async (access) => {
       const usageStartedAt = new Date().toISOString()
@@ -849,7 +856,11 @@ async function queryUpstream(
 
     pack = await run(current.access)
     if (pack.error === 'upstream_auth' && rotate && current.refresh) {
-      current = await rotateIfNeeded(current, projectRoot, vmId, fetchImpl, { slotRegistry, lifecycleTracker })
+      current = await rotateIfNeeded(current, projectRoot, vmId, fetchImpl, {
+        slotRegistry,
+        lifecycleTracker,
+        userAgent,
+      })
       if (!current.access || current.rotateError) {
         // 吊销（token_revoked）与普通刷新失败分开说，面板可据此显示具体状态。
         if (current.rotateError === 'oauth_revoked') {
@@ -954,10 +965,12 @@ export async function queryOpenaiQuota({
   lifecycleTracker = null,
   sharedKernel = null,
   callAccountOp = null,
+  userAgent = '',
 } = {}) {
   const slot = await loadSlot(projectRoot, vmId)
   if (!slot.ok) return slot
   return queryUpstream(slot, {
+    userAgent,
     fetchImpl,
     rotate,
     projectRoot,
@@ -979,6 +992,7 @@ export async function resetOpenaiQuota({
   policy = null,
   sharedKernel = null,
   callAccountOp = null,
+  userAgent = '',
 } = {}) {
   const slot = await loadSlot(projectRoot, vmId)
   if (!slot.ok) return slot
@@ -1008,7 +1022,7 @@ export async function resetOpenaiQuota({
   } else {
     if (!slot.proxyUrl && !fetchImpl && !slot.direct) return fail('proxy_required', 'GPT 槽未绑定 SOCKS5', 400)
     const headersOf = (access) => ({
-      ...buildOpenaiQuotaHeaders({ accessToken: access, accountId: current.accountId }),
+      ...buildOpenaiQuotaHeaders({ accessToken: access, accountId: current.accountId, userAgent }),
       'content-type': 'application/json',
     })
     const consume = async (access) =>
@@ -1023,7 +1037,7 @@ export async function resetOpenaiQuota({
 
     res = await consume(current.access)
     if ((res.status === 401 || res.status === 403) && rotate && current.refresh) {
-      current = await rotateIfNeeded(current, projectRoot, vmId, fetchImpl)
+      current = await rotateIfNeeded(current, projectRoot, vmId, fetchImpl, { userAgent })
       if (!current.access || current.rotateError) {
         if (current.rotateError === 'oauth_revoked') {
           return fail('oauth_revoked', 'GPT OAuth 凭证已被吊销，需重新授权导入', 502)
@@ -1055,6 +1069,7 @@ export async function resetOpenaiQuota({
     },
   })
   const after = await queryUpstream(current, {
+    userAgent,
     fetchImpl,
     rotate: false,
     projectRoot,

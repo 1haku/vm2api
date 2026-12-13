@@ -17,7 +17,7 @@ export const geminiCheckLabels: Record<string, string> = {
   maintenance: '维护状态完整性',
   host_bundle: '宿主维护组件版本',
   signed_payload: 'CRAGGemini 签名载荷',
-  agy_version: 'Antigravity CLI 最低版本',
+  agy_version: 'Antigravity CLI 版本',
   pinned_egress: '固定出口代理（kin-egress）',
   runtime_tools: '运行工具依赖',
   ipv4_forwarding: 'IPv4 转发',
@@ -115,6 +115,10 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
   gemini_sandbox_unavailable:
     '宿主机非特权沙箱（bwrap）不可用，请检查宿主机 bubblewrap、内核 userns 配置与服务日志',
   gemini_maintenance_sandbox_unverified: '尚未完成非特权沙箱（bwrap）实测检查',
+  gemini_maintenance_agy_missing:
+    '找不到可用的 Antigravity CLI，请执行「修复安装」',
+  gemini_maintenance_agy_unsupported:
+    '当前 CLI 版本不受支持，请在宿主机运行 prepare-gemini',
   gemini_maintenance_apparmor_unavailable:
     '宿主机启用了 AppArmor userns 限制，但缺少 apparmor_parser、ABI 4.0 或 apparmor.service 未加载',
   gemini_maintenance_apparmor_policy_conflict:

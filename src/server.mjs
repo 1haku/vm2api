@@ -2962,6 +2962,7 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(200)
         return res.end()
       }
+      const ctOpen = countTokensEnabled(routingConfig)
       return json(res, 200, {
         base_url: cfg.base_url,
         rewrite_default: cfg.rewrite.enabled,
@@ -2972,6 +2973,7 @@ const server = http.createServer(async (req, res) => {
           chat_completions: '/v1/chat/completions',
           responses: '/v1/responses',
           messages: '/v1/messages',
+          ...(ctOpen ? { count_tokens: '/v1/messages/count_tokens' } : {}),
           usage: '/v1/usage',
           me_quota: '/v1/me/quota',
           me_usage: '/v1/me/usage',
@@ -3372,7 +3374,7 @@ const pub = {
   rewrite_default: false,
   vm_id: cfg.vm.id,
   version: '2.1',
-  features: FEATURES,
+  features: [...FEATURES, 'count_tokens'],
   capabilities: GATEWAY_CAPABILITIES,
   limitations: LIMITATIONS,
   endpoints: {
@@ -3380,6 +3382,7 @@ const pub = {
     chat: publicEndpoint('/v1/chat/completions'),
     responses: publicEndpoint('/v1/responses'),
     messages: publicEndpoint('/v1/messages'),
+    count_tokens: publicEndpoint('/v1/messages/count_tokens'),
     usage: publicEndpoint('/v1/usage'),
     me_quota: publicEndpoint('/v1/me/quota'),
     me_usage: publicEndpoint('/v1/me/usage'),

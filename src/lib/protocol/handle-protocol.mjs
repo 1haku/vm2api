@@ -1854,9 +1854,7 @@ export function createHandleProtocol(deps) {
           protocol === 'google.gemini' ||
           isAntigravityRoutedModel(inbound?.model, { aliasMap: getGeminiPolicyAliasMap() })
         const groupMismatch =
-          (prePlatform.ok &&
-            inboundGroupType !== prePlatform.platform &&
-            !(protocol === 'anthropic.messages' && inboundGroupType === 'gemini')) ||
+          (prePlatform.ok && inboundGroupType !== prePlatform.platform) ||
           (isGeminiRouted && inboundGroupType !== 'gemini' && rawInboundBackend !== 'api')
         if (groupMismatch) {
           stats.errors++
@@ -1878,11 +1876,13 @@ export function createHandleProtocol(deps) {
 
     // Bypass #3 closed: `/v1/messages` with a Gemini-scoped key must pass pool
     // Fail-Closed authorization AND unified pre-dispatch JEV BEFORE delegating.
+    // Unprefixed `claude-*` is never allowed onto Antigravity/Gemini.
     if (
       !resume &&
       !hasSubscriptionPlan &&
+      ['anthropic.messages', 'openai.chat', 'openai.responses'].includes(protocol) &&
       req.apiKeyRecord?.group_type === 'gemini' &&
-      ['anthropic.messages', 'openai.chat', 'openai.responses'].includes(protocol)
+      isAntigravityRoutedModel(inbound?.model, { aliasMap: getGeminiPolicyAliasMap() })
     ) {
       const bypassOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
       let authGeminiEnvs = null
@@ -2068,9 +2068,7 @@ export function createHandleProtocol(deps) {
     // After the Desktop sign-in probe, which runs no model.
     if (!keyModelChecked && rejectKeyModel(req, res, protocol, inbound?.model, logBag)) return
     const earlyGateChannel =
-      protocol === 'google.gemini' ||
-      req.apiKeyRecord?.group_type === 'gemini' ||
-      isAntigravityRoutedModel(inbound?.model, { aliasMap: getGeminiPolicyAliasMap() })
+      protocol === 'google.gemini' || isAntigravityRoutedModel(inbound?.model, { aliasMap: getGeminiPolicyAliasMap() })
         ? 'gemini'
         : detectInboundPlatform(inbound?.model).platform === 'openai'
           ? 'openai'
@@ -4221,6 +4219,7 @@ export function createHandleProtocol(deps) {
     }
     const licenseInvalidRetryState = { retried: false }
     let result
+    verifiedQuotaReads.begin(quotaRequest)
     try {
       result = await getFailoverRunner().run({
         requestId: logCtx.request_id,
@@ -5620,7 +5619,16 @@ export function createHandleProtocol(deps) {
           }
         },
       })
+      if (result?.finalState === 'verified') {
+        verifiedQuotaReads.remember(
+          quotaRequest,
+          result.accountId,
+          result?.usage || result?.body?.usage || null,
+          getRouting()?.quota,
+        )
+      }
     } finally {
+      verifiedQuotaReads.finish(quotaRequest)
       anthropicKeepalive?.stop()
       clientAbort.settle()
     }
@@ -5720,9 +5728,6 @@ export function createHandleProtocol(deps) {
     logBag.upstream_status =
       result?.providerResult?.http_status ?? result?.upstreamStatus ?? (result?.attemptCount > 0 ? result.status : null)
     const rawPoolUsage = result?.usage || result?.body?.usage || null
-    if (result?.finalState === 'verified') {
-      verifiedQuotaReads.remember(quotaRequest, result.accountId, rawPoolUsage, getRouting()?.quota)
-    }
     const billedPoolUsage =
       personaHideTokens && rawPoolUsage ? hidePersonaUsage(rawPoolUsage, personaHideTokens, cacheTtl) : rawPoolUsage
     if (personaHideTokens && rawPoolUsage) logBag.raw_usage = rawPoolUsage

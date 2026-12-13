@@ -4,6 +4,7 @@ import { stripIllegalCacheControlFields } from '../protocol/cache-ttl.mjs'
 import { officialMessagesBody } from '../protocol/anthropic-messages.mjs'
 import {
   alignSamplingWithThinking,
+  rectifyAnthropicToolReferences,
   restoreToolNames,
   restoreToolNamesInSSELine,
 } from '../protocol/anthropic-policy.mjs'
@@ -525,6 +526,7 @@ export async function runApiInference({
     ? { principal: redactionPrincipal, session: redactionSession, maxBodyBytes: redactionState.maxBodyBytes }
     : null
   if (redaction) body = await maskJson(body, redaction)
+  if (protocolKind === 'anthropic') body = rectifyAnthropicToolReferences(body)
   const callerProtocolHeaders = forwardAnthropicProtocolHeaders(req?.headers, protocol, protocolKind, {
     passthrough,
     officialTraffic,
