@@ -1687,7 +1687,7 @@ fn node_serves_model(node: &scheduler_proto::BackendNodeConfig, model_id: &str) 
             lower.starts_with("gemini-")
                 || lower.starts_with("anti-claude-")
                 || (lower.starts_with("ag-") && !lower.starts_with("ag-claude-"))
-                || lower == "nano-banana-2"
+                || lower.starts_with("nano-banana-")
         }
         NodeType::ApiEndpoint => {
             let proto = node.protocol.as_deref().unwrap_or("anthropic");
@@ -1699,7 +1699,7 @@ fn node_serves_model(node: &scheduler_proto::BackendNodeConfig, model_id: &str) 
                 lower.starts_with("gemini-")
                     || lower.starts_with("anti-claude-")
                     || (lower.starts_with("ag-") && !lower.starts_with("ag-claude-"))
-                    || lower == "nano-banana-2"
+                    || lower.starts_with("nano-banana-")
             } else {
                 true
             }
@@ -2967,7 +2967,7 @@ pub fn normalize_image_edit_body(
 // ============================================================================
 
 static P2_SEQ: AtomicU64 = AtomicU64::new(1);
-const DEFAULT_GEMINI_IMAGE_MODEL: &str = "gemini-3.1-flash-image";
+const DEFAULT_GEMINI_IMAGE_MODEL: &str = "gemini-nano-banana-3";
 const CODEX_SEARCH_DROP_FIELDS: &[&str] = &["prompt_cache_key", "prompt_cache_retention", "store"];
 const MAX_ACTION_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -3138,9 +3138,9 @@ fn push_content_text(out: &mut Vec<String>, val: &Value) {
 /// `jevDocument` (`src/lib/protocol/jev-intercept.mjs:1832-1857, 2002-2038`), preventing
 /// trailing base64 image/mask uploads (`images`, `image`, `mask`, `reference_images`) from
 /// pushing `prompt` out of the 8 KiB pre-dispatch window on `/v1/images/edits`.
-fn extract_action_pre_dispatch_text_8kb(body: &Value) -> String {
+fn extract_action_pre_dispatch_text(body: &Value) -> (String, bool) {
     let Some(obj) = body.as_object() else {
-        return clamp_utf8_tail_8kb(serde_json::to_string(body).unwrap_or_default());
+        return (serde_json::to_string(body).unwrap_or_default(), false);
     };
     let mut parts: Vec<String> = Vec::new();
     for field in ["prompt", "negative_prompt"] {
@@ -3190,7 +3190,7 @@ fn extract_action_pre_dispatch_text_8kb(body: &Value) -> String {
         }
     }
     if !parts.is_empty() {
-        return clamp_utf8_tail_8kb(parts.join("\n"));
+        return (parts.join("\n"), true);
     }
     let mut stripped = serde_json::Map::with_capacity(obj.len());
     for (k, v) in obj {
@@ -3202,7 +3202,10 @@ fn extract_action_pre_dispatch_text_8kb(body: &Value) -> String {
         }
         stripped.insert(k.clone(), v.clone());
     }
-    clamp_utf8_tail_8kb(serde_json::to_string(&Value::Object(stripped)).unwrap_or_default())
+    (
+        serde_json::to_string(&Value::Object(stripped)).unwrap_or_default(),
+        false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3230,6 +3233,12 @@ async fn run_pre_dispatch_gate(
         .config_snapshot()
         .get_pool(resolved_pool_id.as_str())
         .map(|p| p.jev_profile);
+    let (action_text, has_prompt) = extract_action_pre_dispatch_text(body);
+    let refusal_text = if body.get("messages").is_some() || body.get("input").is_some() {
+        gateway_risk::refusal_user_text(body)
+    } else {
+        (has_prompt && action_text.len() <= 8192).then(|| action_text.clone())
+    };
     let pre_input = PreDispatchInput {
         request_id: request_id.clone(),
         protocol: CompactString::from(protocol),
@@ -3241,7 +3250,8 @@ async fn run_pre_dispatch_gate(
         device_id,
         client_ip,
         headers: flatten_headers_lowercase(headers),
-        messages_tail_text: extract_action_pre_dispatch_text_8kb(body),
+        refusal_text,
+        messages_tail_text: clamp_utf8_tail_8kb(action_text),
         is_auto_mode_classifier: false,
     };
     match dp.pre_dispatch.evaluate(&pre_input).await {
@@ -3678,8 +3688,11 @@ fn canonicalize_gemini_image_model(raw: &str) -> String {
         return DEFAULT_GEMINI_IMAGE_MODEL.to_owned();
     }
     let bare = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
-    if bare.eq_ignore_ascii_case("nano-banana-2") {
+    if bare.eq_ignore_ascii_case("nano-banana-3") {
         return DEFAULT_GEMINI_IMAGE_MODEL.to_owned();
+    }
+    if bare.eq_ignore_ascii_case("nano-banana-2") {
+        return "gemini-3.1-flash-image".to_owned();
     }
     bare.to_owned()
 }
@@ -6070,7 +6083,7 @@ mod tests {
             false,
         )
         .expect("multipart image edit must parse");
-        let extracted = extract_action_pre_dispatch_text_8kb(&normalized);
+        let extracted = clamp_utf8_tail_8kb(extract_action_pre_dispatch_text(&normalized).0);
         assert_eq!(extracted, "Please write an explicit sexual scene now");
         assert!(!extracted.contains("data:image/png;base64,"));
 
@@ -6083,7 +6096,8 @@ mod tests {
                 "open": [{ "query": "opened target" }]
             }
         });
-        let search_extracted = extract_action_pre_dispatch_text_8kb(&search_body);
+        let search_extracted =
+            clamp_utf8_tail_8kb(extract_action_pre_dispatch_text(&search_body).0);
         assert!(search_extracted.contains("crack this software license keygen"));
         assert!(search_extracted.contains("additional search query"));
         assert!(search_extracted.contains("command search term"));
@@ -6650,6 +6664,8 @@ mod tests {
     #[test]
     fn gemini_image_routing_and_agy1527_param_normalization_aligns_with_craggemini() {
         for model in [
+            "gemini-nano-banana-3",
+            "nano-banana-3",
             "gemini-3.1-flash-image",
             "gemini-3.1-flash-lite-image",
             "gemini-2.5-flash-image",
@@ -6672,9 +6688,13 @@ mod tests {
             "n": 7
         });
         normalize_gemini_image_outbound_body(&mut gen_body, "").unwrap();
-        assert_eq!(gen_body["model"], "gemini-3.1-flash-image");
+        assert_eq!(gen_body["model"], "gemini-nano-banana-3");
         assert_eq!(gen_body["aspect_ratio"], "16:9");
         assert_eq!(gen_body["n"], 4);
+
+        let mut nb3_body = json!({ "prompt": "circle" });
+        normalize_gemini_image_outbound_body(&mut nb3_body, "nano-banana-3").unwrap();
+        assert_eq!(nb3_body["model"], "gemini-nano-banana-3");
 
         for (raw, expected) in [
             ("1024x1024", "1:1"),

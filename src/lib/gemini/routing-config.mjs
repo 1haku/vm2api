@@ -41,6 +41,7 @@ export const DEFAULT_GEMINI_ROUTING = Object.freeze({
   enabled: true,
   official_passthrough: true,
   default_google_search: true,
+  attach_native_side_requests: true,
   intercept_side_requests: true,
   side_request_block_list: DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST,
   protocols: Object.freeze({
@@ -54,8 +55,8 @@ export const DEFAULT_GEMINI_ROUTING = Object.freeze({
     strategy: 'balanced',
     accounts_per_daemon: 50,
     daemon_fault_isolation: true,
-    max_concurrency_per_account: 20,
-    max_sessions_per_account: 20,
+    max_concurrency_per_account: 10,
+    max_sessions_per_account: 10,
     min_warm_slots: 1,
     session_idle_ttl_secs: 1800,
     max_queue: 32,
@@ -185,6 +186,7 @@ export function validateGeminiRoutingPatch(body = {}) {
   validateBoolean(gem, 'enabled', 'gemini', 'invalid_gemini_routing')
   validateBoolean(gem, 'official_passthrough', 'gemini', 'invalid_gemini_routing')
   validateBoolean(gem, 'default_google_search', 'gemini', 'invalid_gemini_routing')
+  validateBoolean(gem, 'attach_native_side_requests', 'gemini', 'invalid_gemini_routing')
   validateBoolean(gem, 'intercept_side_requests', 'gemini', 'invalid_gemini_routing')
   if (Object.hasOwn(gem, 'side_request_block_list') && gem.side_request_block_list !== undefined) {
     if (
@@ -495,6 +497,7 @@ export function normalizeGeminiRouting(raw = {}) {
     enabled: src.enabled !== false,
     official_passthrough: src.official_passthrough !== false,
     default_google_search: src.default_google_search !== false,
+    attach_native_side_requests: src.attach_native_side_requests !== false,
     intercept_side_requests: src.intercept_side_requests !== false,
     side_request_block_list: Object.hasOwn(src, 'side_request_block_list')
       ? normalizeGeminiSideRequestBlockList(src.side_request_block_list)

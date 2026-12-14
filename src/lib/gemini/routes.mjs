@@ -1,6 +1,7 @@
 import { GEMINI_HOST_MAX_RESPONSE_BYTES, TRANSIENT_HOST_CONNECT_CODES, withHostConnectRetry } from './host-client.mjs'
 import { summarizeGeminiQuota } from './quota-admission.mjs'
 import { resolveThinkingCommitGraceMs } from './scheduler.mjs'
+import { attributeGeminiSaturation } from '../pool/saturation.mjs'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -1225,7 +1226,6 @@ function resolveEffectiveMaxConcurrency(value, liveNode) {
   const liveRaw = Number(liveNode?.max_concurrency)
   const liveMax = Number.isSafeInteger(liveRaw) && liveRaw > 0 ? liveRaw : null
   if (configured == null && liveMax == null) return null
-  if (value?.auth_method !== 'api_key') return 1
   return liveMax ?? configured
 }
 
@@ -1595,10 +1595,11 @@ function environmentView(
     null
   const restrictReasons = new Set()
   if (availabilityState === 'available') {
-    if (Array.isArray(liveNode?.restrict_reasons)) {
-      for (const r of liveNode.restrict_reasons) {
-        if (r) restrictReasons.add(String(r))
-      }
+    for (const r of attributeGeminiSaturation(liveNode?.restrict_reasons, {
+      inflight: resolvedInflight,
+      maxConcurrency: effectiveMaxConc,
+    })) {
+      if (r) restrictReasons.add(String(r))
     }
     if (quotaStatus.state === 'exhausted') {
       restrictReasons.add('quota_gate_reached')
@@ -1606,9 +1607,6 @@ function environmentView(
     if (restriction && !restriction.permanent) {
       const r = String(restriction.reason || '').toLowerCase()
       restrictReasons.add(r.includes('quota') ? 'quota_gate_reached' : 'rate_limited_429')
-    }
-    if (effectiveMaxConc != null && resolvedInflight != null && resolvedInflight >= effectiveMaxConc) {
-      restrictReasons.add('seats_full')
     }
   }
   const restricted = availabilityState === 'available' && (Boolean(liveNode?.restricted) || restrictReasons.size > 0)
@@ -2232,7 +2230,7 @@ async function recoverGeminiEligibility(env, check, observation, runtime, slotPr
   const { id, proxyId, proxyUrl, egressOptions, callHost, checkStartedAtMs, pool, ownerUserId } = check
   const proof = confirmedGeminiEligibility(env, checkStartedAtMs)
   if (!proof || !env.inference_binding || !Array.isArray(env.models)) return false
-  const model = env.models.find((m) => modelName(m) && !isBlockedUpstreamGeminiModel(m) && !m.includes('image'))
+  const model = env.models.find((m) => modelName(m) && !isBlockedUpstreamGeminiModel(m) && !m.includes('image') && !m.includes('nano-banana'))
   if (!model) return false
   const report = await observation
   const verdict = report?.verdict
@@ -4512,6 +4510,11 @@ export function createGeminiPanelHandler({
     const fail = (status, code, message = code, extra = null) =>
       json(res, status, { ok: false, error: { code, message, ...(extra || {}) } })
     res.setHeader('Cache-Control', 'no-store')
+    // kin-gateway serves Google AI Plan panel routes before they reach Node. Without the gateway
+    // (default install), report the transport as unsupported so the panel hides it instead of 404ing.
+    if (req.method === 'GET' && pathname === `${PANEL_PATH}/google-ai-plan/status`) {
+      return ok({ runtime: 'node', supported: false })
+    }
     if (pathname === `${PANEL_PATH}/maintenance` || pathname.startsWith(`${PANEL_PATH}/maintenance/`)) {
       return maintenance(req, res, pathname)
     }
@@ -9392,7 +9395,7 @@ export function createGeminiPublicHandler({
       headers: req.headers,
       poolId: poolAccess.effectivePool?.id || '',
       apiKeyId: req.apiKeyRecord?.id || '',
-      requestedModel: requested?.model || '',
+      requestedModel: targetModel || requested?.model || '',
     })
     // Requests rejected before dispatch keep the inbound identity; dispatch replaces it
     // when a tool continuation resumes another scheduler session.
@@ -9680,19 +9683,28 @@ export function createGeminiPublicHandler({
       }
     }
     const codexStyleKey = stickyRouter?.extractPoolKey?.(req, body, { platform: 'gemini' }) || null
+    const isExplicitCodexStyleKey = Boolean(codexStyleKey && !/:ch:/.test(codexStyleKey))
     const previousResponseId =
       !isCompactTurn && typeof body?.previous_response_id === 'string' && body.previous_response_id.trim()
         ? body.previous_response_id.trim()
         : null
     const passthroughHeaders = extractCodexPassthroughHeaders(req.headers)
-    const stickySeed = stickyHeader || previousResponseId || deriveFirstUserFingerprint() || ''
+    const derivedIdentitySeed =
+      inboundIdentity?.sessionId &&
+      typeof inboundIdentity?.sessionSource === 'string' &&
+      inboundIdentity.sessionSource !== 'generated_random' &&
+      !inboundIdentity.isEphemeralProbe
+        ? `sid:${inboundIdentity.sessionId}`
+        : ''
+    const stickySeed = stickyHeader || previousResponseId || derivedIdentitySeed || deriveFirstUserFingerprint() || ''
     const stickyKey =
-      codexStyleKey || (stickySeed ? `${req.apiKeyRecord?.id || 'anon'}:${stickySeed.slice(0, 128)}` : null)
+      (isExplicitCodexStyleKey ? codexStyleKey : null) ||
+      (stickySeed ? `${req.apiKeyRecord?.id || 'anon'}:${stickySeed.slice(0, 128)}` : null)
     const hasExplicitSessionSeed = Boolean(
       stickyHeader ||
         previousResponseId ||
         parsed?.conversationId ||
-        codexStyleKey ||
+        isExplicitCodexStyleKey ||
         (typeof body?.prompt_cache_key === 'string' && body.prompt_cache_key.trim()),
     )
     const hasClientTools = Boolean(
