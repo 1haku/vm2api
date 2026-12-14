@@ -1744,6 +1744,7 @@ export async function evaluateProtocolIntercept({
       similarityEnabled: policy.similarity_enabled,
       similarity: similarityRatio(policy.similarity),
       deviceBlockEnabled: policy.device_block_enabled,
+      deviceTrusted: effectiveIdentity?.deviceTrusted !== false,
     })
     // Our own Jev/regex block used to be stored here and then blocked every retry.
     if (match && match.kind !== 'device' && isPolicyBlockMemory(match.row?.error_message)) match = null
