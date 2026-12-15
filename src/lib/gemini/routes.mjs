@@ -354,7 +354,7 @@ const HOST_ERRORS = {
   gemini_computer_create_failed: [503, '原生电脑指纹创建失败，请检查 kin-computer 依赖与目录权限'],
   gemini_invalid_concurrency: [400, '并发数必须为 1 到 64 的整数'],
   gemini_proxy_calibration_mismatch: [409, '绑定代理校验摘要不匹配，请重新校准代理'],
-  gemini_proxy_seat_taken: [409, '这条代理的 Gemini 席位已满，请换一条有空位的代理'],
+  gemini_proxy_seat_taken: [409, '这条代理的 Gemini 环境名额已满，请换一条有空位的代理'],
   gemini_run_not_found: [404, '测试会话不存在或已过期'],
   gemini_loopback_unavailable: [503, '网关回环测试通道未就绪，禁止绕过系统直连宿主测试'],
   gemini_proxy_probe_failed: [502, '无法通过绑定代理连接 Gemini'],
@@ -2230,7 +2230,9 @@ async function recoverGeminiEligibility(env, check, observation, runtime, slotPr
   const { id, proxyId, proxyUrl, egressOptions, callHost, checkStartedAtMs, pool, ownerUserId } = check
   const proof = confirmedGeminiEligibility(env, checkStartedAtMs)
   if (!proof || !env.inference_binding || !Array.isArray(env.models)) return false
-  const model = env.models.find((m) => modelName(m) && !isBlockedUpstreamGeminiModel(m) && !m.includes('image') && !m.includes('nano-banana'))
+  const model = env.models.find(
+    (m) => modelName(m) && !isBlockedUpstreamGeminiModel(m) && !m.includes('image') && !m.includes('nano-banana'),
+  )
   if (!model) return false
   const report = await observation
   const verdict = report?.verdict
@@ -9761,10 +9763,12 @@ export function createGeminiPublicHandler({
           const targetModelName = meta?.upstreamModel || parsed.model
           const escapeSlashes = meta?.escapeSlashes !== false
           const omitSystemPromptMode = Boolean(meta?.omitSystemPromptMode)
+          const supportsAcpCustomAgent = Boolean(meta?.targetProtocolCapabilities?.acp_custom_agent_v1)
+          const frozenPreset = typeof meta?.frozenPreset === 'string' && meta.frozenPreset ? meta.frozenPreset : ''
           const effectiveEffort = meta?.resolvedEffort || defaultGeminiEffort || ''
           const resetFeatures = Boolean(meta?.resetFeatures)
           const resetNonce = resetFeatures && typeof meta?.resetNonce === 'string' ? meta.resetNonce : ''
-          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}\0${effectiveEffort}\0${resetFeatures ? 1 : 0}\0${resetNonce}`
+          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}\0${supportsAcpCustomAgent ? 1 : 0}\0${frozenPreset}\0${effectiveEffort}\0${resetFeatures ? 1 : 0}\0${resetNonce}`
           let built = builtTargetBodies.get(cacheKey)
           if (!built) {
             const irForTarget = {
@@ -9790,12 +9794,17 @@ export function createGeminiPublicHandler({
               target === 'antigravity' && !sessionEphemeral
                 ? meta?.prefixCacheKey || meta?.conversationId || stickyKey || ''
                 : ''
+            const effectiveRoutePolicy =
+              frozenPreset && promptPolicy && typeof promptPolicy === 'object'
+                ? { ...promptPolicy, preset: frozenPreset }
+                : promptPolicy
             const normalized = normalizeGeminiOutboundPrompt(reqBody, {
               target,
-              policy: promptPolicy,
+              policy: effectiveRoutePolicy,
               headers: resetFeatures ? {} : req.headers,
               escapeSlashes,
               omitSystemPromptMode,
+              targetProtocolCapabilities: meta?.targetProtocolCapabilities ?? null,
               prefixCacheKey: irCacheSeed ? `${irCacheSeed}\0${cacheKey}` : '',
             })
             built = {

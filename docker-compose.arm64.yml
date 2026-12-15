@@ -29,4 +29,6 @@ services:
       - ./.local/arm64/bin:/opt/vm2api/bin
       - ./.local/arm64/share:/opt/vm2api/share
       - ./.local/arm64/store:/opt/vm2api/store
+      - ./.local/arm64/config:/opt/vm2api/config
+      # Keep existing per-slot QEMU overrides visible through the old path.
       - ./.local/arm64/config:/opt/vm2api/src/config

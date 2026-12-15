@@ -10,9 +10,10 @@ assert.equal(manifest.revision, process.argv[2])
 const imageOnly = process.argv.includes('--image')
 for (const [file, expected] of Object.entries(manifest.files)) {
   let actual = file
-  if (!imageOnly && file.startsWith('src/config/') && file !== 'src/config/claude-code-spec.json') {
+  const configPrefix = file.startsWith('src/config/') ? 'src/config/' : 'config/'
+  if (!imageOnly && file.startsWith(configPrefix) && !file.endsWith('/claude-code-spec.json')) {
     // Runtime settings may be edited on the host. Verify the corresponding shipped default.
-    actual = file.replace('src/config/', 'image-config/')
+    actual = 'image-config/' + file.slice(configPrefix.length)
   } else if (!imageOnly) actual = file.startsWith('image-bin/')
     ? file.replace('image-bin/', 'bin/')
     : file.startsWith('image-wrap-cli/')

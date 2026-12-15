@@ -33,9 +33,12 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends musl-tools \
   && rm -rf /var/lib/apt/lists/* \
   && rustup target add --toolchain "${RUST_VERSION}" x86_64-unknown-linux-musl
-WORKDIR /src/scheduler
-COPY scheduler/ ./
-COPY src/config/claude-code-spec.json /src/src/config/claude-code-spec.json
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml mise.toml ./
+COPY crates/ ./crates/
+COPY config/claude-code-spec.json ./config/claude-code-spec.json
+COPY migrations/ ./migrations/
+COPY src/lib/admin/codex-kernel-updates.json ./src/lib/admin/codex-kernel-updates.json
 RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
   && CC_x86_64_unknown_linux_musl=musl-gcc \
      RUSTFLAGS="-C target-feature=+crt-static" \
@@ -59,7 +62,7 @@ RUN mkdir -p /opt/tools/lib && cp /usr/lib/postgresql/18/bin/pg_dump /usr/lib/po
 
 FROM node:24-bookworm-slim
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 postgresql-client \
+  && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 postgresql-client tzdata \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=pgtools /opt/tools /opt/vm2api-pg18
@@ -71,6 +74,8 @@ COPY --from=helpers /out/vm2api-login-captcha /usr/local/bin/
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY src ./src
+COPY config/ /opt/vm2api/config/
+COPY migrations/ /opt/vm2api/migrations/
 COPY scripts ./scripts
 COPY VERSION CHANGELOG.md ./
 COPY deploy/payload.json ./deploy/payload.json
@@ -89,7 +94,9 @@ COPY scripts/docker-entrypoint.sh /usr/local/bin/vm2api-entrypoint
 RUN chmod 755 /usr/local/bin/vm2api-entrypoint /opt/vm2api/image-bin/* \
   && /opt/vm2api/image-bin/kin-proxy --version \
   && rm -f /opt/vm2api/src/lib/oauth/auth.js \
-  && cp -a /opt/vm2api/src/config /opt/vm2api/image-config \
+  && cp -a /opt/vm2api/config /opt/vm2api/image-config \
+  && mkdir -p /opt/vm2api/src/lib/db/pg \
+  && ln -s /opt/vm2api/migrations /opt/vm2api/src/lib/db/pg/pg-migrations \
   && mkdir -p /opt/vm2api/vms /opt/vm2api/data /opt/vm2api/bin /opt/vm2api/share
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
