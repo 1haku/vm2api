@@ -9,6 +9,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
+import { resolveProjectConfigFile } from '../src/lib/core/config.mjs'
 import { writeWorkerCredentialFile } from '../src/lib/oauth/oauth-credentials.mjs'
 import { createPgTestSchema, dropPgTestSchema, getTestPgUrl, getTestRedisUrl } from './lib/pg-test-db.mjs'
 
@@ -100,7 +101,7 @@ export async function startGateway(opts = {}) {
   const routingFile = path.join(project, 'config', 'routing.json')
   if (!fs.existsSync(routingFile)) {
     fs.mkdirSync(path.dirname(routingFile), { recursive: true })
-    fs.copyFileSync(path.join(GATEWAY_ROOT, 'config', 'routing.json'), routingFile)
+    fs.copyFileSync(resolveProjectConfigFile('routing.json', path.dirname(GATEWAY_ROOT)), routingFile)
   }
   const port = opts.port || (await pickFreePort())
   const traceFile = opts.traceFile || path.join(project, 'mock-trace.json')
