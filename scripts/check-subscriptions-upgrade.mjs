@@ -1,7 +1,7 @@
 // Preflight the immutable SQLite source before running the PG migrator.
 import { DatabaseSync } from 'node:sqlite'
-import { verifySubscriptionSchema } from '../src/lib/db/subscription-snapshot.mjs'
-import { preflightSqliteToPostgres } from './migrate-sqlite-to-pg.mjs'
+import { verifySubscriptionSchema } from '../legacy/node/src/lib/db/subscription-snapshot.mjs'
+import { preflightSqliteToPostgres } from '../legacy/scripts/migrate-sqlite-to-pg.mjs'
 
 const file = process.argv[2]
 if (!file) throw new Error('Usage: node scripts/check-subscriptions-upgrade.mjs <sqlite-snapshot>')

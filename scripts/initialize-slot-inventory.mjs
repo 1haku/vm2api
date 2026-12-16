@@ -1,6 +1,6 @@
-import { initializeSlotInventory } from '../src/lib/vm/initialize-inventory.mjs'
-import { resolvePgConfig } from '../src/lib/db/pg/config.mjs'
-import { createPgPool } from '../src/lib/db/pg/pg-pool.mjs'
+import { initializeSlotInventory } from '../legacy/node/src/lib/vm/initialize-inventory.mjs'
+import { resolvePgConfig } from '../legacy/node/src/lib/db/pg/config.mjs'
+import { createPgPool } from '../legacy/node/src/lib/db/pg/pg-pool.mjs'
 
 const root = process.argv[2] || process.env.KIN_PROJECT_ROOT || '/opt/vm2api'
 try {

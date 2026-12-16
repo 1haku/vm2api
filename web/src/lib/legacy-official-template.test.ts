@@ -10,7 +10,7 @@ import {
 
 // Load the actual backend catalog to detect drift in the browser's compatibility copy.
 const backend = await import(
-  pathToFileURL(path.resolve('../src/lib/identity/persona-template.mjs')).href
+  pathToFileURL(path.resolve('../legacy/node/src/lib/identity/persona-template.mjs')).href
 )
 const legacy = backend.DEFAULT_PERSONA_TEMPLATES.official.filter(
   (block: { id: string }) => block.id !== 'caller_system'

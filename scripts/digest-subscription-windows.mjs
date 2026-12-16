@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { parseArgs } from 'node:util'
-import { SubscriptionsRepo } from '../src/lib/db/repos/subscriptions-repo.mjs'
+import { SubscriptionsRepo } from '../legacy/node/src/lib/db/repos/subscriptions-repo.mjs'
 
 const { values } = parseArgs({ options: { sqlite: { type: 'string' }, at: { type: 'string' } } })
 const now = Date.parse(values.at)
@@ -11,8 +11,8 @@ let db
 if (values.sqlite) {
   db = new DatabaseSync(values.sqlite)
 } else {
-  const { resolvePgConfig } = await import('../src/lib/db/pg/config.mjs')
-  const { createPgSyncDb } = await import('../src/lib/db/pg/pg-sync-db.mjs')
+  const { resolvePgConfig } = await import('../legacy/node/src/lib/db/pg/config.mjs')
+  const { createPgSyncDb } = await import('../legacy/node/src/lib/db/pg/pg-sync-db.mjs')
   db = await createPgSyncDb(resolvePgConfig())
 }
 try {

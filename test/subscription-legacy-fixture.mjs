@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { createDatabase } from '../src/lib/db/database.mjs'
+import { createDatabase } from '../legacy/node/src/lib/db/database.mjs'
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 export function legacySubscriptionDatabase(dir, { v1 = false } = {}) {
   const migrationsDir = path.join(dir, 'upstream-sql')

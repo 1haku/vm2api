@@ -4,7 +4,7 @@ import crypto from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { parseArgs } from 'node:util'
 import pg from 'pg'
-import { DB_CREATED_AT_SETTING_KEY, MIGRATION_TABLES, sanitizeValue } from './migrate-sqlite-to-pg.mjs'
+import { DB_CREATED_AT_SETTING_KEY, MIGRATION_TABLES, sanitizeValue } from '../legacy/scripts/migrate-sqlite-to-pg.mjs'
 
 const { values } = parseArgs({ options: { sqlite: { type: 'string' }, at: { type: 'string' } } })
 if (!values.sqlite || !values.at || !/(Z|[+-]\d{2}:?\d{2})$/i.test(values.at) || !Number.isFinite(Date.parse(values.at)) || !process.env.DATABASE_URL) {

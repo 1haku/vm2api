@@ -13,7 +13,8 @@ COPY web/package.json web/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY web/ ./
 # Contract tests compare the browser template migration with the backend catalog.
-COPY src/ /build/src/
+COPY legacy/node/ /build/legacy/node/
+COPY test/fixtures/ /build/test/fixtures/
 COPY config/ /build/config/
 RUN pnpm test && pnpm build
 
@@ -35,15 +36,19 @@ RUN go vet ./... && go test -race ./... \
 
 FROM golang:1.26-bookworm AS api-kernel-build
 WORKDIR /build/api-kernel
-COPY api-kernel/go.mod api-kernel/go.sum ./
+COPY legacy/go/api-kernel/go.mod legacy/go/api-kernel/go.sum ./
 RUN go mod download
-COPY api-kernel/ ./
+COPY legacy/go/api-kernel/ ./
 RUN go test -race ./... \
  && CGO_ENABLED=0 go build -trimpath -o /out/kin-api-kernel ./cmd/kin-api-kernel
 
 FROM ${RUST_IMAGE} AS scheduler-build
 WORKDIR /src/scheduler
-COPY scheduler/ ./
+COPY Cargo.toml Cargo.lock rust-toolchain.toml mise.toml ./
+COPY crates/ ./crates/
+COPY config/ ./config/
+COPY migrations/ ./migrations/
+COPY legacy/node/src/lib/admin/codex-kernel-updates.json ./legacy/node/src/lib/admin/codex-kernel-updates.json
 RUN cargo build --release --locked --bin kin-scheduler
 
 FROM node:22-bookworm-slim
@@ -56,7 +61,8 @@ WORKDIR /opt/vm2api
 COPY --from=login-captcha /out/vm2api-login-captcha /usr/local/bin/
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
-COPY src ./src
+COPY legacy/node/src ./legacy/node/src
+COPY legacy/scripts ./legacy/scripts
 COPY config ./config
 COPY migrations ./migrations
 COPY scripts ./scripts
@@ -76,10 +82,11 @@ COPY scripts/docker-entrypoint.sh /usr/local/bin/vm2api-entrypoint
 RUN chmod 755 /usr/local/bin/vm2api-entrypoint /opt/vm2api/image-bin/* \
   && chmod 755 /opt/vm2api/image-wrap-cli/cli-node \
   && cp /opt/vm2api/image-bin/kin-kernel /opt/vm2api/image-wrap-cli/kin-kernel.bin \
-  && rm -f /opt/vm2api/src/lib/oauth/auth.js \
+  && rm -f /opt/vm2api/legacy/node/src/lib/oauth/auth.js \
   && cp -a /opt/vm2api/config /opt/vm2api/image-config \
   && mkdir -p /opt/vm2api/vms /opt/vm2api/data /opt/vm2api/bin /opt/vm2api/share
-ENV NODE_ENV=production \
+ENV KIN_LEGACY_NODE=1 \
+    NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=8787 \
     KIN_PROJECT_ROOT=/opt/vm2api \

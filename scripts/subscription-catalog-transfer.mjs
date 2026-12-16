@@ -5,11 +5,11 @@ import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { openDatabaseAsync, closeDatabaseAsync, withTransaction } from '../src/lib/db/database.mjs'
-import { UsersRepo } from '../src/lib/db/repos/users-repo.mjs'
-import { RequestLimitsRepo } from '../src/lib/db/repos/request-limits-repo.mjs'
-import { ImagePermissionsRepo } from '../src/lib/db/repos/image-permissions-repo.mjs'
-import { SubscriptionsRepo } from '../src/lib/db/repos/subscriptions-repo.mjs'
+import { openDatabaseAsync, closeDatabaseAsync, withTransaction } from '../legacy/node/src/lib/db/database.mjs'
+import { UsersRepo } from '../legacy/node/src/lib/db/repos/users-repo.mjs'
+import { RequestLimitsRepo } from '../legacy/node/src/lib/db/repos/request-limits-repo.mjs'
+import { ImagePermissionsRepo } from '../legacy/node/src/lib/db/repos/image-permissions-repo.mjs'
+import { SubscriptionsRepo } from '../legacy/node/src/lib/db/repos/subscriptions-repo.mjs'
 
 const PLAN_FIELDS = [
   'name',

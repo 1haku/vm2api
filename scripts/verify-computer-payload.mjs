@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { computerBin, ensureSlotComputer } from '../src/lib/identity/slot-computer.mjs'
+import { computerBin, ensureSlotComputer } from '../legacy/node/src/lib/identity/slot-computer.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
 const manifest = JSON.parse(fs.readFileSync(path.join(root, 'deploy/payload.json'), 'utf8'))

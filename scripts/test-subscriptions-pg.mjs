@@ -16,7 +16,7 @@ const groups = {
 for (const [kind, names] of Object.entries(groups)) {
   const suffix = kind === 'e2e' ? '.e2e.test.mjs' : '.test.mjs'
   const result = spawnSync(process.execPath, [
-    '--test', '--test-concurrency=1', ...names.map((name) => `test/${kind}/${name}${suffix}`),
+    '--test', '--test-concurrency=1', ...names.map((name) => `legacy/node/test/${kind}/${name}${suffix}`),
   ], { stdio: 'inherit', env: { ...process.env, KIN_DATA_DIR: '' } })
   if (result.error) throw result.error
   if (result.status !== 0) process.exit(result.status ?? 1)

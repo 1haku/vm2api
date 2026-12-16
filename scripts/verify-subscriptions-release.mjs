@@ -2,9 +2,9 @@ import fs from 'node:fs'
 import crypto from 'node:crypto'
 import assert from 'node:assert/strict'
 import path from 'node:path'
-import { resolvePgConfig } from '../src/lib/db/pg/config.mjs'
-import { createPgPool } from '../src/lib/db/pg/pg-pool.mjs'
-import { PG_MIGRATIONS_DIR, SUBSCRIPTIONS_PG_MIGRATIONS_DIR } from '../src/lib/db/pg/migrations-runner.mjs'
+import { resolvePgConfig } from '../legacy/node/src/lib/db/pg/config.mjs'
+import { createPgPool } from '../legacy/node/src/lib/db/pg/pg-pool.mjs'
+import { PG_MIGRATIONS_DIR, SUBSCRIPTIONS_PG_MIGRATIONS_DIR } from '../legacy/node/src/lib/db/pg/migrations-runner.mjs'
 const manifest = JSON.parse(fs.readFileSync('release-manifest.json', 'utf8'))
 assert.equal(manifest.revision, process.argv[2])
 const imageOnly = process.argv.includes('--image')

@@ -18,7 +18,8 @@ for (const file of [
   'image-crag',
   'deploy/payload.json',
   'web/dist',
-  'src',
+  'legacy/node/src',
+  'legacy/scripts',
   'scripts',
 ])
   scan(file)
