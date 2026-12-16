@@ -162,7 +162,6 @@ test('ApiKeyStore stores allowed_models on create, patch and reopen', async (t) 
 
   const reopened = new ApiKeyStore({ db })
   assert.deepEqual(reopened.list().find((k) => k.id === rec.id).allowed_models, ['claude-sonnet-5'])
-  reopened.repo.db.close()
 
   store.update(rec.id, { allowed_models: null })
   assert.deepEqual(store.list().find((k) => k.id === rec.id).allowed_models, [])
