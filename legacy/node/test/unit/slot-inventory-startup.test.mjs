@@ -73,7 +73,7 @@ test('malformed active pointer fails without overwriting its contents', (t) => {
 })
 
 test('container entrypoint delegates inventory initialization instead of recreating vm-01', () => {
-  const script = fs.readFileSync(new URL('../../scripts/docker-entrypoint.sh', import.meta.url), 'utf8')
+  const script = fs.readFileSync(new URL('../../../../scripts/docker-entrypoint.sh', import.meta.url), 'utf8')
   assert.match(script, /node \/opt\/vm2api\/scripts\/initialize-slot-inventory\.mjs "\$ROOT"/)
   assert.doesNotMatch(script, /cat > "\$ROOT\/vms\/vm-01\.json"/)
 })
@@ -83,7 +83,7 @@ test('startup CLI distinguishes a fresh PG inventory from missing slot files', a
   const pg = await openTestDatabase()
   t.after(() => pg.close())
   const run = () => spawnSync(process.execPath,
-    [fileURLToPath(new URL('../../scripts/initialize-slot-inventory.mjs', import.meta.url)), f.root],
+    [fileURLToPath(new URL('../../../../scripts/initialize-slot-inventory.mjs', import.meta.url)), f.root],
     { encoding: 'utf8', env: { ...process.env, VM2API_DATABASE_URL: pg.schemaUrl } },
   )
   assert.equal(run().status, 0)

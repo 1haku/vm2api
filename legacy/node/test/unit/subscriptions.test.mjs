@@ -773,7 +773,7 @@ test('independent PostgreSQL connections serialize the final seat, final quota, 
   const workers = []
   try {
     for (let i = 0; i < 2; i++) {
-      const worker = fork(new URL('../fixtures/subscription-pg-worker.mjs', import.meta.url), {
+      const worker = fork(new URL('../../../../test/fixtures/subscription-pg-worker.mjs', import.meta.url), {
         env: { ...process.env, VM2API_TEST_PG_URL: schemaUrl }, stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
       })
       workers.push(worker)
