@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.12-codex-kernel-0.5.9",
-  "crag_release": "payload-2026.12.16-crag-6.0.26",
+  "crag_release": "payload-2026.12.17-crag-6.0.29",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.26-crag-v2",
-      "size": 824512,
-      "sha256": "fa2c7101dbe91955eb2e93527703633499052e628bdadc1e1ec3d5f1cad7b3b9"
+      "asset": "crag-v2-amd64-v6.0.29-crag-v2",
+      "size": 824496,
+      "sha256": "132f2d58e7877d6b431912303ab9f7e56df60530ad413987be2b8eca0577ea6d"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.26-crag-v2.payload.enc",
-      "size": 9658460,
-      "sha256": "7426389e93aabd3b3acc0a9335e958c521f20339d5f9a4d2d3f8d18919b98637"
+      "asset": "crag-v2-amd64-v6.0.29-crag-v2.payload.enc",
+      "size": 9894036,
+      "sha256": "53b7d2ddfc29cfdb5f7affda9435ac8f113ddde6ff219fe078ba75a66f61c803"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,9 +178,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.26-manifest.json",
-      "size": 3311,
-      "sha256": "dbb70a2ea576db44ba8c9bde233ed8e69a112966c1af0b8ab377fa1fcc1b953a"
+      "asset": "crag-v2-amd64-v6.0.29-manifest.json",
+      "size": 3481,
+      "sha256": "1b1bdbdffdefb4482fe121d264ecb24c7f4f4ab1a855341123b1d21a3c15e1af"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -191,8 +191,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 204072927,
-      "sha256": "79a159017b4879c33947fb18c17b515947836b290ba12a01b5e054b9d2fff850"
+      "size": 204309855,
+      "sha256": "b1438b0b03bd2821fa06ec795b42126232f1c3477a30f5905c7a8a5a4d3960ae"
     }
   ]
 }
