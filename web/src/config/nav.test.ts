@@ -49,7 +49,7 @@ const BACKEND_VIEWS: ViewId[] = [
   'machines',
 ]
 // 前端独立出来、后端还没单独下发的视图：由 normalizeMeViews 跟随 `vm` 补上。
-const FRONTEND_VIEWS: ViewId[] = ['lifecycles']
+const FRONTEND_VIEWS: ViewId[] = ['lifecycles', 'subscriptions', 'usage-records']
 const PANEL_VIEWS: ViewId[] = [...BACKEND_VIEWS, ...FRONTEND_VIEWS]
 // `/me` 归一之后各角色的视图（后端视图 + 跟随 `vm` 的 lifecycles）。
 const ROLE_VIEWS: Record<'admin' | 'super' | 'user', ViewId[]> = {

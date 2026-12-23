@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "surfaces": [
+    {
+      "id": "EXT-subscriptions",
+      "phase": 9,
+      "title": "Tokyo subscriptions, usage records, ALTCHA login protection, request limits, and image permissions",
+      "state": "rust",
+      "route_groups": [],
+      "tables": [],
+      "node_paths": [],
+      "rust_crates": ["subscriptions"],
+      "web_features": ["subscriptions", "usage-records"]
+    }
+  ]
+}

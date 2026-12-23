@@ -27,6 +27,8 @@ export type ViewId =
   | 'users'
   | 'wrap'
   | 'lifecycles'
+  | 'subscriptions'
+  | 'usage-records'
 
 export const VIEW_TITLES: Record<ViewId, string> = {
   overview: '总览',
@@ -53,6 +55,8 @@ export const VIEW_TITLES: Record<ViewId, string> = {
   users: '用户',
   wrap: '内核',
   lifecycles: '账号生命周期',
+  subscriptions: '订阅方案',
+  'usage-records': '用量明细',
 }
 
 // 监控组四页的职责边界，避免同一块数据在多页重复出现。
@@ -106,6 +110,8 @@ export const ROUTE_VIEWS = {
   '/wrap': 'wrap',
   '/database': 'database',
   '/users': 'users',
+  '/subscriptions': 'subscriptions',
+  '/usage-records': 'usage-records',
 } as const satisfies Record<AuthenticatedPath, ViewId | null>
 
 /**

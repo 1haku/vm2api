@@ -40,7 +40,7 @@ vi.mock('@/lib/api', async (importOriginal) => ({
   api: vi.fn().mockResolvedValue({}),
 }))
 vi.mock('@/features/vm/vm-perms', () => ({
-  useVmPerms: () => ({ credential: true }),
+  useVmPerms: () => ({ credential: true, admin: true }),
 }))
 vi.mock('@/components/confirm-dialog', () => ({
   ConfirmDialog: (props: { open: boolean; title: ReactNode }) =>

@@ -658,22 +658,24 @@ async fn handle_unified_http_inner(
 
     // Enforce custom image permission, RPM limits, and subscription quota/concurrency before dispatch.
     let sub_guard = if let Some(sub) = state.subscriptions.as_ref() {
-        let req_model = ingress
-            .raw_json()
-            .and_then(|v| v.get("model"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_owned();
-        let requested_out = ingress
-            .raw_json()
-            .and_then(|v| {
-                v.get("max_tokens")
-                    .or_else(|| v.get("max_output_tokens"))
-                    .or_else(|| v.get("max_completion_tokens"))
-            })
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(16_384);
+        let sub_key_id = api_key.id.clone();
+        let (req_model, requested_out) = if let Some(v) = ingress.raw_json() {
+            let model = v
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
+            let out = v
+                .get("max_tokens")
+                .or_else(|| v.get("max_output_tokens"))
+                .or_else(|| v.get("max_completion_tokens"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(16_384);
+            (model, out)
+        } else {
+            (String::new(), 16_384)
+        };
         let est_input_tok = (plain_bytes.len() as u64 / 4).max(1);
         let est_cost = if !req_model.is_empty() && !endpoint_kind.is_count_tokens() {
             let pin = gateway_upstream::pricing::UnifiedPricingInput {
@@ -697,7 +699,7 @@ async fn handle_unified_http_inner(
         };
         match sub
             .admit_request(
-                api_key.id.as_str(),
+                sub_key_id.as_str(),
                 req_id.as_str(),
                 &req_model,
                 false,
@@ -712,7 +714,7 @@ async fn handle_unified_http_inner(
                     rollback_rpm_bounded(
                         dp,
                         &state.handover,
-                        api_key.id.as_str(),
+                        sub_key_id.as_str(),
                         reservation,
                         req_deadline,
                     )
@@ -731,6 +733,7 @@ async fn handle_unified_http_inner(
     };
 
     tracing::debug!(target: "gateway_dispatch::conc_end", request_id = %req_id);
+    let api_key = &ingress.context().api_key;
     // P0-12: `image-model-bridge` — when Chat Completions or Responses requests a known
     // `gpt-image-*` model on a non-API key, serve through the unified `/v1/images/*` pipeline
     // and render the result back in the caller's protocol (non-streaming JSON or SSE).
