@@ -1365,6 +1365,7 @@ impl LocalSlots {
                     target_image_id: target_id.as_deref(),
                     accel: (!accel.is_empty()).then_some(accel.as_str()),
                     active_crag_caps: post_caps.as_ref(),
+                    private_qemu: private_qemu.as_ref(),
                     cid_claim: vm2_slot::recreate::CidClaim::default(),
                 };
                 match vm2_slot::recreate::evaluate(

@@ -464,12 +464,14 @@ export async function loginRequest(input: {
   password: string
   /** 可选：一次性提交验证码，省掉第二步往返。 */
   code?: string
+  captchaToken?: string
   base?: string
 }): Promise<LoginOutcome> {
   const base = input.base ?? apiBase()
   const { res, json, url } = await postLogin(base, '/api/panel/login', {
     username: input.username,
     password: input.password,
+    ...(input.captchaToken ? { captchaToken: input.captchaToken } : {}),
     ...(input.code ? { code: input.code } : {}),
   })
   if (json.totp_required && json.challenge) {

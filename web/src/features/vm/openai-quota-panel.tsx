@@ -46,7 +46,7 @@ export function OpenaiQuotaPanel({
 }) {
   const qc = useQueryClient()
   const [confirm, setConfirm] = useState(false)
-  const canUse = useVmPerms().credential
+  const canUse = useVmPerms().admin
   const resetCredits = vm.reset_credits
   const available = Math.max(0, Number(resetCredits?.available_count) || 0)
   const expiry = resetCredits?.credits?.[0]?.expires_at

@@ -12,6 +12,7 @@ pub struct ExtBuilder {
     pub lifecycle: Option<Arc<dyn vm2_slot::lifecycle::LifecyclePolicy>>,
     pub eligibility: Option<Arc<dyn vm2_slot::exit::ProxyEligibility>>,
     pub gemini_tags: Option<Arc<dyn vm2_gemini_admin::collab::SupplierTags>>,
+    pub subscriptions: Option<Arc<vm2_ext_subscriptions::SubscriptionsExtension>>,
 }
 
 impl ExtBuilder {
@@ -35,8 +36,9 @@ impl ExtBuilder {
 pub fn install(builder: &mut ExtBuilder, host: Arc<dyn SlotHost>) {
     let ext = Arc::new(vm2_ext_subscriptions::SubscriptionsExtension::new(host));
     let scope = Arc::new(ext.scope());
-    builder.panel = Some(ext);
+    builder.panel = Some(ext.clone());
     builder.scope = Some(scope);
+    builder.subscriptions = Some(ext);
 }
 
 pub(crate) struct HostPorts {

@@ -13,8 +13,8 @@ pub struct SubError {
 }
 
 impl SubError {
-    pub fn new(status: StatusCode, code: &'static str, message: impl Into(&'static str)) -> Self {
-        Self::msg(status, code, message.into())
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self::msg(status, code, message)
     }
 
     pub fn msg(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {

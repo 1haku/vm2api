@@ -384,6 +384,7 @@ pub struct ControlPlaneRuntime {
     /// store on `promote_to_leader`: a standby must not keep serving the settings it had at
     /// its own boot after a blue-green handover.
     plugins: Arc<GatewayPlugins>,
+    subscriptions: Option<Arc<vm2_ext_subscriptions::SubscriptionsExtension>>,
 }
 
 impl ControlPlaneRuntime {
@@ -763,6 +764,7 @@ impl ControlPlaneRuntime {
             gemini: Default::default(),
         });
         crate::extensions::install(&mut extensions, ports.clone());
+        let subscriptions = extensions.subscriptions.take();
         if let Some(scope) = extensions.scope.take() {
             wired.store.runtime_view.overlay.get_or_init(|| scope);
         }
@@ -1313,6 +1315,7 @@ impl ControlPlaneRuntime {
             _usage_log_bridge: usage_log_bridge,
             activation_tasks: parking_lot::Mutex::new(Vec::new()),
             plugins: gateway_plugins,
+            subscriptions,
         });
 
         // 11. Leader cold-start activation hooks (`panelwb::boot`, `local-egress`, `cluster` +
@@ -1364,6 +1367,12 @@ impl ControlPlaneRuntime {
             }));
         }
 
+        if let Some(sub) = self.subscriptions.clone() {
+            handles.push(tokio::spawn(async move {
+                let _ = sub.repo().recover_stale_reservations(0).await;
+            }));
+        }
+
         let role = Arc::clone(&self.role);
         let slots_svc = self.panel_state.slots.clone();
         handles.push(tokio::spawn(async move {
@@ -1382,6 +1391,10 @@ impl ControlPlaneRuntime {
                 "[panel] /api/panel/vms prewarmed"
             );
         }));
+    }
+
+    pub fn subscriptions(&self) -> Option<Arc<vm2_ext_subscriptions::SubscriptionsExtension>> {
+        self.subscriptions.clone()
     }
 
     pub fn live_sources(&self) -> &Arc<LiveSources> {

@@ -121,7 +121,7 @@ impl SubscriptionsRepo {
     }
 
     async fn record_event(
-        client: &tokio_postgres::Client,
+        client: &deadpool_postgres::Transaction<'_>,
         action: &str,
         sub_id: Option<&str>,
         group_id: Option<i64>,
@@ -959,6 +959,27 @@ impl SubscriptionsRepo {
         }))
     }
 
+    /// Return slot VM IDs authorized for a given API key via its group subscription.
+    /// Returns `Ok(None)` when the key does not belong to a subscription plan.
+    pub async fn active_subscription_slots_for_key(&self, key_id: &str) -> SubResult<Option<Vec<String>>> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT k.user_id,k.group_id FROM api_keys k JOIN custom_subscription_plans p ON p.group_id=k.group_id WHERE k.id=$1 AND k.deleted_at IS NULL",
+                &[&key_id],
+            )
+            .await?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let user_id: Option<String> = r.try_get("user_id").ok().flatten();
+        let group_id: i64 = r.get("group_id");
+        let Some(uid) = user_id else {
+            return Ok(Some(Vec::new()));
+        };
+        self.active_subscription_slots(&uid, group_id).await
+    }
+
     /// Return slot VM IDs authorized for a given user + group subscription.
     pub async fn active_subscription_slots(&self, user_id: &str, group_id: i64) -> SubResult<Option<Vec<String>>> {
         let client = self.pool.get().await?;
@@ -983,4 +1004,454 @@ impl SubscriptionsRepo {
             .await?;
         Ok(Some(rows.into_iter().map(|r| r.get("vm_id")).collect()))
     }
+
+    /// Release only reservations older than `max_age_ms` so active in-flight requests are untouched.
+    pub async fn recover_stale_reservations(&self, max_age_ms: i64) -> SubResult<u64> {
+        let client = self.pool.get().await?;
+        let cutoff = iso_from_ms(now_ms() - max_age_ms);
+        let rows = client
+            .query(
+                "DELETE FROM custom_subscription_reservations WHERE created_at<$1 RETURNING request_id,subscription_id,amount",
+                &[&cutoff],
+            )
+            .await?;
+        let count = rows.len() as u64;
+        if count > 0 {
+            let now = iso_from_ms(now_ms());
+            for r in rows {
+                let req_id: String = r.get("request_id");
+                let sub_id: String = r.get("subscription_id");
+                let amount: f64 = r.get("amount");
+                let detail = json!({
+                    "request_id": req_id,
+                    "reserved": amount,
+                    "reason": "stale_reservation_released",
+                });
+                let _ = client
+                    .execute(
+                        "INSERT INTO custom_subscription_events(subscription_id,group_id,actor_id,action,detail,created_at) VALUES($1,NULL,NULL,'interrupted_reservation_released',$2,$3)",
+                        &[&sub_id, &detail.to_string(), &now],
+                    )
+                    .await;
+            }
+            tracing::info!(count, "cleared stale subscription reservations");
+        }
+        Ok(count)
+    }
+
+    /// Fetch API key ownership and group metadata for dataplane admission.
+    pub async fn lookup_key_meta(&self, key_id: &str) -> SubResult<Option<KeyMeta>> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT k.user_id,k.group_id,COALESCE(u.role,'user') AS role,COALESCE(u.concurrency,5)::bigint AS user_concurrency, \
+                 (p.group_id IS NOT NULL) AS is_subscription \
+                 FROM api_keys k \
+                 LEFT JOIN users u ON u.id=k.user_id \
+                 LEFT JOIN custom_subscription_plans p ON p.group_id=k.group_id \
+                 WHERE k.id=$1 AND k.deleted_at IS NULL",
+                &[&key_id],
+            )
+            .await?;
+        Ok(row.map(|r| KeyMeta {
+            user_id: r.try_get("user_id").ok().flatten(),
+            group_id: r.try_get("group_id").ok().flatten().unwrap_or(1),
+            role: r.try_get("role").unwrap_or_else(|_| "user".into()),
+            user_concurrency: r.try_get("user_concurrency").unwrap_or(5),
+            is_subscription: r.try_get("is_subscription").unwrap_or(false),
+        }))
+    }
+
+    pub async fn image_permission_enabled(&self, user_id: &str) -> SubResult<bool> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT enabled FROM custom_user_image_permissions WHERE user_id=$1",
+                &[&user_id],
+            )
+            .await?;
+        Ok(row.and_then(|r| r.try_get::<_, i32>("enabled").ok()).unwrap_or(0) == 1)
+    }
+
+    pub async fn save_image_permission(&self, user_id: &str, enabled: bool) -> SubResult<()> {
+        let client = self.pool.get().await?;
+        let v: i32 = if enabled { 1 } else { 0 };
+        client
+            .execute(
+                "INSERT INTO custom_user_image_permissions(user_id,enabled) VALUES($1,$2) \
+                 ON CONFLICT(user_id) DO UPDATE SET enabled=EXCLUDED.enabled",
+                &[&user_id, &v],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn user_request_limits(&self, user_id: &str, role: &str, fallback_conc: i64) -> SubResult<(i64, i64)> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT concurrency::bigint AS conc,rpm_limit::bigint AS rpm FROM custom_user_request_limits WHERE user_id=$1",
+                &[&user_id],
+            )
+            .await?;
+        Ok(match row {
+            Some(r) => (r.get("conc"), r.get("rpm")),
+            None => (if role == "admin" { 0 } else { fallback_conc }, 0),
+        })
+    }
+
+    pub async fn save_user_request_limits(&self, user_id: &str, concurrency: i32, rpm_limit: i32) -> SubResult<()> {
+        if !(0..=128).contains(&concurrency) {
+            return Err(SubError::bad("用户总并发须为 0–128 的整数"));
+        }
+        if !(0..=1_000_000).contains(&rpm_limit) {
+            return Err(SubError::bad("用户总 RPM 须为 0–1000000 的整数"));
+        }
+        let client = self.pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO custom_user_request_limits(user_id,concurrency,rpm_limit) VALUES($1,$2,$3) \
+                 ON CONFLICT(user_id) DO UPDATE SET concurrency=EXCLUDED.concurrency,rpm_limit=EXCLUDED.rpm_limit",
+                &[&user_id, &concurrency, &rpm_limit],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Enforce user RPM, group RPM, and per-user-in-group RPM via `custom_request_rpm_events`.
+    pub async fn consume_rpm(
+        &self,
+        meta: &KeyMeta,
+        request_id: &str,
+        now_ms_val: i64,
+    ) -> SubResult<()> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let user_rpm = if let Some(uid) = meta.user_id.as_deref() {
+            let row = tx
+                .query_opt(
+                    "SELECT rpm_limit::bigint AS rpm FROM custom_user_request_limits WHERE user_id=$1",
+                    &[&uid],
+                )
+                .await?;
+            row.map(|r| r.get::<_, i64>("rpm")).unwrap_or(0)
+        } else {
+            0
+        };
+        let (group_rpm, sub_user_rpm) = if meta.is_subscription {
+            let row = tx
+                .query_opt(
+                    "SELECT group_rpm_limit::bigint AS grpm,user_rpm_limit::bigint AS urpm FROM custom_subscription_plans WHERE group_id=$1",
+                    &[&meta.group_id],
+                )
+                .await?;
+            row.map(|r| (r.get::<_, i64>("grpm"), r.get::<_, i64>("urpm"))).unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        if user_rpm <= 0 && group_rpm <= 0 && sub_user_rpm <= 0 {
+            tx.commit().await?;
+            return Ok(());
+        }
+        let cutoff = now_ms_val - 60_000;
+        let _ = tx
+            .execute("DELETE FROM custom_request_rpm_events WHERE started_at<=$1", &[&cutoff])
+            .await?;
+        if user_rpm > 0
+            && let Some(uid) = meta.user_id.as_deref()
+        {
+            let cnt: i64 = tx
+                .query_one(
+                    "SELECT COUNT(*)::bigint AS n FROM custom_request_rpm_events WHERE user_id=$1",
+                    &[&uid],
+                )
+                .await?
+                .get("n");
+            if cnt >= user_rpm {
+                return Err(SubError::too_many(
+                    "user_rpm_limit",
+                    format!("用户总 RPM 已达上限（{user_rpm}/分钟）"),
+                ));
+            }
+        }
+        if group_rpm > 0 {
+            let cnt: i64 = tx
+                .query_one(
+                    "SELECT COUNT(*)::bigint AS n FROM custom_request_rpm_events WHERE group_id=$1",
+                    &[&meta.group_id],
+                )
+                .await?
+                .get("n");
+            if cnt >= group_rpm {
+                return Err(SubError::too_many(
+                    "group_rpm_limit",
+                    format!("订阅分组总 RPM 已达上限（{group_rpm}/分钟）"),
+                ));
+            }
+        }
+        if sub_user_rpm > 0
+            && let Some(uid) = meta.user_id.as_deref()
+        {
+            let cnt: i64 = tx
+                .query_one(
+                    "SELECT COUNT(*)::bigint AS n FROM custom_request_rpm_events WHERE user_id=$1 AND group_id=$2",
+                    &[&uid, &meta.group_id],
+                )
+                .await?
+                .get("n");
+            if cnt >= sub_user_rpm {
+                return Err(SubError::too_many(
+                    "subscription_user_rpm_limit",
+                    format!("订阅内每人 RPM 已达上限（{sub_user_rpm}/分钟）"),
+                ));
+            }
+        }
+        tx.execute(
+            "INSERT INTO custom_request_rpm_events(request_id,user_id,group_id,started_at) VALUES($1,$2,$3,$4) ON CONFLICT(request_id) DO NOTHING",
+            &[&request_id, &meta.user_id, &meta.group_id, &now_ms_val],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Atomically validate subscription entitlement/quota and insert a reservation row.
+    pub async fn reserve_subscription(
+        &self,
+        meta: &KeyMeta,
+        request_id: &str,
+        requested_model: &str,
+        estimated_base_cost_usd: f64,
+    ) -> SubResult<SubscriptionReservation> {
+        let uid = meta
+            .user_id
+            .as_deref()
+            .ok_or_else(|| SubError::forbidden("subscription_inactive", "订阅密钥缺少所属用户"))?;
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let now_ms_val = now_ms();
+        let now_iso = iso_from_ms(now_ms_val);
+
+        let sub_row = tx
+            .query_opt(
+                "SELECT s.id,s.status,s.starts_at,s.expires_at,s.reset_at,s.daily_quota_reset_at, \
+                 s.reset_ledger_rowid,s.daily_reset_ledger_rowid, \
+                 g.status AS plan_status,g.deleted_at,g.rate_multiplier, \
+                 p.daily_limit_usd,p.weekly_limit_usd,p.subscription_concurrency, \
+                 p.weekly_reset_mode,p.weekly_window_start,p.weekly_window_end,p.resource_models \
+                 FROM custom_user_subscriptions s \
+                 JOIN groups g ON g.id=s.group_id \
+                 JOIN custom_subscription_plans p ON p.group_id=g.id \
+                 WHERE s.user_id=$1 AND s.group_id=$2 FOR UPDATE OF s",
+                &[&uid, &meta.group_id],
+            )
+            .await?;
+        let Some(r) = sub_row else {
+            return Err(SubError::forbidden("subscription_inactive", "订阅不存在、已暂停或已到期"));
+        };
+        let sub_id: String = r.get("id");
+        let status: String = r.get("status");
+        let starts_at: String = r.get("starts_at");
+        let expires_at: String = r.get("expires_at");
+        let plan_status: String = r.get("plan_status");
+        let deleted_at: Option<String> = r.try_get("deleted_at").ok().flatten();
+        if deleted_at.is_some() || plan_status != "active" {
+            return Err(SubError::forbidden("plan_disabled", "订阅方案已停用或已删除"));
+        }
+        if status != "active" || starts_at > now_iso || expires_at <= now_iso {
+            return Err(SubError::forbidden("subscription_inactive", "订阅不存在、已暂停或已到期"));
+        }
+
+        let slot_rows = tx
+            .query("SELECT vm_id FROM custom_subscription_slots WHERE group_id=$1", &[&meta.group_id])
+            .await?;
+        let vm_ids: Vec<String> = slot_rows.into_iter().map(|sr| sr.get("vm_id")).collect();
+        let api_ready = tx
+            .query_opt(
+                "SELECT 1 FROM custom_subscription_api_endpoints b \
+                 JOIN api_endpoints e ON e.id=b.endpoint_id \
+                 JOIN api_endpoint_keys k ON k.endpoint_id=e.id \
+                 WHERE b.group_id=$1 AND e.disabled=0 AND k.disabled=0 LIMIT 1",
+                &[&meta.group_id],
+            )
+            .await?
+            .is_some();
+        if vm_ids.is_empty() && !api_ready {
+            return Err(SubError::msg(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "subscription_no_slots",
+                "订阅未绑定可用资源",
+            ));
+        }
+
+        let models_raw: String = r.try_get("resource_models").unwrap_or_else(|_| "[]".into());
+        let allowed_models: Vec<String> = serde_json::from_str(&models_raw).unwrap_or_default();
+        if !allowed_models.is_empty()
+            && !requested_model.is_empty()
+            && !allowed_models.iter().any(|m| m == requested_model)
+        {
+            return Err(SubError::forbidden("subscription_model_forbidden", "此模型不在套餐授权范围内"));
+        }
+
+        let conc_limit: i32 = r.try_get("subscription_concurrency").unwrap_or(2);
+        let pending_row = tx
+            .query_one(
+                "SELECT COUNT(*)::bigint AS n,COALESCE(SUM(amount),0)::double precision AS cost \
+                 FROM custom_subscription_reservations WHERE subscription_id=$1 AND request_id!=$2",
+                &[&sub_id, &request_id],
+            )
+            .await?;
+        let pending_count: i64 = pending_row.get("n");
+        let pending_cost: f64 = pending_row.get("cost");
+        if conc_limit > 0 && pending_count >= conc_limit as i64 {
+            return Err(SubError::too_many("subscription_concurrency", "订阅并发已满，请稍后重试"));
+        }
+
+        let reset_at: String = r.get("reset_at");
+        let daily_reset_opt: Option<String> = r.try_get("daily_quota_reset_at").ok().flatten();
+        let reset_rowid: i64 = r.try_get("reset_ledger_rowid").unwrap_or(0);
+        let daily_rowid: i64 = r.try_get("daily_reset_ledger_rowid").unwrap_or(0);
+        let weekly_mode: String = r.try_get("weekly_reset_mode").unwrap_or_else(|_| "independent".into());
+        let w_start: Option<String> = r.try_get("weekly_window_start").ok().flatten();
+        let w_end: Option<String> = r.try_get("weekly_window_end").ok().flatten();
+        let daily_limit: f64 = r.try_get("daily_limit_usd").unwrap_or(0.0);
+        let weekly_limit: f64 = r.try_get("weekly_limit_usd").unwrap_or(0.0);
+        let rate_multiplier: f64 = r.try_get("rate_multiplier").unwrap_or(1.0);
+
+        let prog = compute_window_progress(
+            &reset_at,
+            daily_reset_opt.as_deref(),
+            &weekly_mode,
+            w_start.as_deref(),
+            w_end.as_deref(),
+            now_ms_val,
+        );
+        if weekly_limit > 0.0 && prog.weekly_sync_status == "waiting" {
+            return Err(SubError::msg(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "subscription_window_pending",
+                "订阅正在等待官方周窗口同步，请管理员在槽位页查询限额",
+            ));
+        }
+
+        let daily_floor = reset_rowid.max(daily_rowid);
+        let daily_used: f64 = tx
+            .query_one(
+                "SELECT COALESCE(SUM(amount),0)::double precision AS n FROM custom_subscription_ledger WHERE subscription_id=$1 AND created_at>=$2 AND sequence>$3",
+                &[&sub_id, &prog.day_start_iso, &daily_floor],
+            )
+            .await?
+            .get("n");
+        let weekly_used: f64 = tx
+            .query_one(
+                "SELECT COALESCE(SUM(amount),0)::double precision AS n FROM custom_subscription_ledger WHERE subscription_id=$1 AND created_at>=$2 AND sequence>$3",
+                &[&sub_id, &prog.week_start_iso, &reset_rowid],
+            )
+            .await?
+            .get("n");
+
+        let est_amount = (estimated_base_cost_usd.max(0.0)) * rate_multiplier;
+        if daily_limit > 0.0 && daily_used + pending_cost + est_amount > daily_limit {
+            let remaining = (daily_limit - daily_used).max(0.0);
+            return Err(SubError::too_many(
+                "subscription_quota",
+                format!(
+                    "订阅日剩余额度不足：剩余 ${remaining:.4}，进行中预留 ${pending_cost:.4}，本次预估 ${est_amount:.4}"
+                ),
+            ));
+        }
+        if weekly_limit > 0.0 && weekly_used + pending_cost + est_amount > weekly_limit {
+            let remaining = (weekly_limit - weekly_used).max(0.0);
+            return Err(SubError::too_many(
+                "subscription_quota",
+                format!(
+                    "订阅周剩余额度不足：剩余 ${remaining:.4}，进行中预留 ${pending_cost:.4}，本次预估 ${est_amount:.4}"
+                ),
+            ));
+        }
+
+        tx.execute(
+            "INSERT INTO custom_subscription_reservations(request_id,subscription_id,amount,created_at) VALUES($1,$2,$3,$4) \
+             ON CONFLICT(request_id) DO UPDATE SET amount=EXCLUDED.amount",
+            &[&request_id, &sub_id, &est_amount, &now_iso],
+        )
+        .await?;
+        tx.commit().await?;
+
+        Ok(SubscriptionReservation {
+            subscription_id: sub_id,
+            rate_multiplier,
+            vm_ids,
+        })
+    }
+
+    /// Settle a completed subscription request into `custom_subscription_ledger` and clear its reservation.
+    pub async fn settle_subscription(
+        &self,
+        request_id: &str,
+        subscription_id: &str,
+        amount: f64,
+    ) -> SubResult<()> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let _ = tx
+            .query_opt(
+                "SELECT id FROM custom_user_subscriptions WHERE id=$1 FOR UPDATE",
+                &[&subscription_id],
+            )
+            .await?;
+        let now = iso_from_ms(now_ms());
+        let final_amount = if amount.is_finite() && amount > 0.0 {
+            amount
+        } else {
+            0.0
+        };
+        tx.execute(
+            "INSERT INTO custom_subscription_ledger(request_id,subscription_id,amount,created_at) VALUES($1,$2,$3,$4) \
+             ON CONFLICT(request_id) DO NOTHING",
+            &[&request_id, &subscription_id, &final_amount, &now],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM custom_subscription_reservations WHERE request_id=$1 AND subscription_id=$2",
+            &[&request_id, &subscription_id],
+        )
+        .await?;
+        let _ = tx
+            .execute(
+                "UPDATE usage_logs SET subscription_id=$2 WHERE request_id=$1 AND subscription_id IS NULL",
+                &[&request_id, &subscription_id],
+            )
+            .await;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Release an unsettled reservation when a request fails or disconnects without logging usage.
+    pub async fn release_subscription(&self, request_id: &str, subscription_id: &str) -> SubResult<()> {
+        let client = self.pool.get().await?;
+        client
+            .execute(
+                "DELETE FROM custom_subscription_reservations WHERE request_id=$1 AND subscription_id=$2",
+                &[&request_id, &subscription_id],
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct KeyMeta {
+    pub user_id: Option<String>,
+    pub group_id: i64,
+    pub role: String,
+    pub user_concurrency: i64,
+    pub is_subscription: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubscriptionReservation {
+    pub subscription_id: String,
+    pub rate_multiplier: f64,
+    pub vm_ids: Vec<String>,
 }

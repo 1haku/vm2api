@@ -1,5 +1,18 @@
 //! Local CRAG Docker platform. ARM hosts can retain a legacy x86 wrap default.
+pub fn parse_override(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "amd64" | "x86_64" | "x64" => Some("amd64"),
+        "arm64" | "aarch64" => Some("arm64"),
+        _ => None,
+    }
+}
+
 pub fn local_arch(host: &str, platform: &str) -> &'static str {
+    if let Ok(raw) = std::env::var("KIN_CRAG_ARCH")
+        && let Some(arch) = parse_override(&raw)
+    {
+        return arch;
+    }
     let platform = platform.trim().to_ascii_lowercase();
     let arch = platform
         .strip_prefix("linux/")
@@ -14,8 +27,16 @@ pub fn local_arch(host: &str, platform: &str) -> &'static str {
 }
 
 pub fn slot_arch(host: &str, platform: &str, explicit: &str, remote_or_kvm: bool) -> &'static str {
-    if !remote_or_kvm && (matches!(host, "arm64" | "aarch64") || explicit.is_empty()) {
-        return local_arch(host, platform);
+    if !remote_or_kvm {
+        if let Ok(raw) = std::env::var("KIN_CRAG_ARCH")
+            && let Some(arch) = parse_override(&raw)
+            && explicit.is_empty()
+        {
+            return arch;
+        }
+        if matches!(host, "arm64" | "aarch64") || explicit.is_empty() {
+            return local_arch(host, platform);
+        }
     }
     if matches!(explicit, "arm64" | "aarch64") {
         "arm64"

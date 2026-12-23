@@ -19,6 +19,7 @@ import {
 import { Label } from '@/components/ui/label'
 import { ThemeSwitch } from '@/components/theme-switch'
 import { onboardingQueryOptions } from '@/features/welcome/queries'
+import { LoginVerification } from './login-verification'
 import { resolveSignInDestination } from './sign-in-destination'
 
 const OTP_SLOTS = [0, 1, 2, 3, 4, 5]
@@ -39,6 +40,8 @@ export function LoginPage() {
   const [challenge, setChallenge] = useState('')
   const [code, setCode] = useState('')
   const [recoveryMode, setRecoveryMode] = useState(false)
+  const [verification, setVerification] = useState({ ready: false, token: '' })
+  const [attempt, setAttempt] = useState(0)
   const hideBase = sameOriginPanel()
   const needsCode = !!challenge
 
@@ -89,6 +92,7 @@ export function LoginPage() {
       const result = await loginRequest({
         username: username.trim(),
         password,
+        captchaToken: verification.token || undefined,
         base: hideBase ? '' : base.trim().replace(/\/$/, '') || apiBase(),
       })
       if (result.kind === 'totp') {
@@ -100,6 +104,7 @@ export function LoginPage() {
       await completeSignIn(result)
     } catch (err) {
       setError(err instanceof Error ? err.message : '登录失败')
+      setAttempt((n) => n + 1)
     } finally {
       setPending(false)
     }
@@ -392,6 +397,11 @@ export function LoginPage() {
                   />
                 </div>
               )}
+              <LoginVerification
+                key={attempt}
+                username={username.trim()}
+                onChange={(ready, token) => setVerification({ ready, token })}
+              />
               {error ? (
                 <p
                   id='login-form-error'
@@ -405,6 +415,7 @@ export function LoginPage() {
                 className='mt-2 h-10 w-full rounded-lg font-medium'
                 type='submit'
                 loading={pending}
+                disabled={!verification.ready}
               >
                 <LogIn aria-hidden className='size-4' />
                 {pending ? '登录中…' : '登录'}

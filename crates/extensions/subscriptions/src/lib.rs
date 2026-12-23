@@ -7,6 +7,6 @@ pub mod window;
 
 pub use captcha::LoginProtection;
 pub use error::{SubError, SubResult};
-pub use panel::SubscriptionsExtension;
-pub use repo::SubscriptionsRepo;
+pub use panel::{AdmissionGuard, SubscriptionsExtension};
+pub use repo::{KeyMeta, SubscriptionReservation, SubscriptionsRepo};
 pub use scope::SubscriptionsScope;

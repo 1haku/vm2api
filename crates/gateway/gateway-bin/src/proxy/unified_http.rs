@@ -656,6 +656,80 @@ async fn handle_unified_http_inner(
         }
     };
 
+    // Enforce custom image permission, RPM limits, and subscription quota/concurrency before dispatch.
+    let sub_guard = if let Some(sub) = state.subscriptions.as_ref() {
+        let req_model = ingress
+            .raw_json()
+            .and_then(|v| v.get("model"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let requested_out = ingress
+            .raw_json()
+            .and_then(|v| {
+                v.get("max_tokens")
+                    .or_else(|| v.get("max_output_tokens"))
+                    .or_else(|| v.get("max_completion_tokens"))
+            })
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(16_384);
+        let est_input_tok = (plain_bytes.len() as u64 / 4).max(1);
+        let est_cost = if !req_model.is_empty() && !endpoint_kind.is_count_tokens() {
+            let pin = gateway_upstream::pricing::UnifiedPricingInput {
+                input_tokens: est_input_tok,
+                output_tokens: requested_out,
+                ..Default::default()
+            };
+            let breakdown = dp.price_catalog.calculate_cost(
+                &req_model,
+                &pin,
+                1.0,
+                super::current_time_ms() as i64,
+            );
+            if breakdown.known {
+                breakdown.total_cost
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        match sub
+            .admit_request(
+                api_key.id.as_str(),
+                req_id.as_str(),
+                &req_model,
+                false,
+                endpoint_kind.is_count_tokens(),
+                est_cost,
+            )
+            .await
+        {
+            Ok(guard) => guard,
+            Err(err) => {
+                if let Some(reservation) = rpm_reservation {
+                    rollback_rpm_bounded(
+                        dp,
+                        &state.handover,
+                        api_key.id.as_str(),
+                        reservation,
+                        req_deadline,
+                    )
+                    .await;
+                }
+                return localized_error_response(
+                    proto,
+                    err.status.as_u16(),
+                    err.code,
+                    err.message,
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     tracing::debug!(target: "gateway_dispatch::conc_end", request_id = %req_id);
     // P0-12: `image-model-bridge` — when Chat Completions or Responses requests a known
     // `gpt-image-*` model on a non-API key, serve through the unified `/v1/images/*` pipeline
@@ -755,7 +829,7 @@ async fn handle_unified_http_inner(
                 }
                 PreCommitRace::Committed(rx) => {
                     // A committed 200 stream keeps its RPM reservation, like any streamed reply.
-                    return committed_sse_response(rx, inflight, conc_permit);
+                    return committed_sse_response(rx, inflight, (conc_permit, sub_guard));
                 }
             }
         }
@@ -781,11 +855,11 @@ async fn handle_unified_http_inner(
         Ok(UnifiedExecutionOutcome::Immediate(rendered)) => rendered_to_axum_response(rendered),
         Ok(UnifiedExecutionOutcome::Stream(stream_resp)) => {
             let body_stream = stream::unfold(
-                (stream_resp.body_rx, inflight, conc_permit),
-                |(mut rx, inflight, conc_permit)| async move {
+                (stream_resp.body_rx, inflight, conc_permit, sub_guard),
+                |(mut rx, inflight, conc_permit, sub_guard)| async move {
                     rx.recv()
                         .await
-                        .map(|chunk| (Ok::<Bytes, Infallible>(chunk), (rx, inflight, conc_permit)))
+                        .map(|chunk| (Ok::<Bytes, Infallible>(chunk), (rx, inflight, conc_permit, sub_guard)))
                 },
             );
             let mut builder = Response::builder().status(stream_resp.status);

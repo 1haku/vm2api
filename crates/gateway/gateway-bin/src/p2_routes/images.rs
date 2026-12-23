@@ -396,6 +396,42 @@ async fn handle_images_inner(
 
     let key_id_for_rb = api_key.id.clone();
 
+    let _sub_guard = if let Some(sub) = state.subscriptions.as_ref() {
+        match sub
+            .admit_request(
+                api_key.id.as_str(),
+                req_id.as_str(),
+                &raw_model,
+                true,
+                false,
+                0.0,
+            )
+            .await
+        {
+            Ok(g) => g,
+            Err(err) => {
+                if let Some(reservation) = rpm_reservation {
+                    rollback_rpm_bounded(
+                        dp,
+                        &state.handover,
+                        key_id_for_rb.as_str(),
+                        reservation,
+                        action_deadline,
+                    )
+                    .await;
+                }
+                return localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    err.status.as_u16(),
+                    err.code,
+                    err.message,
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     let (conc_permit, api_key) = match tokio::time::timeout_at(
         action_deadline,
         acquire_action_conc_and_recheck_quota(

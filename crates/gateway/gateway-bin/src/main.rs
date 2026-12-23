@@ -250,6 +250,18 @@ async fn run_gateway(
     }
 
     // 4. Bind external `:8787` (`PORT`) HTTP/WS gateway listener.
+    let subscriptions_ext = control_plane.as_ref().and_then(|cp| cp.subscriptions());
+    let dataplane = dataplane.map(|mut dp| {
+        if let Some(sub) = subscriptions_ext.as_ref() {
+            dp.log_sink = std::sync::Arc::new(
+                gateway_bin::proxy::SubscriptionSettlingLogSink::new(
+                    std::sync::Arc::clone(&dp.log_sink),
+                    std::sync::Arc::clone(sub),
+                ),
+            );
+        }
+        dp
+    });
     let node_addr = format!("{}:{}", cfg.node_host, cfg.node_port);
     let mut http_state = GatewayHttpState::new(
         Arc::clone(&handover),
@@ -271,6 +283,9 @@ async fn run_gateway(
     .with_route_ownership(Arc::clone(&route_ownership));
     if let Some(cp) = control_plane.as_ref() {
         http_state = http_state.with_control_plane(Arc::clone(cp));
+    }
+    if let Some(sub) = subscriptions_ext {
+        http_state = http_state.with_subscriptions(sub);
     }
     let router = build_gateway_router(http_state);
 

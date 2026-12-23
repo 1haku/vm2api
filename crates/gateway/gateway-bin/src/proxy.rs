@@ -122,6 +122,63 @@ impl GatewayRuntimeMeta {
     }
 }
 
+/// Wraps a `LogSink` so completed requests settle their subscription ledger rows.
+pub struct SubscriptionSettlingLogSink {
+    inner: Arc<dyn LogSink>,
+    subscriptions: Arc<vm2_ext_subscriptions::SubscriptionsExtension>,
+}
+
+impl SubscriptionSettlingLogSink {
+    pub fn new(
+        inner: Arc<dyn LogSink>,
+        subscriptions: Arc<vm2_ext_subscriptions::SubscriptionsExtension>,
+    ) -> Self {
+        Self {
+            inner,
+            subscriptions,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl LogSink for SubscriptionSettlingLogSink {
+    fn enqueue_usage(&self, row: gateway_store::UsageLogRow) {
+        self.subscriptions.settle_from_usage_log(
+            &row.request_id,
+            row.total_cost.unwrap_or(0.0),
+            row.actual_cost,
+        );
+        self.inner.enqueue_usage(row);
+    }
+    fn record_live_recent(&self, row: &gateway_store::UsageLogRow, completed_at_ms: u64) {
+        self.inner.record_live_recent(row, completed_at_ms);
+    }
+    fn enqueue_attempt(&self, row: gateway_store::RequestAttemptRow) {
+        self.inner.enqueue_attempt(row);
+    }
+    fn enqueue_debug(&self, row: gateway_store::RequestDebugRow) {
+        self.inner.enqueue_debug(row);
+    }
+    fn merge_tool_continuation(
+        &self,
+        parent_request_id: &str,
+        duration_ms: i64,
+        continuation: gateway_store::ToolContinuationRecord,
+    ) {
+        self.inner
+            .merge_tool_continuation(parent_request_id, duration_ms, continuation);
+    }
+    fn mark_inflight(&self, req_id: &str, meta: &gateway_store::InflightMeta) {
+        self.inner.mark_inflight(req_id, meta);
+    }
+    fn clear_inflight(&self, req_id: &str) {
+        self.inner.clear_inflight(req_id);
+    }
+    async fn drain(&self, timeout: std::time::Duration) -> Result<gateway_store::DrainStats, gateway_store::StoreError> {
+        self.inner.drain(timeout).await
+    }
+}
+
 #[derive(Clone)]
 pub struct GatewayHttpState {
     pub handover: Arc<HandoverCoordinator>,
@@ -144,6 +201,7 @@ pub struct GatewayHttpState {
     /// Optional in-process Rust control plane (mounted only when at least one control-plane
     /// route group is assigned to `rust` via `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`).
     pub control_plane: Option<Arc<ControlPlaneRuntime>>,
+    pub subscriptions: Option<Arc<vm2_ext_subscriptions::SubscriptionsExtension>>,
 }
 
 impl GatewayHttpState {
@@ -178,6 +236,7 @@ impl GatewayHttpState {
             runtime_meta: Arc::new(GatewayRuntimeMeta::default()),
             route_ownership: Arc::new(RouteOwnership::embedded_default()),
             control_plane: None,
+            subscriptions: None,
         }
     }
 
@@ -188,6 +247,14 @@ impl GatewayHttpState {
 
     pub fn with_control_plane(mut self, control_plane: Arc<ControlPlaneRuntime>) -> Self {
         self.control_plane = Some(control_plane);
+        self
+    }
+
+    pub fn with_subscriptions(
+        mut self,
+        subscriptions: Arc<vm2_ext_subscriptions::SubscriptionsExtension>,
+    ) -> Self {
+        self.subscriptions = Some(subscriptions);
         self
     }
 

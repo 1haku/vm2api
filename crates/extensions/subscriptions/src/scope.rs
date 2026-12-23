@@ -1,7 +1,7 @@
 use crate::repo::SubscriptionsRepo;
 use gateway_store::{ApiKeyAuthRecord, KeyScopeOverlay, resource_scope::ScopeOverride};
 use parking_lot::RwLock;
-use scheduler_proto::{ConfigSnapshot, NodeKey};
+use scheduler_proto::ConfigSnapshot;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -19,7 +19,7 @@ struct CacheEntry {
 #[derive(Clone)]
 pub struct SubscriptionsScope {
     repo: SubscriptionsRepo,
-    cache: Arc<RwLock<HashMap<(String, i64), CacheEntry>>>,
+    cache: Arc<RwLock<HashMap<String, CacheEntry>>>,
 }
 
 impl SubscriptionsScope {
@@ -34,15 +34,19 @@ impl SubscriptionsScope {
         self.cache.write().clear();
     }
 
-    pub async fn refresh_key(&self, user_id: &str, group_id: i64) {
-        if let Ok(vm_ids) = self.repo.active_subscription_slots(user_id, group_id).await {
-            self.cache.write().insert(
-                (user_id.to_string(), group_id),
-                CacheEntry {
-                    expires_at: Instant::now() + Duration::from_secs(15),
-                    vm_ids,
-                },
-            );
+    pub fn put_key_slots(&self, key_id: &str, vm_ids: Option<Vec<String>>) {
+        self.cache.write().insert(
+            key_id.to_string(),
+            CacheEntry {
+                expires_at: Instant::now() + Duration::from_secs(15),
+                vm_ids,
+            },
+        );
+    }
+
+    pub async fn refresh_key(&self, key_id: &str) {
+        if let Ok(vm_ids) = self.repo.active_subscription_slots_for_key(key_id).await {
+            self.put_key_slots(key_id, vm_ids);
         }
     }
 }
@@ -53,19 +57,16 @@ impl KeyScopeOverlay for SubscriptionsScope {
         key: &ApiKeyAuthRecord,
         snapshot: &ConfigSnapshot,
     ) -> Option<ScopeOverride> {
-        let user_id = key.user_id.as_deref()?;
-        let group_id = key.group_id?;
-        let cache_key = (user_id.to_string(), group_id);
-        let cached = self.cache.read().get(&cache_key).map(|e| (e.expires_at, e.vm_ids.clone()));
+        let key_id = key.id.as_str();
+        let cached = self.cache.read().get(key_id).map(|e| (e.expires_at, e.vm_ids.clone()));
         let vm_ids = match cached {
             Some((exp, ids)) if exp > Instant::now() => ids,
             other => {
-                // Trigger background refresh without blocking the hot dispatch thread.
                 let this = self.clone();
-                let uid = user_id.to_string();
+                let kid = key_id.to_string();
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn(async move {
-                        this.refresh_key(&uid, group_id).await;
+                        this.refresh_key(&kid).await;
                     });
                 }
                 other.and_then(|(_, ids)| ids)
@@ -73,8 +74,8 @@ impl KeyScopeOverlay for SubscriptionsScope {
         }?;
         let mut nodes = HashSet::new();
         for node in &snapshot.nodes {
-            if vm_ids.iter().any(|id| id == &node.id) {
-                nodes.insert(NodeKey::new(node.node_type, node.id.clone()));
+            if vm_ids.iter().any(|id| id == node.node_id.as_str()) {
+                nodes.insert(node.node_key.clone());
             }
         }
         Some(ScopeOverride { nodes })

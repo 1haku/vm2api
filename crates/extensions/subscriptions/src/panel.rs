@@ -30,13 +30,38 @@ pub struct SubscriptionsExtension {
     scope: SubscriptionsScope,
     captcha: LoginProtection,
     host: Arc<dyn SlotHost>,
+    pending: Arc<parking_lot::Mutex<HashMap<String, (String, f64)>>>,
+}
+
+/// RAII guard for an admitted subscription request reservation.
+/// If `settle_from_usage_log` has not claimed this `request_id` before drop,
+/// the guard asynchronously releases the reservation row in PostgreSQL.
+pub struct AdmissionGuard {
+    request_id: String,
+    repo: SubscriptionsRepo,
+    pending: Arc<parking_lot::Mutex<HashMap<String, (String, f64)>>>,
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        let entry = self.pending.lock().remove(&self.request_id);
+        if let Some((sub_id, _)) = entry {
+            let req_id = self.request_id.clone();
+            let repo = self.repo.clone();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = repo.release_subscription(&req_id, &sub_id).await;
+                });
+            }
+        }
+    }
 }
 
 const SUB_VIEWS: &[&str] = &["subscriptions", "usage-records"];
 
 impl SubscriptionsExtension {
     pub fn new(host: Arc<dyn SlotHost>) -> Self {
-        let pool = host.store().db().pool(vm2_store::PoolRole::Write).clone();
+        let pool = host.store().db().pool(vm2_store::pool::PoolRole::Write).clone();
         let repo = SubscriptionsRepo::new(pool);
         let scope = SubscriptionsScope::new(repo.clone());
         let captcha = LoginProtection::from_env();
@@ -45,6 +70,7 @@ impl SubscriptionsExtension {
             scope,
             captcha,
             host,
+            pending: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         }
     }
 
@@ -60,10 +86,83 @@ impl SubscriptionsExtension {
         self.captcha.clone()
     }
 
-    fn ext_from_state(state: &PanelState) -> Result<Self, SubError> {
-        let _ = state;
-        // Resolved via axum Extension injected in routes()!
-        Err(SubError::internal("subscription extension context missing"))
+    /// Enforce custom image permissions, RPM limits, and subscription quota/concurrency
+    /// before upstream dispatch. Also synchronously warms `SubscriptionsScope` so request #1
+    /// cannot bypass slot binding.
+    pub async fn admit_request(
+        &self,
+        key_id: &str,
+        request_id: &str,
+        requested_model: &str,
+        is_image: bool,
+        is_count_tokens: bool,
+        estimated_base_cost_usd: f64,
+    ) -> Result<Option<AdmissionGuard>, SubError> {
+        let Some(meta) = self.repo.lookup_key_meta(key_id).await? else {
+            return Ok(None);
+        };
+        if is_image && meta.role != "admin" {
+            let allowed = match meta.user_id.as_deref() {
+                Some(uid) => self.repo.image_permission_enabled(uid).await?,
+                None => false,
+            };
+            if !allowed {
+                return Err(SubError::forbidden(
+                    "image_permission_denied",
+                    "当前账号未开启生图权限，请联系管理员",
+                ));
+            }
+        }
+        if !is_count_tokens {
+            self.repo
+                .consume_rpm(&meta, request_id, crate::window::now_ms())
+                .await?;
+        }
+        if !meta.is_subscription {
+            self.scope.put_key_slots(key_id, None);
+            return Ok(None);
+        }
+        if is_count_tokens {
+            let slots = match meta.user_id.as_deref() {
+                Some(uid) => self.repo.active_subscription_slots(uid, meta.group_id).await?,
+                None => Some(Vec::new()),
+            };
+            self.scope.put_key_slots(key_id, slots);
+            return Ok(None);
+        }
+        let res = self
+            .repo
+            .reserve_subscription(&meta, request_id, requested_model, estimated_base_cost_usd)
+            .await?;
+        self.scope.put_key_slots(key_id, Some(res.vm_ids));
+        self.pending
+            .lock()
+            .insert(request_id.to_string(), (res.subscription_id, res.rate_multiplier));
+        Ok(Some(AdmissionGuard {
+            request_id: request_id.to_string(),
+            repo: self.repo.clone(),
+            pending: Arc::clone(&self.pending),
+        }))
+    }
+
+    /// Claim and settle a completed subscription request from the `LogSink`.
+    pub fn settle_from_usage_log(&self, request_id: &str, base_cost_usd: f64, actual_cost_usd: Option<f64>) {
+        let entry = self.pending.lock().remove(request_id);
+        let Some((sub_id, rate_multiplier)) = entry else {
+            return;
+        };
+        let amount = actual_cost_usd
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or_else(|| base_cost_usd.max(0.0) * rate_multiplier);
+        let req_id = request_id.to_string();
+        let repo = self.repo.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                if let Err(err) = repo.settle_subscription(&req_id, &sub_id, amount).await {
+                    tracing::warn!(request_id = %req_id, subscription_id = %sub_id, error = %err.message, "failed to settle subscription ledger");
+                }
+            });
+        }
     }
 }
 
@@ -317,7 +416,7 @@ impl PanelExtension for SubscriptionsExtension {
             job(move |_| {
                 let repo = repo.clone();
                 async move {
-                    let _ = repo.recover_reservations().await;
+                    let _ = repo.recover_stale_reservations(30 * 60 * 1000).await;
                     Ok(JobOutcome::Done)
                 }
             }),
@@ -387,6 +486,37 @@ impl PanelExtension for SubscriptionsExtension {
             return None;
         }
         None
+    }
+
+    fn rewrite_json_for(&self, _auth: &AuthContext, path: &str) -> bool {
+        path == "/api/panel/me"
+    }
+
+    async fn rewrite_json(
+        &self,
+        _auth: &AuthContext,
+        path: &str,
+        value: &mut Value,
+    ) -> Result<(), Response> {
+        if path == "/api/panel/me" {
+            let push_views = |arr: &mut Vec<Value>| {
+                for v in SUB_VIEWS {
+                    if !arr.iter().any(|x| x.as_str() == Some(*v)) {
+                        arr.push(Value::String((*v).to_string()));
+                    }
+                }
+            };
+            if let Some(arr) = value.get_mut("views").and_then(Value::as_array_mut) {
+                push_views(arr);
+            }
+            if let Some(arr) = value
+                .pointer_mut("/data/views")
+                .and_then(Value::as_array_mut)
+            {
+                push_views(arr);
+            }
+        }
+        Ok(())
     }
 
     fn routes(&self) -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {

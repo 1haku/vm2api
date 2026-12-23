@@ -16,6 +16,7 @@ import { fmtNum, fmtUsd } from '@/lib/format'
 import { isCodexVm } from '@/lib/vm-kind'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { TabsContent } from '@/components/ui/tabs'
+import { SlotSubscription } from '@/features/subscriptions/slot-subscription'
 import { VmCostByModel } from '@/features/vm/detail-cost-by-model'
 import { VmLifetimeMetric } from '@/features/vm/detail-section-primitives'
 import { VmStatusBoard } from '@/features/vm/detail-status-board'
@@ -125,6 +126,7 @@ export function VmOverviewTab(props: VmOverviewTabProps) {
         billing={billing}
         {...board}
       />
+      <SlotSubscription vm={vm} />
       {isCodexVm(vm) ? (
         <OpenaiWindowStats vm={vm} lifecycle={lifecycle} billing={billing} />
       ) : null}
