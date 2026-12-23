@@ -89,6 +89,7 @@ vm2-jobports = { path = "crates/control-plane/vm2-jobports" }
 vm2-monitors = { path = "crates/control-plane/vm2-monitors" }
 vm2-notify = { path = "crates/control-plane/vm2-notify" }
 vm2-proxyprobe = { path = "crates/control-plane/vm2-proxyprobe" }
+vm2-ext-subscriptions = { path = "crates/extensions/subscriptions" }
 
 # Existing shared dependencies
 arc-swap = "1.7"

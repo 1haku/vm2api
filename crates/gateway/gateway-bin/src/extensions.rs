@@ -32,7 +32,12 @@ impl ExtBuilder {
     }
 }
 
-pub fn install(_builder: &mut ExtBuilder, _host: Arc<dyn SlotHost>) {}
+pub fn install(builder: &mut ExtBuilder, host: Arc<dyn SlotHost>) {
+    let ext = Arc::new(vm2_ext_subscriptions::SubscriptionsExtension::new(host));
+    let scope = Arc::new(ext.scope());
+    builder.panel = Some(ext);
+    builder.scope = Some(scope);
+}
 
 pub(crate) struct HostPorts {
     pub slots: Arc<SlotPlane>,

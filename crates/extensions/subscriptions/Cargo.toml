@@ -1,0 +1,38 @@
+[package]
+name = "vm2-ext-subscriptions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Tokyo subscriptions, ALTCHA login protection, request limits, image permissions, and weekly quota notifications"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+deadpool-postgres.workspace = true
+gateway-store.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+hmac.workspace = true
+http.workspace = true
+parking_lot.workspace = true
+scheduler-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+vm2-core.workspace = true
+vm2-jobs.workspace = true
+vm2-panel.workspace = true
+vm2-store.workspace = true

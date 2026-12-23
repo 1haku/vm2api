@@ -61,6 +61,7 @@ vm2-catalog.workspace = true
 vm2-cluster.workspace = true
 vm2-core.workspace = true
 vm2-crag.workspace = true
+vm2-ext-subscriptions.workspace = true
 vm2-gemini-admin.workspace = true
 vm2-hostports.workspace = true
 vm2-jobports.workspace = true

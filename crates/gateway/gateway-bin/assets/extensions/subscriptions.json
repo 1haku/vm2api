@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "routes": [
+    { "method": "GET", "path": "/api/panel/login-config", "aliases": [], "group": "panel", "owner_default": "rust", "owner_all": "rust", "status": "ported", "owner_target": "rust" },
+    { "method": "POST", "path": "/api/panel/login/challenge", "aliases": [], "group": "panel", "owner_default": "rust", "owner_all": "rust", "status": "ported", "owner_target": "rust" },
+    { "method": "POST", "path": "/api/panel/diagnostics/json-keepalive", "aliases": [], "group": "panel", "owner_default": "rust", "owner_all": "rust", "status": "ported", "owner_target": "rust" },
+    { "method": "GET", "path": "/api/panel/subscription-plans/resources", "aliases": [], "group": "panel", "owner_default": "rust", "owner_all": "rust", "status": "ported", "owner_target": "rust" },
+    { "method": "GET", "path": "/api/panel/subscription-plans", "aliases": [], "group": "panel", "owner_default": "rust", "owner_all": "rust", "status": "ported", "owner_target": "rust" },
+    { "method": "POST", "path": "/api/panel/subscription-plans", "aliases": [], "group": "panel", "owner_default": "rust", "owner_all": "rust", "status": "ported", "owner_target": "rust" },
+    { "method": "PATCH", "path": "/api/panel/subscription-plans/:id", "aliases": [], "group": "panel", "owner_default": "rust", "owner_all": "rust", "status": "ported", "owner_target": "rust" },
+    { "method": "DELETE", "path": "/api/panel/subscription-plans/:id", "aliases": [], "group": "panel", "owner_default": "rust", "owner_all": "rust", "status": "ported", "owner_target": "rust" },
+    { "method": "GET", "path": "/api/panel/subscriptions/admin-overview", "aliases": [], "group": "panel", "owner_default": "rust", "owner_all": "rust", "status": "ported", "owner_target": "rust" },
+    { "method": "GET", "path": "/api/panel/subscriptions/events", "aliases": [], "group": "panel", "owner_default": "rust", "owner_all": "rust", "status": "ported", "owner_target": "rust" },
+    { "method": "POST", "path": "/api/panel/subscriptions/batch", "aliases": [], "group": "panel", "owner_default": "rust", "owner_all": "rust", "status": "ported", "owner_target": "rust" },
+    { "method": "POST", "path": "/api/panel/subscriptions/provision", "aliases": [], "group": "panel", "owner_default": "rust", "owner_all": "rust", "status": "ported", "owner_target": "rust" },
+    { "method": "GET", "path": "/api/panel/subscriptions", "aliases": [], "group": "panel", "owner_default": "rust", "owner_all": "rust", "status": "ported", "owner_target": "rust" },
+    { "method": "POST", "path": "/api/panel/subscriptions", "aliases": [], "group": "panel", "owner_default": "rust", "owner_all": "rust", "status": "ported", "owner_target": "rust" },
+    { "method": "PATCH", "path": "/api/panel/subscriptions/:id", "aliases": [], "group": "panel", "owner_default": "rust", "owner_all": "rust", "status": "ported", "owner_target": "rust" },
+    { "method": "GET", "path": "/api/panel/usage-records", "aliases": [], "group": "panel", "owner_default": "rust", "owner_all": "rust", "status": "ported", "owner_target": "rust" }
+  ]
+}
