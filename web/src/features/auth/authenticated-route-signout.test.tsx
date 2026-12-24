@@ -139,7 +139,10 @@ describe('P2: _authenticated route 401 effect aligns with dev semantics and avoi
     })
     expect(fetchMock).not.toHaveBeenCalled()
     expect(routeTestState.resetPanelQuerySessionMock).toHaveBeenCalledTimes(1)
-    expect(routeTestState.navigateMock).toHaveBeenCalledWith({ to: '/login' })
+    expect(routeTestState.navigateMock).toHaveBeenCalledWith({
+      to: '/login',
+      search: { redirect: undefined },
+    })
   })
 
   it('sends /api/panel/logout at most once when signOut runs before meQuery 401 effect', async () => {
@@ -166,6 +169,9 @@ describe('P2: _authenticated route 401 effect aligns with dev semantics and avoi
       me: null,
     })
     expect(routeTestState.resetPanelQuerySessionMock).toHaveBeenCalledTimes(1)
-    expect(routeTestState.navigateMock).toHaveBeenCalledWith({ to: '/login' })
+    expect(routeTestState.navigateMock).toHaveBeenCalledWith({
+      to: '/login',
+      search: { redirect: undefined },
+    })
   })
 })
