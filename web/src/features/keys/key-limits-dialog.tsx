@@ -62,7 +62,11 @@ import {
   scopeIsEmpty,
   scopeSentence,
 } from './key-scope'
-import { keyGroupsQueryOptions, keyScopePreviewQueryOptions } from './queries'
+import {
+  keyGroupsQueryOptions,
+  keyScopePreviewQueryOptions,
+  mySubscriptionPlansQueryOptions,
+} from './queries'
 
 const ImageKeyFields = lazy(() => import('./image-key-fields'))
 
@@ -182,6 +186,25 @@ export function KeyLimitsDialog({
     ...keyGroupsQueryOptions(),
     enabled: open && isAdmin && !image && more,
   })
+  const myPlans = useQuery({
+    ...mySubscriptionPlansQueryOptions(),
+    enabled: open && !isAdmin && !image,
+  })
+  useEffect(() => {
+    if (
+      !open ||
+      isAdmin ||
+      image ||
+      initial ||
+      draft.group_id !== undefined ||
+      !myPlans.data?.length
+    ) {
+      return
+    }
+    setDraft((d) =>
+      d.group_id === undefined ? { ...d, group_id: myPlans.data![0].id } : d
+    )
+  }, [open, isAdmin, image, initial, draft.group_id, myPlans.data])
   const preview = useQuery({
     ...keyScopePreviewQueryOptions(
       settled ?? convertedScope(initial ?? { id: '' }),
@@ -435,6 +458,40 @@ export function KeyLimitsDialog({
               />
               {errorText('name')}
             </div>
+
+            {!isAdmin && !image ? (
+              <Pick
+                id={`${uid}-subscription-plan`}
+                label='订阅方案'
+                value={String(draft.group_id ?? initial?.group_id ?? '')}
+                disabled={myPlans.isPending || !(myPlans.data?.length)}
+                hint={
+                  myPlans.isError
+                    ? '订阅方案加载失败，请稍后重试。'
+                    : !myPlans.isPending && !myPlans.data?.length
+                      ? '当前账号暂无已分配的订阅。'
+                      : undefined
+                }
+                onChange={(v) => patch({ group_id: Number(v) })}
+                options={[
+                  ...((draft.group_id ?? initial?.group_id) &&
+                  !(myPlans.data ?? []).some(
+                    (p) => p.id === (draft.group_id ?? initial?.group_id)
+                  )
+                    ? [
+                        [
+                          String(draft.group_id ?? initial?.group_id),
+                          `订阅 ${draft.group_id ?? initial?.group_id}`,
+                        ] as [string, string],
+                      ]
+                    : []),
+                  ...(myPlans.data ?? []).map((p): [string, string] => [
+                    String(p.id),
+                    p.name,
+                  ]),
+                ]}
+              />
+            ) : null}
 
             {image ? (
               <div

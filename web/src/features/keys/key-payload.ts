@@ -176,11 +176,13 @@ export function keyPayload(
   )
     body.allowed_models = models
 
-  if (isAdmin) {
-    if (draft.group_id !== undefined && draft.group_id !== initial?.group_id)
-      body.group_id = draft.group_id
-    if (draft.device_id_trust !== (before?.device_id_trust ?? 'trusted'))
-      body.device_id_trust = draft.device_id_trust
+  if (draft.group_id !== undefined && draft.group_id !== initial?.group_id)
+    body.group_id = draft.group_id
+  if (
+    isAdmin &&
+    draft.device_id_trust !== (before?.device_id_trust ?? 'trusted')
+  ) {
+    body.device_id_trust = draft.device_id_trust
   }
   return body
 }

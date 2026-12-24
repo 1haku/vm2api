@@ -223,6 +223,9 @@ export function normalizeMeViews(
     return viewIdsOf(ext.normalizeViews(role as string, ids)) ?? []
   }
   if (typeof role !== 'string' || !CORE_ROLES.includes(role)) return []
+  if (role === 'user') {
+    return ['subscriptions', 'usage-records', 'keys', 'statistics']
+  }
   if (ids == null) return undefined
   if (ids.includes('vm') && !ids.includes('lifecycles')) ids.push('lifecycles')
   return ids

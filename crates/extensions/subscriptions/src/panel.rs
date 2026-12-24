@@ -514,26 +514,34 @@ impl PanelExtension for SubscriptionsExtension {
 
     async fn rewrite_json(
         &self,
-        _auth: &AuthContext,
+        auth: &AuthContext,
         path: &str,
         value: &mut Value,
     ) -> Result<(), Response> {
         if path == "/api/panel/me" {
-            let push_views = |arr: &mut Vec<Value>| {
-                for v in SUB_VIEWS {
-                    if !arr.iter().any(|x| x.as_str() == Some(*v)) {
-                        arr.push(Value::String((*v).to_string()));
+            let role = auth.identity().role;
+            let set_views = |arr: &mut Vec<Value>| {
+                if role == PanelRole::User {
+                    *arr = ["subscriptions", "usage-records", "keys", "statistics"]
+                        .into_iter()
+                        .map(|s| Value::String(s.to_string()))
+                        .collect();
+                } else {
+                    for v in SUB_VIEWS {
+                        if !arr.iter().any(|x| x.as_str() == Some(*v)) {
+                            arr.push(Value::String((*v).to_string()));
+                        }
                     }
                 }
             };
             if let Some(arr) = value.get_mut("views").and_then(Value::as_array_mut) {
-                push_views(arr);
+                set_views(arr);
             }
             if let Some(arr) = value
                 .pointer_mut("/data/views")
                 .and_then(Value::as_array_mut)
             {
-                push_views(arr);
+                set_views(arr);
             }
         }
         Ok(())

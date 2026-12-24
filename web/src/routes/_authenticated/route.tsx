@@ -6,11 +6,13 @@ import {
   useNavigate,
   useRouterState,
 } from '@tanstack/react-router'
+import { canOpenPath } from '@/config/nav'
 import { useAuthStore } from '@/stores/auth-store'
 import { ApiError } from '@/lib/api'
 import { resetPanelQuerySession } from '@/lib/query-session'
 import { hasSession } from '@/lib/session'
 import { AuthenticatedLayout } from '@/components/layout/authenticated-layout'
+import { homePathFor } from '@/components/layout/data/sidebar-data'
 import {
   CardGridSkeleton,
   PageHeaderSkeleton,
@@ -42,9 +44,10 @@ function AuthenticatedPending() {
 export const Route = createFileRoute('/_authenticated')({
   beforeLoad: async ({ context, location, preload }) => {
     if (!hasSession()) {
-      // Bare console entry is the public welcome; deep links go to the sign-in page.
-      if (location.pathname === '/') throw redirect({ to: '/welcome' })
-      throw redirect({ to: '/login', search: { redirect: location.href } })
+      throw redirect({
+        to: '/login',
+        search: { redirect: location.href },
+      })
     }
     // 静态图表分包不含敏感数据，可在 ACL 校验（me）期间并行预热，不绕过任何接口权限检查。
     if (location.pathname === '/statistics') {
@@ -68,9 +71,8 @@ export const Route = createFileRoute('/_authenticated')({
 function Authenticated() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
-  const onKernelPage = useRouterState({
-    select: (state) => state.location.pathname === '/wrap',
-  })
+  const pathname = useRouterState({ select: (state) => state.location.pathname })
+  const onKernelPage = pathname === '/wrap'
   const onOverviewPage = useRouterState({
     select: (state) =>
       state.matches.some(
@@ -81,19 +83,30 @@ function Authenticated() {
   const isAdmin = meQuery.data?.role === 'admin'
   const setMe = useAuthStore((s) => s.setMe)
   const signOut = useAuthStore((s) => s.signOut)
+  const userOutsideHome =
+    !!meQuery.data && !canOpenPath(meQuery.data.views, pathname)
   useEffect(() => {
     if (meQuery.data) setMe(meQuery.data)
   }, [meQuery.data, setMe])
   useEffect(() => {
+    if (userOutsideHome) {
+      void navigate({ to: homePathFor(meQuery.data?.views), replace: true })
+    }
+  }, [userOutsideHome, navigate, meQuery.data?.views])
+  useEffect(() => {
     if (meQuery.error instanceof ApiError && meQuery.error.status === 401) {
       signOut()
       void resetPanelQuerySession(queryClient)
-      navigate({ to: '/login' })
+      void navigate({
+        to: '/login',
+        search: { redirect: undefined },
+      })
     }
   }, [meQuery.error, signOut, queryClient, navigate])
   if (meQuery.error instanceof ApiError && meQuery.error.status === 401) {
     return null
   }
+  if (meQuery.isPending || userOutsideHome) return null
   return (
     <PanelCapabilitiesProvider>
       <AuthenticatedLayout

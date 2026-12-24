@@ -43,6 +43,29 @@ export function keyStatsQueryOptions(id: string) {
   })
 }
 
+export type MySubscriptionPlan = {
+  id: number
+  name: string
+  platform?: string
+  description?: string
+}
+
+/** 普通用户创建/编辑密钥时可选的已分配活跃订阅。 */
+export function mySubscriptionPlansQueryOptions() {
+  return queryOptions({
+    queryKey: ['panel', 'my-subscription-plans'] as const,
+    queryFn: async ({ signal }) => {
+      const data = await api<{ items?: MySubscriptionPlan[] }>(
+        '/api/panel/subscription-plans',
+        { signal }
+      )
+      return Array.isArray(data?.items) ? data.items : []
+    },
+    retry: false,
+    meta: { silent: true },
+  })
+}
+
 const GROUPS_URL =
   '/api/panel/models?purpose=image_only&permission_tier=platform&group_id=1&pool_binding_mode=all_resources&pool_ids='
 

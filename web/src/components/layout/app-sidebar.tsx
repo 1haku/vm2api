@@ -16,7 +16,16 @@ export function AppSidebar() {
   const { collapsible, variant } = useLayout()
   const me = useAuthStore((s) => s.me)
   const userName = useAuthStore((s) => s.user) || me?.user || 'admin'
-  const groups = visibleNavGroups(me)
+  const groups = visibleNavGroups(me).map((group) => ({
+    ...group,
+    items: group.items.map((item) =>
+      me?.role === 'user' && item.url === '/subscriptions'
+        ? { ...item, title: '我的订阅' }
+        : me?.role === 'user' && item.url === '/keys'
+          ? { ...item, title: '我的密钥' }
+          : item
+    ),
+  }))
   return (
     <Sidebar collapsible={collapsible} variant={variant}>
       <SidebarHeader>
@@ -31,7 +40,14 @@ export function AppSidebar() {
         <NavUser
           user={{
             name: userName,
-            email: me?.role || sidebarData.user.email,
+            email:
+              me?.role === 'admin'
+                ? '管理员'
+                : me?.role === 'user'
+                  ? '普通用户'
+                  : me?.role === 'super'
+                    ? '运维用户'
+                    : sidebarData.user.email,
             avatar: '',
           }}
           views={me ? me.views : []}
