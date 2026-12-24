@@ -27,8 +27,8 @@ export function SignOutDialog({ open, onOpenChange }: SignOutDialogProps) {
         signOut()
         void resetPanelQuerySession(queryClient)
         navigate({
-          to: '/welcome',
-          search: {},
+          to: '/login',
+          search: { redirect: undefined },
           replace: true,
         })
       }}

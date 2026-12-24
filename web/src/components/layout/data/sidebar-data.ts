@@ -127,7 +127,7 @@ export function homePathFor(views?: readonly string[] | null): string {
   )
   if (preferred) return preferred
   const first = navGroupsFor(views)[0]?.items[0]?.url
-  return first ? String(first) : '/welcome'
+  return first ? String(first) : '/login'
 }
 
 export const sidebarData: SidebarData = {

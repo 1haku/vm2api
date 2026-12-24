@@ -373,7 +373,7 @@ describe('panel route guard fails closed', () => {
   })
 
   it.each([undefined, '', 'guest'])(
-    'sends role %j to the welcome page with an empty view list',
+    'sends role %j to login with an empty view list',
     async (role) => {
       const me = {
         user: 'x',
@@ -381,7 +381,7 @@ describe('panel route guard fails closed', () => {
         views: ['overview', 'users', 'settings'],
       } as unknown as MeResponse
       const options = await redirectOf(guard(client(me), '/users'))
-      expect(options).toMatchObject({ to: '/welcome', replace: true })
+      expect(options).toMatchObject({ to: '/login', replace: true })
       expect(toastError).toHaveBeenCalledTimes(1)
     }
   )
