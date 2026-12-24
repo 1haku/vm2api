@@ -126,11 +126,42 @@ resolve_host_data_dir() {
   echo "${INSTALL_DIR}/data"
 }
 
+# The SQLite file on the host: the one .env's KIN_DB_PATH names, else data/kin.db. KIN_DB_PATH reaches
+# the container through env_file and is a path inside it (old releases ran in /opt/vm2api). KIN_DATA_DIR
+# in .env does not reach the container, because every release's compose file sets it.
+resolve_host_sqlite_file() {
+  local data_dir path
+  data_dir="$(resolve_host_data_dir "${1:-}")"
+  path="$(env_get KIN_DB_PATH)"
+  case "$path" in
+    "") ;;
+    /opt/vm2api/*) path="${data_dir%/data}/${path#/opt/vm2api/}" ;;
+    /*) ;;
+    *) path="${data_dir%/data}/${path#./}" ;;
+  esac
+  if [ -n "$path" ] && [ -f "$path" ]; then
+    echo "$path"
+  else
+    echo "${data_dir}/kin.db"
+  fi
+}
+
+# For messages: the file found on the host and the KIN_DB_PATH that names it.
+sqlite_db_label() {
+  local db custom
+  db="$(resolve_host_sqlite_file "${1:-}")"
+  custom="$(env_get KIN_DB_PATH)"
+  [ -f "$db" ] || db=""
+  echo "${db}${custom:+${db:+，}KIN_DB_PATH=${custom}}"
+}
+
 has_unmigrated_sqlite() {
-  local mode="${1:-}" data_dir driver
-  data_dir="$(resolve_host_data_dir "$mode")"
-  [ -f "${data_dir}/kin.db" ] || return 1
+  local mode="${1:-}" driver
   driver="$(env_get VM2API_DB_DRIVER)"
+  if [ ! -f "$(resolve_host_sqlite_file "$mode")" ]; then
+    # Still configured for SQLite, at a KIN_DB_PATH the host cannot see.
+    { [ "$driver" = sqlite ] || [ "$driver" = sqlite3 ]; } && [ -n "$(env_get KIN_DB_PATH)" ] || return 1
+  fi
   if [ "$driver" = "postgres" ]; then
     return 1
   fi
@@ -663,11 +694,8 @@ guide_auth_error() {
 panel_base_url() {
   local port="${1:-$DEFAULT_PORT}" container host
   container="$(control_container)"
-  if [ "$container" = "$SERVICE_NAME" ]; then
-    container="${VM2API_CONTAINER_NAME:-$(env_get VM2API_CONTAINER_NAME)}"
-  fi
   host="$(docker inspect --format '{{if .State.Running}}{{range .Config.Env}}{{if eq (index (split . "=") 0) "HOST"}}{{.}}{{end}}{{end}}{{end}}' \
-    "${container:-$SERVICE_NAME}" 2>/dev/null || true)"
+    "$container" 2>/dev/null || true)"
   host="${host#HOST=}"
   host="${host#"${host%%[![:space:]]*}"}"
   host="${host%"${host##*[![:space:]]}"}"
@@ -766,7 +794,7 @@ ensure_env() {
   env_set_if_empty VM2API_REDIS_STATE_PORT "6380" || true
 
   host_data_dir="$(resolve_host_data_dir "$mode")"
-  sqlite_db="${host_data_dir}/kin.db"
+  sqlite_db="$(resolve_host_sqlite_file "$mode")"
 
   # Apply explicit PostgreSQL / Redis CLI overrides when provided.
   # When upgrading an existing unmigrated SQLite install with --auto-migrate/--migrate-pg, defer writing
@@ -855,7 +883,7 @@ wait_health() {
     fi
     sleep 2
   done
-  warn "探活超时。看日志: docker logs ${SERVICE_NAME}"
+  warn "探活超时。看日志: docker logs $(control_container)"
   return 1
 }
 
@@ -877,7 +905,7 @@ wait_panel_ready() {
     [ "$i" = 1 ] && info "等待面板就绪 ${url}"
     sleep 2
   done
-  warn "面板就绪超时（最后状态 ${code:-000}）。看日志: docker logs ${SERVICE_NAME}"
+  warn "面板就绪超时（最后状态 ${code:-000}）。看日志: docker logs $(control_container)"
   return 1
 }
 
@@ -988,10 +1016,95 @@ fetch_file() {
   exit 1
 }
 
+# Everything fetch_release_files and the image upgrade path write before the first container
+# changes. An abort puts them back, so VERSION and `check` keep describing what is running.
+IMAGE_UPGRADE_FILES="VERSION CHANGELOG.md .env .env.example
+  docker-compose.yml docker-compose.yml.bak docker-compose.local.yml docker-compose.local.yml.upstream
+  deploy/install.sh deploy/install-pg.sh deploy/replace-db-to-pg.sh deploy/payload.json deploy/prepare-arm64.py
+  config/claude-code-spec.json
+  scripts/migrate-sqlite-to-pg.mjs legacy/scripts/migrate-sqlite-to-pg.mjs
+  deploy/bluegreen/bg-deploy.sh deploy/bluegreen/bg-deploy.sh.bak
+  deploy/bluegreen/compose.bluegreen.yml deploy/bluegreen/compose.bluegreen.yml.bak
+  deploy/bluegreen/migration-guard.mjs deploy/bluegreen/migration-guard.mjs.bak
+  deploy/bluegreen/haproxy.cfg.example"
+
+image_upgrade_begin() {
+  local f
+  IMAGE_UPGRADE_SNAPSHOT="$(mktemp -d)" || return 1
+  chmod 700 "$IMAGE_UPGRADE_SNAPSHOT"
+  for f in $IMAGE_UPGRADE_FILES; do
+    [ -f "$INSTALL_DIR/$f" ] || continue
+    mkdir -p "$IMAGE_UPGRADE_SNAPSHOT/$(dirname "$f")" &&
+      cp -pL "$INSTALL_DIR/$f" "$IMAGE_UPGRADE_SNAPSHOT/$f" || { err "无法备份 $f"; return 1; }
+  done
+  trap image_upgrade_finish EXIT
+}
+
+image_upgrade_finish() {
+  local status=$? f saved restored=1
+  trap - EXIT
+  if [ "$status" != 0 ]; then
+    for f in $IMAGE_UPGRADE_FILES; do
+      [ "$f" != .env ] || [ "${IMAGE_UPGRADE_MIGRATING:-0}" != 1 ] || continue
+      saved="$IMAGE_UPGRADE_SNAPSHOT/$f"
+      if [ ! -f "$saved" ]; then
+        rm -f "$INSTALL_DIR/$f" || restored=0
+      elif ! cmp -s "$saved" "$INSTALL_DIR/$f"; then
+        if [ -L "$INSTALL_DIR/$f" ]; then
+          cp -p "$saved" "$INSTALL_DIR/$f" || restored=0
+        else
+          # Rename into place: this script may be the file being restored.
+          cp -p "$saved" "$INSTALL_DIR/$f.restore" && mv -f "$INSTALL_DIR/$f.restore" "$INSTALL_DIR/$f" || restored=0
+        fi
+      fi
+    done
+    if [ "$restored" = 1 ]; then
+      warn "升级已中止，部署文件已还原，当前版本仍是 $(local_version)"
+    else
+      err "升级已中止，部分部署文件未能还原；备份保留在 ${IMAGE_UPGRADE_SNAPSHOT}"
+      return "$status"
+    fi
+  fi
+  rm -rf "$IMAGE_UPGRADE_SNAPSHOT"
+  IMAGE_UPGRADE_SNAPSHOT=""
+  return "$status"
+}
+
+# Call once containers may have changed: from here on the target release stays in place.
+image_upgrade_commit() {
+  [ -n "${IMAGE_UPGRADE_SNAPSHOT:-}" ] || return 0
+  trap - EXIT
+  rm -rf "$IMAGE_UPGRADE_SNAPSHOT"
+  IMAGE_UPGRADE_SNAPSHOT=""
+}
+
+# Blue/green scripts belong to the release: the overlay has to match the image bg-deploy.sh
+# starts. Operator settings live in bluegreen/ and /etc/haproxy and are never written here.
+fetch_bluegreen_kit() {
+  local tag="$1" dir="${INSTALL_DIR}/deploy/bluegreen" name file
+  [ -d "$dir" ] || [ -f "${INSTALL_DIR}/bluegreen/active" ] || return 0
+  # Older releases ship only part of the kit or none of it; leave what is there.
+  semver_ge "$tag" v1.4.203 || return 0
+  mkdir -p "$dir"
+  for name in bg-deploy.sh compose.bluegreen.yml migration-guard.mjs; do
+    file="${dir}/${name}"
+    fetch_file "$tag" "deploy/bluegreen/${name}" "${file}.upstream"
+    if [ -f "$file" ] && ! cmp -s "$file" "${file}.upstream"; then
+      cp -p "$file" "${file}.bak"
+      warn "deploy/bluegreen/${name} 已换成 ${tag} 的版本（原文件备份为 ${name}.bak）"
+    fi
+    mv -f "${file}.upstream" "$file"
+    [ "$name" != bg-deploy.sh ] || chmod +x "$file"
+  done
+  # A template the operator may have edited in place: only supply it when missing.
+  [ -f "${dir}/haproxy.cfg.example" ] ||
+    fetch_file "$tag" deploy/bluegreen/haproxy.cfg.example "${dir}/haproxy.cfg.example"
+}
+
 # 镜像安装：只落部署文件，不 clone 仓库，不在本机构建。
 fetch_release_files() {
   local tag="$1"
-  mkdir -p "${INSTALL_DIR}/deploy" "${INSTALL_DIR}/scripts" "${INSTALL_DIR}/legacy/scripts" "${INSTALL_DIR}/config"
+  mkdir -p "${INSTALL_DIR}/deploy" "${INSTALL_DIR}/scripts" "${INSTALL_DIR}/config"
   info "下载部署文件 ${tag} → ${INSTALL_DIR}"
   if [ -f "${INSTALL_DIR}/docker-compose.yml" ]; then
     fetch_file "$tag" docker-compose.yml "${INSTALL_DIR}/docker-compose.yml.upstream"
@@ -1017,13 +1130,17 @@ fetch_release_files() {
   fetch_file "$tag" deploy/install.sh "${INSTALL_DIR}/deploy/install.sh" 1
   fetch_file "$tag" deploy/install-pg.sh "${INSTALL_DIR}/deploy/install-pg.sh" 1
   fetch_file "$tag" deploy/replace-db-to-pg.sh "${INSTALL_DIR}/deploy/replace-db-to-pg.sh" 1
-  fetch_file "$tag" legacy/scripts/migrate-sqlite-to-pg.mjs "${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs" 1
-  if [ ! -f "${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs" ]; then
-    fetch_file "$tag" scripts/migrate-sqlite-to-pg.mjs "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" 1
+  # Delete with LAST_NODE_RELEASE and replace-db-to-pg.sh once SQLITE_MIGRATE_TAG is unsupported.
+  # Only releases with Node ship the SQLite migrator.
+  if semver_ge "$LAST_NODE_RELEASE" "$tag"; then
+    mkdir -p "${INSTALL_DIR}/legacy/scripts"
+    fetch_file "$tag" legacy/scripts/migrate-sqlite-to-pg.mjs "${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs" 1
+    if [ ! -f "${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs" ]; then
+      fetch_file "$tag" scripts/migrate-sqlite-to-pg.mjs "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" 1
+    fi
   fi
   fetch_file "$tag" deploy/payload.json "${INSTALL_DIR}/deploy/payload.json" 1
   fetch_file "$tag" config/claude-code-spec.json "${INSTALL_DIR}/config/claude-code-spec.json" 1
-  fetch_file "$tag" scripts/fetch-payload.mjs "${INSTALL_DIR}/scripts/fetch-payload.mjs" 1
   chmod +x "${INSTALL_DIR}/deploy/install.sh" "${INSTALL_DIR}/deploy/install-pg.sh" "${INSTALL_DIR}/deploy/replace-db-to-pg.sh" 2>/dev/null || true
   if [ "$HOST_ARCH" = arm64 ]; then
     fetch_file "$tag" deploy/prepare-arm64.py "${INSTALL_DIR}/deploy/prepare-arm64.py" 1
@@ -1032,6 +1149,7 @@ fetch_release_files() {
       exit 1
     fi
   fi
+  fetch_bluegreen_kit "$tag"
   mkdir -p "${INSTALL_DIR}/vms" "${INSTALL_DIR}/data" "${INSTALL_DIR}/bin" \
     "${INSTALL_DIR}/share" "${INSTALL_DIR}/store" "${INSTALL_DIR}/config"
 }
@@ -1330,6 +1448,7 @@ gemini_target_needs_node_grant() {
   grep -Fq 'fetch-artifact-grant.mjs' "$1/scripts/fetch-default-gemini.py"
 }
 
+# Delete together with the other legacy/ fallbacks (see the note above ops_argv).
 GEMINI_NODE_PAYLOAD_FILES=(
   legacy/scripts/install-gemini-payload.mjs
   legacy/node/src/lib/gemini/payload.mjs
@@ -1904,6 +2023,11 @@ PY
     render_gemini_unit_apparmor "${staging}/vm2api-gemini.service" || return 1
   fi
 
+  local -a agy_status_args=()
+  if grep -Fq -- '--payload-manifest' "${staging}/scripts/gemini_agy_patch.py"; then
+    agy_status_args=(--payload-manifest "${current}/manifest.json")
+  fi
+
   sync_gemini_agy_for_payload() {
     local target_dir="$1" stop_service="${2:-0}"
     local manifest_file="${target_dir}/manifest.json" agy_file="${target_dir}/agy"
@@ -1913,7 +2037,7 @@ PY
     if grep -Fq -- '--payload-manifest' "$fetcher_script"; then
       local check_rc=0
       python3 -I "$fetcher_script" --agy-only --check-only \
-        --payload-manifest "$manifest_file" --dest "$agy_file" >/dev/null 2>&1 || check_rc=$?
+        --payload-manifest "$manifest_file" --dest "$agy_file" >/dev/null || check_rc=$?
       if [ "$check_rc" -eq 0 ]; then
         return 0
       fi
@@ -2022,7 +2146,7 @@ PY
       ok "已按当前载荷清单自动对齐 Antigravity CLI (agy)"
     elif [ -f "${current}/agy" ] && [ ! -L "${current}/agy" ]; then
       local agy_patch_rc=0
-      python3 -I "${staging}/scripts/gemini_agy_patch.py" status --require-verified --path "${current}/agy" >/dev/null 2>&1 || agy_patch_rc=$?
+      python3 -I "${staging}/scripts/gemini_agy_patch.py" status --require-verified --path "${current}/agy" "${agy_status_args[@]}" >/dev/null 2>&1 || agy_patch_rc=$?
       if [ "$agy_patch_rc" -eq 1 ]; then
         local staged_agy
         staged_agy="$(mktemp "${current}/.agy-patch.XXXXXX")" || return 1
@@ -2118,7 +2242,7 @@ else:
     fi
     if [ -f "${current}/agy" ] && [ ! -L "${current}/agy" ]; then
       local agy_ok=1
-      if ! python3 -I "${host_dir}/scripts/gemini_agy_patch.py" status --require-verified --path "${current}/agy" >/dev/null 2>&1; then
+      if ! python3 -I "${host_dir}/scripts/gemini_agy_patch.py" status --require-verified --path "${current}/agy" "${agy_status_args[@]}" >/dev/null 2>&1; then
         agy_ok=0
       elif [ -f "${current}/manifest.json" ] && [ ! -L "${current}/manifest.json" ] &&
         [ -f "${host_dir}/scripts/fetch-default-gemini.py" ] &&
@@ -2825,6 +2949,7 @@ start_stack() {
       restore_image_tag
       exit 1
     fi
+    image_upgrade_commit
     if [ "$local_pg" = 1 ] && [ "$local_redis" = 1 ] && [ "$local_redis_state" = 1 ]; then
       if KIN_AUTO_SYNC_WRAP="$auto_sync_wrap" compose up -d; then
         wait_health || true
@@ -2849,7 +2974,7 @@ start_stack() {
         return
       fi
     fi
-    err "docker compose 失败。日志: docker logs ${SERVICE_NAME}"
+    err "docker compose 失败。日志: docker logs $(control_container)"
     exit 1
   fi
   info "先构建源码镜像，成功后重建控制面"
@@ -2891,6 +3016,9 @@ node_preflight() {
   [ "$rc" = 0 ] || warn "无法在目标镜像里检查旧 Node 设置（退出码 ${rc}），继续升级"
 }
 
+# Old-release compatibility: every legacy/ path left in this script is only used when the target
+# tag or the installed image still has Node (v2.0.253 and older). Delete those branches once
+# upgrades from and `--version` installs of those releases are no longer supported.
 # The ops subcommands of kin-gateway replace the .mjs helpers. An older binary boots a whole
 # gateway on an unknown word, so look for a marker in it instead of trying one. Images without
 # the marker predate the removal of Node and legacy/, so their helpers are still there.
@@ -2917,31 +3045,36 @@ ops_argv() {
   return 1
 }
 
-# The control plane to exec into: the active colour of a blue/green install, else the service.
+# The control plane to exec into: the active colour of a blue/green install, else the container
+# Compose was told to name (VM2API_CONTAINER_NAME), else the service name. `compose` commands
+# take the service name and must keep using SERVICE_NAME.
 control_container() {
   local state="${BG_STATE_DIR:-${INSTALL_DIR}/bluegreen}" name
   if [ -f "${state}/active" ]; then
     name="$(cat "${state}/container" 2>/dev/null || true)"
     printf '%s\n' "${name:-${SERVICE_NAME}-$(cat "${state}/active")}"
   else
-    printf '%s\n' "$SERVICE_NAME"
+    name="${VM2API_CONTAINER_NAME:-$(env_get VM2API_CONTAINER_NAME)}"
+    printf '%s\n' "${name:-$SERVICE_NAME}"
   fi
 }
 
 refresh_slot_services() {
   # The control-plane image carries the fresh slot payload. The running server
   # (the only process holding cluster links) syncs kernel/cli-node into local
-  # slots, moves node slots onto a rebuilt slot image, then restarts
-  # kin-worker/kin-egress everywhere.
-  # A stale kin-egress can keep the old binary and its listen port after this
-  # refresh. Leaving that as a warning reports the upgrade done while the old
-  # exit is still serving traffic.
+  # slots, moves node slots onto a rebuilt slot image, then rebuilds this host's
+  # exit helpers that run an older program (Go, or an earlier Rust build), one at a
+  # time (each drops its connections once). A helper already current is not touched.
+  # A failed switch fails the refresh: reporting the upgrade done would hide an
+  # exit that no longer forwards.
   local -a OPS
-  if ! ops_argv "$SERVICE_NAME" fleet-services; then
+  local container
+  container="$(control_container)"
+  if ! ops_argv "$container" fleet-services; then
     err "控制面缺少槽刷新脚本，不能确认槽内二进制已换到当前版本"
     exit 1
-  elif ! docker exec "$SERVICE_NAME" "${OPS[@]}"; then
-    err "槽内二进制刷新失败，见上方逐槽报告；失败的槽可能仍在跑旧的 cli-node / kin-egress"
+  elif ! docker exec "$container" "${OPS[@]}"; then
+    err "槽内二进制刷新失败，见上方逐槽报告；失败的槽可能仍在跑旧的 cli-node，出口代理见报告中的 egress_refresh"
     exit 1
   fi
 }
@@ -2974,51 +3107,53 @@ refresh_kvm_runner_images() {
   done
 }
 
+# crag-os-sync without a running control plane: a throwaway container of the same service.
+# stdin is closed because `compose run` would read it, and under `curl | bash` that is this script.
+compose_run_crag_os() {
+  local -a opts=(run --rm --no-deps -T)
+  [ -z "${VM2API_PAYLOAD_BASE_URL:-}" ] || opts+=(-e "VM2API_PAYLOAD_BASE_URL=${VM2API_PAYLOAD_BASE_URL}")
+  (cd "${INSTALL_DIR}" && compose "${opts[@]}" --entrypoint "$1" "$SERVICE_NAME" "${@:2}" </dev/null)
+}
+
+# Deliberately not control_container: during a blue/green upgrade the running colour is still the
+# old release. When no `vm2api` container runs, the compose run below uses the target image.
 sync_crag_debian13_os() {
   [ -n "$HOST_ARCH" ] || resolve_host_arch
   if [ "$HOST_ARCH" != amd64 ]; then
     warn "crag-debian13 OS 资产当前仅支持 amd64，已跳过 ${HOST_ARCH}"
     return 0
   fi
-  local -a docker_exec=(docker exec)
+  local -a runner=(docker exec)
   if [ -n "${VM2API_PAYLOAD_BASE_URL:-}" ]; then
-    docker_exec+=(-e "VM2API_PAYLOAD_BASE_URL=${VM2API_PAYLOAD_BASE_URL}")
+    runner+=(-e "VM2API_PAYLOAD_BASE_URL=${VM2API_PAYLOAD_BASE_URL}")
   fi
-  docker_exec+=("$SERVICE_NAME")
+  runner+=("$SERVICE_NAME")
+  local -a cli=("$GATEWAY_CLI" crag-os-sync --dest=/opt/vm2api --manifest=/opt/vm2api/deploy/payload.json --if-pinned)
   local -a sync=()
   if command -v docker >/dev/null 2>&1 &&
     [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
     if gateway_has_ops_cli "$SERVICE_NAME"; then
-      sync=("$GATEWAY_CLI" crag-os-sync --dest=/opt/vm2api --manifest=/opt/vm2api/deploy/payload.json --if-pinned)
+      sync=("${cli[@]}")
     elif docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
       sync=(node /opt/vm2api/scripts/fetch-payload.mjs
         --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --crag-debian13 --if-pinned)
     fi
   fi
-  if [ "${#sync[@]}" -gt 0 ]; then
-    if "${docker_exec[@]}" "${sync[@]}" --check >/dev/null 2>&1; then
-      ok "crag-debian13 OS 资产已就绪"
-      return 0
-    fi
-    info "下载并校验 crag-debian13 KVM OS 资产（share/os/crag-debian13）"
-    "${docker_exec[@]}" "${sync[@]}"
-    return $?
+  if [ "${#sync[@]}" -eq 0 ] && [ -f "${INSTALL_DIR}/docker-compose.yml" ] &&
+    (cd "${INSTALL_DIR}" && compose run --rm --no-deps -T --entrypoint sh "$SERVICE_NAME" -c "$GATEWAY_CLI_PROBE" </dev/null) >/dev/null 2>&1; then
+    runner=(compose_run_crag_os)
+    sync=("${cli[@]}")
   fi
-  if [ -f "${INSTALL_DIR}/scripts/fetch-payload.mjs" ] &&
-    [ -f "${INSTALL_DIR}/deploy/payload.json" ] &&
-    gemini_node_supported; then
-    if node "${INSTALL_DIR}/scripts/fetch-payload.mjs" \
-      --dest "${INSTALL_DIR}" --manifest "${INSTALL_DIR}/deploy/payload.json" --check --crag-debian13 --if-pinned >/dev/null 2>&1; then
-      ok "crag-debian13 OS 资产已就绪"
-      return 0
-    fi
-    info "下载并校验 crag-debian13 KVM OS 资产（share/os/crag-debian13）"
-    node "${INSTALL_DIR}/scripts/fetch-payload.mjs" \
-      --dest "${INSTALL_DIR}" --manifest "${INSTALL_DIR}/deploy/payload.json" --crag-debian13 --if-pinned
-    return $?
+  if [ "${#sync[@]}" -eq 0 ]; then
+    err "控制面容器 ${SERVICE_NAME} 未运行，且无法用控制面镜像执行 crag-os-sync（镜像过旧或 docker compose run 失败）。请启动控制面后重试"
+    return 1
   fi
-  err "控制面容器 ${SERVICE_NAME} 未运行（且本机缺少 Node 18.3+ 或 scripts/fetch-payload.mjs），无法同步 crag-debian13 OS 资产"
-  return 1
+  if "${runner[@]}" "${sync[@]}" --check >/dev/null 2>&1; then
+    ok "crag-debian13 OS 资产已就绪"
+    return 0
+  fi
+  info "下载并校验 crag-debian13 KVM OS 资产（share/os/crag-debian13）"
+  "${runner[@]}" "${sync[@]}"
 }
 
 cmd_sync_crag_os() {
@@ -3053,14 +3188,15 @@ except Exception:
 # 2.1.348 -> 2.1.354, while preserving any strictly newer cloud-pushed spec).
 sync_crag_protocol_spec() {
   local src="" tmp_src="" dest="${INSTALL_DIR}/share/crag/kernels/v2/protocol-spec.json"
-  local src_ver="" dst_ver="" tmp_dest=""
+  local src_ver="" dst_ver="" tmp_dest="" container=""
+  container="$(control_container)"
   if [ -f "${INSTALL_DIR}/config/claude-code-spec.json" ]; then
     src="${INSTALL_DIR}/config/claude-code-spec.json"
   elif [ -f "${INSTALL_DIR}/src/config/claude-code-spec.json" ]; then
     src="${INSTALL_DIR}/src/config/claude-code-spec.json"
-  elif [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
+  elif [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" = true ]; then
     tmp_src="$(mktemp "${INSTALL_DIR}/.claude-code-spec.XXXXXX")" || return 0
-    if docker exec "$SERVICE_NAME" cat /opt/vm2api/image-config/claude-code-spec.json > "$tmp_src" 2>/dev/null \
+    if docker exec "$container" cat /opt/vm2api/image-config/claude-code-spec.json > "$tmp_src" 2>/dev/null \
       && [ -s "$tmp_src" ]; then
       src="$tmp_src"
     else
@@ -3104,19 +3240,18 @@ cmd_update_crag() {
     err "crag-update 需要更新槽内运行二进制，不能与 --no-start 一起使用"
     return 1
   fi
-  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
-    local -a OPS
-    if ! ops_argv "$SERVICE_NAME" update-crag; then
-      err "控制面容器 ${SERVICE_NAME} 中没有 update-crag，请先升级控制面版本"
-      return 1
-    fi
-    docker exec "$SERVICE_NAME" "${OPS[@]}" /opt/vm2api "$CRAG_TARGET_VERSION" || return $?
-    sync_crag_protocol_spec
-    return
+  local container
+  container="$(control_container)"
+  if [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" != true ]; then
+    err "控制面容器 ${container} 未运行，crag-update 无法离线执行。请启动控制面后重试"
+    return 1
   fi
-  local host_update_script="${INSTALL_DIR}/legacy/scripts/update-crag.mjs"
-  [ -f "$host_update_script" ] || host_update_script="${INSTALL_DIR}/scripts/update-crag.mjs"
-  node "$host_update_script" "$INSTALL_DIR" "$CRAG_TARGET_VERSION" || return $?
+  local -a OPS
+  if ! ops_argv "$container" update-crag; then
+    err "控制面容器 ${container} 中没有 update-crag，请先升级控制面版本"
+    return 1
+  fi
+  docker exec "$container" "${OPS[@]}" /opt/vm2api "$CRAG_TARGET_VERSION" || return $?
   sync_crag_protocol_spec
 }
 
@@ -3149,13 +3284,15 @@ cmd_fleet_reconcile() {
   if [ "$RECONCILE_DRY_RUN" != 1 ]; then
     refresh_kvm_runner_images
   fi
-  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" != true ]; then
-    err "控制面容器 ${SERVICE_NAME} 未运行，请先启动控制面后执行 fleet-reconcile"
+  local container
+  container="$(control_container)"
+  if [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" != true ]; then
+    err "控制面容器 ${container} 未运行，请先启动控制面后执行 fleet-reconcile"
     return 1
   fi
   local -a OPS
-  if ! ops_argv "$SERVICE_NAME" fleet-services; then
-    err "控制面容器 ${SERVICE_NAME} 中没有 fleet-services，请先升级控制面版本"
+  if ! ops_argv "$container" fleet-services; then
+    err "控制面容器 ${container} 中没有 fleet-services，请先升级控制面版本"
     return 1
   fi
   local -a args=("${OPS[@]}" /opt/vm2api --reconcile)
@@ -3164,7 +3301,7 @@ cmd_fleet_reconcile() {
   [ "$RECONCILE_RECREATE_OUTDATED" = 1 ] && args+=(--recreate-outdated)
   [ -n "$CRAG_TARGET_VERSION" ] && args+=("--crag-tag=${CRAG_TARGET_VERSION}")
   [ -n "$RECONCILE_COMPONENTS" ] && args+=("--components=${RECONCILE_COMPONENTS}")
-  docker exec "$SERVICE_NAME" "${args[@]}"
+  docker exec "$container" "${args[@]}"
 }
 
 cmd_vm_maintain() {
@@ -3238,18 +3375,7 @@ cmd_vm_maintain() {
     return "$rc"
   fi
 
-  local host_maintain_script=""
-  if [ -f "${INSTALL_DIR}/legacy/scripts/vm-maintain.mjs" ]; then
-    host_maintain_script="${INSTALL_DIR}/legacy/scripts/vm-maintain.mjs"
-  elif [ -f "${INSTALL_DIR}/scripts/vm-maintain.mjs" ]; then
-    host_maintain_script="${INSTALL_DIR}/scripts/vm-maintain.mjs"
-  fi
-  if [ -n "$host_maintain_script" ] && command -v node >/dev/null 2>&1; then
-    node "$host_maintain_script" "${INSTALL_DIR}" "${args[@]}" || rc=$?
-    return "$rc"
-  fi
-
-  err "无法离线执行 vm-maintain：控制面镜像和 ${INSTALL_DIR} 里都没有可用的工具"
+  err "无法离线执行 vm-maintain：控制面镜像里没有可用的工具（镜像过旧或 docker compose run 失败）"
   return 1
 }
 
@@ -3262,12 +3388,14 @@ run_upgrade_vm_maintain() {
     warn "蓝绿部署（bluegreen/active=$(cat "${INSTALL_DIR}/bluegreen/active")）：尚未切换运行容器，跳过自动 VM 巡检修复；切换后可执行 vm-maintain --apply"
     return 0
   fi
-  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" != true ]; then
-    err "控制面容器 ${SERVICE_NAME} 未运行，无法执行升级后 VM 统一巡检修复"
+  local container
+  container="$(control_container)"
+  if [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" != true ]; then
+    err "控制面容器 ${container} 未运行，无法执行升级后 VM 统一巡检修复"
     return 1
   fi
   local -a OPS
-  if ! ops_argv "$SERVICE_NAME" vm-maintain; then
+  if ! ops_argv "$container" vm-maintain; then
     warn "当前控制面镜像未包含 vm-maintain，跳过自动 VM 巡检修复"
     return 0
   fi
@@ -3275,7 +3403,7 @@ run_upgrade_vm_maintain() {
     refresh_kvm_runner_images
   fi
   info "执行升级后 VM 状态/配置漂移/磁盘统一巡检修复..."
-  if ! docker exec "$SERVICE_NAME" "${OPS[@]}" /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
+  if ! docker exec "$container" "${OPS[@]}" /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
     err "升级后 VM 统一巡检修复失败，请检查上方逐项报告或手动执行: bash ${INSTALL_DIR}/deploy/install.sh vm-maintain --apply"
     return 1
   fi
@@ -3387,7 +3515,7 @@ resolve_sqlite_upgrade_choice() {
     existing_pin="$(env_get VM2API_LEGACY_SQLITE_PIN)"
     if is_interactive; then
       echo ""
-      warn "检测到当前实例仍在使用 SQLite（$(resolve_host_data_dir "$mode")/kin.db），目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
+      warn "检测到当前实例仍在使用 SQLite（$(sqlite_db_label "$mode")），目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
       echo "请选择本次更新方式："
       if [ "$bridge" = 1 ]; then
         echo "  [1] 迁移到 PostgreSQL 18 + Redis 8（推荐；先升到 ${SQLITE_MIGRATE_TAG} 完成迁移，再升到 ${target_tag}，这里只给出命令）"
@@ -3425,7 +3553,7 @@ resolve_sqlite_upgrade_choice() {
       sqlite_migrate_steps
       return 0
     else
-      err "检测到未迁移的 SQLite 数据库（$(resolve_host_data_dir "$mode")/kin.db），而目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
+      err "检测到未迁移的 SQLite 数据库（$(sqlite_db_label "$mode")），而目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
       err "当前为非交互模式，已安全中止（未做任何改动）。请明确选择其一："
       info "  1) 迁移至 PG18 + Redis 8 并升级到 ${target_tag}（两步）:"
       sqlite_migrate_steps
@@ -3470,6 +3598,7 @@ cmd_upgrade() {
       build_source_images "$SERVICE_NAME"
       node_preflight || exit 1
     else
+      image_upgrade_begin || exit 1
       fetch_release_files "$tag"
       ensure_env "$mode"
       prepare_arch_env "$mode"
@@ -3496,7 +3625,9 @@ cmd_upgrade() {
     [ "$AUTO_INSTALL_DEPS" = 0 ] && margs+=(--no-install-deps)
     [ "$ASSUME_YES" = 1 ] && margs+=(--yes)
     source_upgrade_commit
+    IMAGE_UPGRADE_MIGRATING=1
     cmd_db_migrate "${margs[@]}"
+    image_upgrade_commit
     prepare_gemini_host "$tag" "$mode" || warn "Gemini 宿主服务未就绪；控制面继续升级，请修复后单独执行 prepare-gemini"
     if [ "$SYNC_WRAP" = 1 ]; then
       update_default_crag || { err "CRAG 二进制更新失败，升级未完成"; exit 1; }
@@ -3515,6 +3646,7 @@ cmd_upgrade() {
     ensure_git_safe
     ensure_env "$mode"
   else
+    image_upgrade_begin || exit 1
     fetch_release_files "$tag"
     ensure_env "$mode"
     set_image_tag "$tag"
@@ -3536,6 +3668,7 @@ cmd_upgrade() {
   fi
   prepare_arm64_host
   start_stack
+  image_upgrade_commit
   if [ "$NO_START" = 0 ]; then
     prepare_gemini_host "$tag" "$mode" || warn "Gemini 宿主服务未就绪；控制面继续升级，请修复后单独执行 prepare-gemini"
   fi

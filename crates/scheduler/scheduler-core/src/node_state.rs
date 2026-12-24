@@ -368,6 +368,7 @@ pub struct NodeMutable {
     pub quota_fable_7d_fallback_expires_at_ms: Option<u64>,
     pub quota_sample_account: Option<CompactString>,
     pub quota_samples: [Option<QuotaSample>; 2],
+    pub codex_5h_absent: bool,
     /// Sample time of the 5h / 7d / credits reading installed for `quota_sample_account`: a
     /// traffic reading's ingress time or an official reading's upstream sample time. An official
     /// reading sampled before it does not replace that field.
@@ -385,6 +386,8 @@ pub struct NodeMutable {
     pub codex_seed_pending: bool,
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
+    /// Epoch ms of the slot's latest OAuth credential rotation, as last reported by telemetry.
+    pub credential_rotated_at_ms: Option<u64>,
     /// OpenAI Codex degraded-model restriction set by the `openai-degraded` plugin.
     pub openai_degraded_restricted: bool,
     pub daily_sessions_used: u32,
@@ -550,6 +553,7 @@ impl Default for NodeMutable {
             quota_fable_7d_fallback_expires_at_ms: None,
             quota_sample_account: None,
             quota_samples: [None; 2],
+            codex_5h_absent: false,
             quota_reading_sampled_ms: [None; 5],
             quota_future_clamps: Default::default(),
             quota_reading_origin: [QuotaOrigin::Copy; 5],
@@ -558,6 +562,7 @@ impl Default for NodeMutable {
             codex_seed_pending: false,
             host_memory_pressure: false,
             new_sessions_blocked: false,
+            credential_rotated_at_ms: None,
             openai_degraded_restricted: false,
             daily_sessions_used: 0,
             proxy_ready: true,
@@ -1227,6 +1232,13 @@ impl NodeMutable {
                 became_freer = true;
             }
             self.host_memory_pressure = v;
+        }
+        // The rotation time is a control-plane fact about the slot's credential file; the data
+        // plane never reports it.
+        if source != TelemetrySource::DataPlane
+            && let Some(v) = upd.credential_rotated_at_ms
+        {
+            self.credential_rotated_at_ms = Some(v);
         }
         if !control_plane_only {
             if let Some(v) = upd.new_sessions_blocked {
@@ -1990,6 +2002,7 @@ impl NodeRuntimeState {
             // An empty seed is still a generation change. Keep the frame counter monotonic
             // so an acknowledgement in flight can never match the new occupant's first frame.
             st.quota_samples = [None; 2];
+            st.codex_5h_absent = false;
             st.quota_reading_sampled_ms = [None; 5];
             st.quota_future_clamps = Default::default();
             st.quota_reading_origin = [QuotaOrigin::Copy; 5];
@@ -2053,6 +2066,7 @@ impl NodeRuntimeState {
                     .is_some();
             if switched || !codex {
                 st.quota_samples = [None; 2];
+                st.codex_5h_absent = false;
                 st.quota_reading_sampled_ms = [None; 5];
                 st.quota_future_clamps = Default::default();
                 st.quota_reading_origin = [QuotaOrigin::Copy; 5];
@@ -2179,6 +2193,12 @@ impl NodeRuntimeState {
         };
         let freer =
             st.apply_telemetry_scoped_at(upd, control_plane_only, source, now_ms) || switched;
+        if codex && !control_plane_only && upd.quota_util_5h_pct.is_some() {
+            st.codex_5h_absent = upd.codex_5h_absent;
+            if upd.codex_5h_absent {
+                st.quota_samples[0] = None;
+            }
+        }
         if !skip[2]
             && let Some(at) = stamps[2]
             && upd.codex_credits_expires_at_ms.flatten().is_some()

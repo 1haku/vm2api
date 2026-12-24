@@ -10,7 +10,7 @@ use super::ws_codec::{
 use super::{
     GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, authenticate_and_check_quota,
     current_time_ms, extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
-    localized_error_response, resolve_request_id, to_enabled_target_platforms,
+    localized_error_response, resolve_request_id,
 };
 use crate::handover::InflightGuard;
 use axum::extract::FromRequestParts;
@@ -26,8 +26,8 @@ use gateway_proto::wire::InboundParser;
 use gateway_proto::wire::openai_responses::{OpenAiResponsesWireParser, render_ws_warmup_events};
 use gateway_store::{ApiKeyAuthRecord, QuotaCheckVerdict, check_api_key_quota};
 use gateway_upstream::{
-    EnabledTargetPlatforms, GatewayError, InboundEndpointKind, PreviousResponseStore,
-    ResponseMetadata, UnifiedExecutionOutcome, UnifiedRequestContext,
+    GatewayError, InboundEndpointKind, PreviousResponseStore, ResponseMetadata,
+    UnifiedExecutionOutcome, UnifiedRequestContext,
 };
 use serde_json::json;
 use std::collections::VecDeque;
@@ -457,7 +457,6 @@ pub(super) async fn handle_responses_websocket(
 
     let headers = parts.headers;
     let path = parts.uri.path().to_owned();
-    let platforms = to_enabled_target_platforms(state.dataplane_platforms);
     let rate_limiter = state.rate_limiter.clone();
     let max_body_bytes = state.max_body_bytes;
     let ws_frame_limit = crate::config::resolve_inbound_body_limit_bytes(
@@ -476,7 +475,6 @@ pub(super) async fn handle_responses_websocket(
                 path,
                 raw_token,
                 rate_limiter,
-                platforms,
                 max_body_bytes,
                 inflight,
             )
@@ -495,7 +493,6 @@ async fn run_responses_ws_session(
     path: String,
     raw_token: String,
     rate_limiter: Option<GatewayRateLimiter>,
-    enabled_platforms: EnabledTargetPlatforms,
     max_body_bytes: usize,
     _inflight: InflightGuard,
 ) {
@@ -850,7 +847,6 @@ async fn run_responses_ws_session(
             api_key: live_key,
             client_ip: client_ip.clone(),
             device_id: device_id.clone(),
-            enabled_platforms,
         };
 
         let mut exec_fut = Box::pin(
@@ -1064,37 +1060,44 @@ async fn run_responses_ws_session(
                                 .iter()
                                 .all(|e| e.reason == scheduler_proto::ExcludeReason::ModelUnsupported)
                 );
-                let is_queue_full = matches!(
-                    &sched_err,
-                    scheduler_proto::ScheduleError::PoolQueueFull { .. }
-                );
-                let (status, err_type, code_str) = if is_model_unsupported {
-                    (404u16, "invalid_request_error", "model_not_found")
-                } else if is_queue_full {
-                    (429u16, "overloaded_error", "pool_capacity_exhausted")
-                } else {
-                    let st = sched_err.http_status_code();
-                    let ty = match st {
-                        429 => "rate_limit_error",
-                        403 => "permission_error",
-                        400 | 422 => "invalid_request_error",
-                        _ => "api_error",
-                    };
-                    (st, ty, sched_err.code().as_str())
-                };
-                let details = sched_err
-                    .retry_after_sec()
-                    .or_else(|| is_queue_full.then_some(1))
-                    .map(|sec| json!({ "retry_after_sec": sec }));
-                let err_frame = ws_error_frame(
-                    status,
-                    err_type,
-                    code_str,
-                    sched_err.to_string(),
-                    None,
-                    details,
-                    None,
-                );
+                let err_frame =
+                    if let Some(sec) = gateway_upstream::schedule_busy_retry_after(&sched_err) {
+                        ws_error_frame(
+                            429,
+                            "rate_limit_error",
+                            "pool_overloaded",
+                            gateway_upstream::CLIENT_POOL_BUSY_MESSAGE.to_owned(),
+                            None,
+                            Some(json!({ "retry_after_sec": sec })),
+                            None,
+                        )
+                    } else {
+                        let (status, err_type, code_str) = if is_model_unsupported {
+                            (404u16, "invalid_request_error", "model_not_found")
+                        } else {
+                            let st = sched_err.http_status_code();
+                            let ty = match st {
+                                429 => "rate_limit_error",
+                                403 => "permission_error",
+                                400 | 422 => "invalid_request_error",
+                                _ => "api_error",
+                            };
+                            (st, ty, sched_err.code().as_str())
+                        };
+                        let details = sched_err
+                            .retry_after_sec()
+                            .map(|sec| json!({ "retry_after_sec": sec }));
+                        ws_error_frame(
+                            status,
+                            err_type,
+                            code_str,
+                            sched_err.to_string(),
+                            None,
+                            details,
+                            None,
+                        )
+                    }
+                    .to_string();
                 if socket
                     .send(WsMessage::Text(err_frame.into()))
                     .await

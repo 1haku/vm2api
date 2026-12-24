@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
+import { consoleEntry } from '@/config/nav'
 import { Eye, EyeOff, LogIn, ShieldCheck } from 'lucide-react'
 import { toast } from 'sonner'
 import { Logo } from '@/assets/logo'
@@ -62,7 +63,7 @@ export function LoginPage() {
       await navigate({ href: next })
       return
     }
-    await navigate({ to: '/overview' })
+    await navigate({ to: consoleEntry() })
   }
 
   async function onSubmit(event: React.FormEvent) {

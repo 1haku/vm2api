@@ -6,8 +6,8 @@ use axum::body::Body;
 use axum::http::{HeaderValue, Method, Request, StatusCode, header};
 use compact_str::CompactString;
 use gateway_bin::{
-    DataplaneMode, DataplanePlatforms, GatewayDataPlane, GatewayHttpState, GatewayRole,
-    GatewayRuntimeMeta, HandoverCoordinator, build_gateway_router,
+    GatewayDataPlane, GatewayHttpState, GatewayRole, GatewayRuntimeMeta, HandoverCoordinator,
+    build_gateway_router,
 };
 use gateway_platform::google_interactions::GoogleAiPlanTransportMode;
 use gateway_risk::NoopPreDispatchGate;
@@ -156,24 +156,13 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
     };
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        DataplaneMode::Anthropic,
-        "127.0.0.1:1",
-        Some(dataplane.clone()),
-    )
-    .with_dataplane_platforms(DataplanePlatforms {
-        anthropic: true,
-        codex: true,
-        gemini: true,
-        api: true,
-    })
-    .with_runtime_meta(GatewayRuntimeMeta {
-        project_root: Some(dir.clone()),
-        data_dir: Some(data_dir.clone()),
-        base_url: Some("https://gw.reg.test".to_owned()),
-        rewrite_enabled: false,
-    });
+    let state = GatewayHttpState::new(Arc::clone(&handover), Some(dataplane.clone()))
+        .with_runtime_meta(GatewayRuntimeMeta {
+            project_root: Some(dir.clone()),
+            data_dir: Some(data_dir.clone()),
+            base_url: Some("https://gw.reg.test".to_owned()),
+            rewrite_enabled: false,
+        });
     let app = build_gateway_router(state);
 
     // ------------------------------------------------------------------------
@@ -684,22 +673,15 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
     assert!(gem_sse.contains("Reply (gemini-3.5-flash-lite)"));
 
     // ------------------------------------------------------------------------
-    // 5. Explicit `x-vm2api-gemini-transport: google_ai_plan` MUST work even
-    //    when `DataplanePlatforms::off()`!
+    // 5. Explicit `x-vm2api-gemini-transport: google_ai_plan` override.
     // ------------------------------------------------------------------------
-    let off_state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        DataplaneMode::Anthropic,
-        "127.0.0.1:1",
-        Some(dataplane.clone()),
-    )
-    .with_dataplane_platforms(DataplanePlatforms::off())
-    .with_runtime_meta(GatewayRuntimeMeta {
-        project_root: Some(dir.clone()),
-        data_dir: Some(data_dir.clone()),
-        base_url: None,
-        rewrite_enabled: false,
-    });
+    let off_state = GatewayHttpState::new(Arc::clone(&handover), Some(dataplane.clone()))
+        .with_runtime_meta(GatewayRuntimeMeta {
+            project_root: Some(dir.clone()),
+            data_dir: Some(data_dir.clone()),
+            base_url: None,
+            rewrite_enabled: false,
+        });
     let off_app = build_gateway_router(off_state);
     let hdr_override = off_app
         .oneshot(
@@ -713,7 +695,7 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
                     json!({
                         "model": "gemini-4-hydrogen",
                         "max_tokens": 64,
-                        "messages": [{ "role": "user", "content": "Header override with off platforms" }]
+                        "messages": [{ "role": "user", "content": "Header override" }]
                     })
                     .to_string(),
                 ))
@@ -899,7 +881,7 @@ pub(crate) async fn regression_ssot_routing_overlay_protocols_errors_and_truncat
         )
         .await
         .unwrap();
-    assert_eq!(hydro_cooled.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(hydro_cooled.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         interactions_hits.load(Ordering::SeqCst),
         hits_after_hydro_429,

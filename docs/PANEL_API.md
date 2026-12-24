@@ -429,7 +429,7 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「设置 → Anthro
 
 `compatibility.crag_fold_history_system`（缺省开，写 `false` 关闭）：CRAG print 前把历史里的 `role: "system"` 消息改成 `<system-reminder>` 文本，并入前一条 user 消息（前一条是 assistant 时并入下一条 user，放在 tool_result 之后）；带图片等非文本内容的、找不到 user 可并的保持原样。Claude Code 几乎每轮都追加一条这类消息，不折叠时 CRAG `--resume` 重放出的请求每轮只命中 tools + system，整段对话按 1h 重写。
 
-`compatibility.cli_node_preserve_zero_role_system`（布尔，默认未设置）：0注入模式下是否保留经 `cli-node` 发送的第三方 `messages[].role="system"`；未设置时仅在目标内核声明 `zero_role_system_passthrough_v1` 能力后透传，否则默认折叠并记录 `hop_meta.cli_zero_role_system="folded"`（`true` 强制保留 / `false` 强制回退折叠）。
+`compatibility.cli_node_preserve_zero_role_system`（布尔）：已无作用。折叠第三方 `messages[].role="system"` 的逻辑只在带 Node 的版本（v2.0.253 及更早）里；现在的网关原样保留 `role=system`，不读这个键，只校验类型并保存，回滚到旧版时仍按旧版语义生效。
 
 `compatibility.cc_entrypoint`（`cli` / `sdk-cli`，缺省 `cli`）：OAuth 请求的 Node 协议清洗与 worker envelope 每次读取当前配置，UA 入口覆盖槽位身份中旧的 `sdk-cli` / `cli`，版本仍由槽位身份 / 代码 pin 提供。网关生成的 billing 使用同一入口，调用方已有 billing 不改写；Setup Token / API Key 的 inference-only UA 不变。保存同时投影到 Claude 槽的 `kernel.json.cc_entrypoint`，由支持该字段的 cli-node 在下次请求生成最终 UA；不需要为此次 Node 修复重建 CLI。
 
@@ -442,13 +442,13 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「设置 → Anthro
 
 内置 `official` / `official_full` 模板及旧模板的自有 agent 回填只生成 `{type: "ephemeral", ttl: "1h"}`，不自动附加 `scope: "global"`（#536）。调用方或自定义模板显式提供的 scope 不在此处全局删除；不新增参数级 400 的换号或重试。
 
-`compatibility.agent_standing`（字符串，≤2000）与四个按档布尔 map `agent_standing_presets` / `agent_standing_hide_presets` / `persona_env_presets` / `persona_hide_presets` 控制常驻约束、约束遮罩、Environment 和整档 usage 遮罩，不投影到 `kernel.json`，Node 每次请求热读。`GET /api/panel/persona/preview-vars?timezone=<IANA>` 返回 system提示词页预览用的真实模板常量（身份句、官方 agent 全文、按该时区渲染的 Environment），不含 billing；时区非法或缺省按 UTC。
+`compatibility.agent_standing`（字符串，≤2000）与按档布尔 map `agent_standing_presets` / `agent_standing_hide_presets` / `persona_hide_presets` 目前只保存和校验：网关出站不读取，常驻约束不会发给上游，两个遮罩键也不影响实际 usage 扣除。按档 map `persona_env_presets` 控制 Environment 段开关。是否遮罩和扣除依次看调用类型（官方 Claude Code 与直通不遮罩）、调度池成员 / 调度池设置、虚拟机设置、`usage_passthrough_presets`。这些键不投影到 `kernel.json`。`GET /api/panel/persona/preview-vars?timezone=<IANA>` 返回 system提示词页预览用的模板常量（身份句、官方 agent 全文、按该时区渲染的 Environment），不含 billing；时区非法或缺省按 UTC。
 
-`agent_standing_presets` 缺 map/key 默认关闭，只有显式 `true` 启用；`agent_standing` 内置文本保持不变。约束遮罩与 Environment 开关缺省仍为开启，整档遮罩仍回落既有模板/旧设置。保存显式开启的档位不改变其他缺省关闭的档位。
+控制台不显示 `agent_standing`、这三个 map 和 `persona_templates`，保存页面时不改它们。
 
-`persona_env_presets[当前档]=false` 同时关闭生成的 `env`、`env_timezone_only`、`env_official` 和槽位 `timezone` 模板变量；官方完整档的 Environment 不再固定开启。空的生成环境块直接省略，不保留 cache / 零宽占位。调用方或自定义模板字面提供的环境和时区原样使用；关闭时 native 不剥掉调用方 Environment，HTTP 不按所选槽位改写其时区。控制台开关、预览和 Node 出站使用同一按档规则。
+`persona_env_presets[当前档]=false` 时网关向内核下发 `sections.environment.enabled=false`，缺省时 `official_full` 开、`official` 关。CRAG / SHM 槽的 `official` / `official_full` / `custom` 档上，调用方 Environment 里的时区 / 语言行仍会被剥掉。
 
-所有提示词档统一为 2.1.303；`official_303` 不再是可选档，兼容读写时归一到 `official_full`。`persona_templates` 的块可指定 `role: "system"` 元数据：其文字装入 `messages[].role=system` 环境消息，不进入顶层 `system`。完整版新增 `env_instructions_303` 长环境说明宏；按档开关 `persona_env_instructions_presets`、`persona_timezone_presets`、`persona_locale_presets` 均默认关闭，分别加载长说明、时区、语言。环境总开关关闭时，这些选项及模型附加句均不生成；已有调用方环境不删除。预览区明确区分两个注入区域，并不等同于最终 CLI wire 抓包。
+所有提示词档统一为 2.1.303；`official_303` 不再是可选档，兼容读写时归一到 `official_full`。`persona_templates` 只保存和校验，控制台不提供编辑和预览（块可带 `role: "system"` 元数据）；模板正文不进入出站请求。完整版新增 `env_instructions_303` 长环境说明宏；按档开关 `persona_env_instructions_presets`、`persona_timezone_presets`、`persona_locale_presets` 分别对应长说明、时区、语言：长说明缺省关闭，当前 CRAG 内核不使用，控制台不显示；时区和语言在 CRAG / SHM 槽的 `official` / `official_full` 档上缺省按开处理（环境总开关开启时），控制台开关按同样的缺省值显示。环境总开关关闭时，这些选项及模型附加句均不生成；已有调用方环境不删除。预览区明确区分两个注入区域，并不等同于最终 CLI wire 抓包。
 
 ### Anthropic 前置厂牌与开源模型清洗（`anthropic.brand_sanitizer`）
 
@@ -660,8 +660,8 @@ attempts：每次选中的 VM/账号、错误域、cooldown、提交边界、终
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/api-endpoints` | `{ items[], presets[] }`。`items` 为脱敏视图（key 掩码）；`presets` 为内置 kind 模板 |
-| POST | `/api-endpoints` | 创建 endpoint。body 可带 `proxy_id`（池内代理 id）：写入每条 `api_key_entries[].proxy_id` 并解析为 `proxy_url`；忽略客户端自填的裸 `proxy_url` 时仍可通过 `proxy_id` 绑定 |
-| PATCH | `/api-endpoints/:id` | 更新 endpoint 字段。可选 `key_id` + `api_key` 更新已有 key；可选 `proxy_id` 同时写该 key 的 `proxy_id`/`proxy_url`；无 `key_id` 时 `api_key` 会新增一条 key |
+| POST | `/api-endpoints` | 创建 endpoint。body 可带 `proxy_id`（池内代理 id）：写入每条 `api_key_entries[].proxy_id` 并解析为 `proxy_url`；忽略客户端自填的裸 `proxy_url` 时仍可通过 `proxy_id` 绑定。可选 `max_concurrency`：渠道并发上限，同时限制在途请求数和在线会话数，整数 1–1024，不传为 20，非法值返回 400 `invalid_max_concurrency` |
+| PATCH | `/api-endpoints/:id` | 更新 endpoint 字段。可选 `key_id` + `api_key` 更新已有 key；可选 `proxy_id` 同时写该 key 的 `proxy_id`/`proxy_url`；无 `key_id` 时 `api_key` 会新增一条 key。`max_concurrency` 规则同上，不传保持原值，保存后调度器立即使用新值，无需重启 |
 | DELETE | `/api-endpoints/:id` | 删除 endpoint |
 | POST | `/api-endpoints/:id/keys` | `{ api_key, proxy_id?, … }` 增 key |
 | PATCH | `/api-endpoints/:id/keys/:keyId` | 改单 key（含 `proxy_id`） |
@@ -718,6 +718,7 @@ Claude 槽测试走官方 CC 入站（`/v1/messages`）。GPT/Codex 槽测试走
 | PUT | `/proxies/:id` 改 host/port/账密 |
 | POST | `/proxies/:id/enable` · `/disable` · `/bind` · `/unbind` · `/reveal` · `/geo` · `/anthropic-probe` |
 | DELETE | `/proxies/:id` |
+| POST | `/proxies/refresh-helpers`：把仍跑旧程序（Go `kin-egress`，或内容与当前程序不同的旧版 Rust）的出口代理逐个换成当前程序（仅管理员；`fleet-services` 升级后调用）。以正在运行的程序内容判断，不看容器标签。换前经该出口发一次 DNS 查询；重建用代理当时的配置；换后在 30 秒内重试，任一次有应答即通过。Go 代理换前不通则不动；旧版 Rust 换前不通也照换，换后只要求新程序在运行。`data.items[]` 的 `was` 为换前的程序（`go` / `rust`），`result` 为 `replaced`（换前换后都不通时另带 `forwarding: false`） / `skipped`（已删除、停用或禁用，未重建） / `failed` / `not_attempted` / `not_forwarding` / `unknown` / `kept_go`，`failed` 另带 `running`（`current` / `go` / `rust` / `none` / `unknown`）说明现在跑的是什么；只有 `failed` 使 `data.ok=false`。已是当前程序或没在运行的不列出 |
 
 恢复期间协议口 503。每个槽位必须绑定 SOCKS5。`PUT /proxies/config` 的 `disconnect_on_error`（默认 false）：运行时 SOCKS 错误立刻停该槽调度、回写失败并重建 worker；其它健康槽仍可 failover。
 
@@ -871,6 +872,7 @@ KVM 虚拟机：
 - **自动关机配置（`routing.dead_slot_reap`）**：默认 `{ "enabled": true, "delay_sec": 3600, "scan_interval_sec": 30 }`，可通过 `PUT /routing` 热更新。仅确认官方账号终态死亡原因触发倒计时：Anthropic（`oauth_revoked`、`oauth_invalid_grant`、`organization_disabled`、`oauth_no_refresh`）、Codex（`oauth_revoked`、`organization_disabled`）、Google/Gemini（`reauth_required`、`account_suspended`、`account_tos_disabled`、`permanent_ban`）；`account_verification`、`VALIDATION_REQUIRED`、`location_unsupported`、429/额度耗尽、502 及瞬时错误不触发。Gemini 到期走 `disable` 保留环境且不释放订阅席位。
 - **列表/详情透出 `auto_stop`**：`GET /vms`、`GET /vms/:id` 与 Gemini 环境视图均返回 `auto_stop`：
   `{ state: "pending" | "completed" | "cancelled", reason, detected_at, due_at, remaining_sec, stopped_at, cancelled_at, attempts, last_error } | null`。
+- **Claude 组织恢复**：槽位运行中，`POST /vms/:id/probe` 或 `POST /vms/:id/usage/query` 在故障之后取得同一账号、同一组织的新官方订阅资料和完整额度读数时，清除对应的 `organization_disabled` 不可调度原因和自动关机标记，保留历史事件。已重新开机的槽位在启用定时额度探测时也会复核。不会自动开机、打开手动关闭的调度、解除维护暂停或清除独立的封禁。查询期间账号或组织变更返回 `409 account_changed`。
 
 ## 管理口（master）
 

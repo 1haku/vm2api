@@ -5,7 +5,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, request::Builder};
 use gateway_bin::{
-    DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRole, HandoverCoordinator,
+    DATAPLANE_NODE_TYPES, GatewayConfig, GatewayHttpState, GatewayRole, HandoverCoordinator,
     WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_store::{
@@ -315,9 +315,7 @@ async fn image_runtime(pg: &TestPg, tmp: &TempDir) -> WiredGatewayRuntime {
         pg_pool_max: 4,
         redis_url: std::env::var("TEST_REDIS_URL").ok(),
         redis_key_prefix: format!("{}:", pg.schema),
-        dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
-        topology_owner: gateway_bin::TopologyOwner::Node,
+        external_topology: true,
         ..Default::default()
     };
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
@@ -730,7 +728,7 @@ fn wire_image_clients(wired: &mut WiredGatewayRuntime, tmp: &TempDir) {
     wired
         .dataplane
         .engine
-        .set_dataplane_owned_node_types(&gateway_bin::DataplanePlatforms::all().owned_node_types());
+        .set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
 }
 
 async fn panel_request(app: &Router, req: Builder, body: Value) -> (u16, Value) {
@@ -754,6 +752,150 @@ fn codex_image_response() -> Value {
             "output_tokens_details": {"image_tokens": 100}
         }
     })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn standard_image_stream_bills_json_only_when_an_image_is_delivered() {
+    use axum::{Json, routing::post};
+    use gateway_store::LogSink;
+    use http_body_util::BodyExt;
+    use std::time::Duration;
+
+    let Some(pg) = TestPg::open("standard_image_stream").await else {
+        return;
+    };
+    seed(&pg).await;
+    let db = pg.pool.get().await.unwrap();
+    db.batch_execute(
+        "DELETE FROM api_key_pool_bindings WHERE api_key_id='ak_e2e_1';
+        UPDATE api_keys SET allowed_models='[]' WHERE id='ak_e2e_1'",
+    )
+    .await
+    .unwrap();
+    let tmp = TempDir::new("standard-images");
+    let dir = tmp.path.join("data/run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = tokio::net::UnixListener::bind(dir.join("codex-kernel.sock")).unwrap();
+    // Standard token pricing requires both modalities when output details are present.
+    let mut expected = codex_image_response();
+    expected["usage"]["output_tokens_details"]["text_tokens"] = json!(0);
+    let fixture = expected.clone();
+    let mock = Router::new().route(
+        "/internal/v1/accounts/o/ops/{op}",
+        post(move |Json(v): Json<Value>| async move {
+            let mut response = fixture;
+            if v["body"]["prompt"] == "empty" {
+                response["data"] = json!([]);
+            }
+            ([("x-image-gen-primary-used-percent", "37")], Json(response))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(socket, mock).await.unwrap() });
+    let mut wired = image_runtime(&pg, &tmp).await;
+    wire_image_clients(&mut wired, &tmp);
+    let engine = &wired.dataplane.engine;
+    virtual_topology(engine);
+    let app = build_gateway_router(GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        Some(wired.dataplane.clone()),
+    ));
+
+    let mut baseline = None;
+    for (kind, stream, prompt) in [
+        ("generations", false, "draw"),
+        ("generations", true, "draw"),
+        ("edits", true, "edit"),
+        ("generations", true, "empty"),
+    ] {
+        let mut body = json!({"model":"gpt-image-2", "prompt":prompt, "stream":stream});
+        if kind == "edits" {
+            body["images"] = json!([{"image_url":format!("data:image/png;base64,{PNG}")}]);
+        }
+        let request = Request::post(format!("/v1/images/{kind}"))
+            .header("x-api-key", STANDARD)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let (parts, body) = app.clone().oneshot(request).await.unwrap().into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let mime = parts.headers["content-type"].to_str().unwrap();
+        let id = parts.headers["x-request-id"].to_str().unwrap();
+        wired
+            .store
+            .logs
+            .flush_pending(Duration::from_secs(5))
+            .await
+            .unwrap();
+        let row = db
+            .query_one(
+                "SELECT status, error_code, image_usage, actual_cost FROM usage_logs WHERE request_id=$1",
+                &[&id],
+            )
+            .await
+            .unwrap();
+        let status = row.get::<_, i32>(0);
+        let error = row.get::<_, Option<String>>(1);
+        let usage = row
+            .get::<_, Option<String>>(2)
+            .map(|s| serde_json::from_str::<Value>(&s).unwrap());
+        let cost = row.get::<_, Option<f64>>(3);
+        let live = engine.live_snapshot();
+        let node = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "codex_vm:o")
+            .unwrap();
+        assert_eq!(engine.health().active_leases, 0);
+        assert_eq!(parts.headers["x-image-gen-primary-used-percent"], "37");
+        if prompt == "empty" {
+            assert_eq!(parts.status, StatusCode::BAD_GATEWAY);
+            assert_eq!(status, 502);
+            assert_eq!(error.as_deref(), Some("invalid_image_response"));
+            assert!(usage.is_none() && cost.is_none());
+            assert_eq!(node.consecutive_failures, 1);
+            continue;
+        }
+        assert_eq!(parts.status, StatusCode::OK, "{text}");
+        if stream {
+            assert!(mime.starts_with("text/event-stream"));
+            let event = if kind == "edits" {
+                "image_edit.completed"
+            } else {
+                "image_generation.completed"
+            };
+            let data = text
+                .strip_prefix(&format!("event: {event}\ndata: "))
+                .unwrap();
+            let completed: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(completed["b64_json"], PNG);
+            assert_eq!(completed["usage"], expected["usage"]);
+        } else {
+            assert_eq!(serde_json::from_str::<Value>(text).unwrap(), expected);
+            baseline = cost;
+        }
+        assert_eq!(node.consecutive_failures, 0);
+        assert_eq!(status, 200);
+        assert!(error.is_none());
+        assert_eq!(usage.unwrap(), expected["usage"]);
+        assert!(cost.unwrap() > 0.0);
+        assert_eq!(cost, baseline);
+    }
+    wired.store.auth.drain_billing().await.unwrap();
+    let key = db
+        .query_one(
+            "SELECT requests, quota_used FROM api_keys WHERE id='ak_e2e_1'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(key.get::<_, i64>(0), 3);
+    assert!((key.get::<_, f64>(1) - 3.0 * baseline.unwrap()).abs() < 1e-9);
+    server.abort();
+    wired.stop_background_jobs();
+    drop(db);
+    pg.cleanup().await;
 }
 
 async fn panel_issue_and_call(
@@ -895,8 +1037,6 @@ async fn panel_issue_and_call(
     wire_image_clients(wired, tmp);
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-        DataplaneMode::All,
-        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1483,8 +1623,6 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
     image_topology(&wired.dataplane.engine, true);
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-        DataplaneMode::All,
-        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1860,8 +1998,6 @@ async fn image_key_router_matrix_stops_before_rpm_leases_and_fallback() {
     // Disabled Codex and Google would ordinarily delegate requests to Node.
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-        DataplaneMode::Anthropic,
-        "127.0.0.1:1",
         Some(wired.dataplane.clone()),
     );
     let ownership = state.route_ownership.clone();

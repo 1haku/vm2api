@@ -8,8 +8,8 @@ use gateway_store::{
     StoreError, UsageLogRow, VmRuntimeRecord,
 };
 use gateway_upstream::{
-    ApiDirectClient, CragUdsClient, EnabledTargetPlatforms, FailoverRunner, InboundEndpointKind,
-    UnifiedExecutionOutcome, UnifiedRequestContext,
+    ApiDirectClient, CragUdsClient, FailoverRunner, InboundEndpointKind, UnifiedExecutionOutcome,
+    UnifiedRequestContext,
 };
 use http::{HeaderMap, HeaderValue, StatusCode};
 use parking_lot::RwLock;
@@ -307,7 +307,6 @@ async fn execute_unified_enforces_live_codex_and_gemini_routing_gates_pre_dispat
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -331,7 +330,6 @@ async fn execute_unified_enforces_live_codex_and_gemini_routing_gates_pre_dispat
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -364,7 +362,6 @@ async fn execute_unified_enforces_live_codex_and_gemini_routing_gates_pre_dispat
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -392,7 +389,6 @@ async fn execute_unified_enforces_live_codex_and_gemini_routing_gates_pre_dispat
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -430,7 +426,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await;
     // Empty fleet -> fails scheduling instead of returning a synthetic cache response.
@@ -465,7 +460,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -491,7 +485,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -516,7 +509,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -539,7 +531,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -570,7 +561,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -599,7 +589,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await;
     assert!(
@@ -621,7 +610,6 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await;
     assert!(
@@ -653,7 +641,6 @@ async fn health_probe_cache_short_circuit_is_logged_as_health_cache_and_respects
         api_key: managed_all_key(),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     }
     };
 
@@ -697,7 +684,6 @@ async fn health_probe_cache_short_circuit_is_logged_as_health_cache_and_respects
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await;
     assert!(
@@ -765,7 +751,6 @@ async fn global_cache_default_serves_all_platforms_and_custom_models_before_gate
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -796,7 +781,6 @@ async fn global_cache_default_serves_all_platforms_and_custom_models_before_gate
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -822,7 +806,6 @@ async fn global_cache_default_serves_all_platforms_and_custom_models_before_gate
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -846,7 +829,6 @@ async fn global_cache_default_serves_all_platforms_and_custom_models_before_gate
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -871,7 +853,6 @@ async fn global_cache_default_serves_all_platforms_and_custom_models_before_gate
             api_key: restricted_models_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -896,7 +877,6 @@ async fn global_cache_default_serves_all_platforms_and_custom_models_before_gate
             api_key: anthropic_only_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .expect("execute_unified");
@@ -1090,7 +1070,19 @@ mod pre_first_frame_failure_exits {
         let (addr_503, srv_503) = spawn_static_upstream(
             StatusCode::OK,
             vec![("content-type", "text/event-stream")],
-            b"data: {\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"generic backend failure\"}}\n\n",
+            b"data: {\"error\":{\"code\":503,\"message\":\"generic backend failure\"}}\n\n",
+        )
+        .await;
+        let (addr_503_unavail, srv_503_unavail) = spawn_static_upstream(
+            StatusCode::OK,
+            vec![("content-type", "text/event-stream")],
+            b"data: {\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"The service is currently unavailable.\"}}\n\n",
+        )
+        .await;
+        let (addr_503_cap, srv_503_cap) = spawn_static_upstream(
+            StatusCode::OK,
+            vec![("content-type", "text/event-stream")],
+            b"data: {\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"Temporary upstream issue\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"MODEL_CAPACITY_EXHAUSTED\"}]}}\n\n",
         )
         .await;
         let (addr_ban, srv_ban) = spawn_static_upstream(
@@ -1184,7 +1176,6 @@ mod pre_first_frame_failure_exits {
                         api_key: key,
                         client_ip: Some(CompactString::const_new("127.0.0.1")),
                         device_id: None,
-                        enabled_platforms: EnabledTargetPlatforms::all(),
                     })
                     .await
                     .unwrap();
@@ -1237,6 +1228,43 @@ mod pre_first_frame_failure_exits {
             Some(scheduler_proto::TransientBanCause::Server5xx),
             "generic SSE 503 counterexample must start the 30s Server5xx ban"
         );
+        let (eng_unavail, _, out_unavail, _) =
+            run_one_gemini_sse("genv_unavail", addr_503_unavail, true).await;
+        let UnifiedExecutionOutcome::Immediate(resp_unavail) = out_unavail else {
+            panic!("expected pre-commit Immediate 429 on SSE UNAVAILABLE frame");
+        };
+        assert_eq!(resp_unavail.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(String::from_utf8_lossy(&resp_unavail.body).contains("号池负载过高，稍后再试"));
+        assert_eq!(eng_unavail.health().active_leases, 0);
+        let (cd_unavail, _, perm_unavail, _) =
+            eng_unavail.node_health_snapshot("gemini_env:genv_unavail");
+        assert_eq!(
+            cd_unavail, 0,
+            "SSE 503 UNAVAILABLE must map to Overloaded529 without whole-node cooldown"
+        );
+        assert!(!perm_unavail);
+        assert_eq!(
+            eng_unavail.transient_ban_snapshot("gemini_env:genv_unavail"),
+            (0, None, None),
+            "SSE 503 UNAVAILABLE must not start a 30s transient ban"
+        );
+        let (eng_cap, _, out_cap, _) = run_one_gemini_sse("genv_cap", addr_503_cap, true).await;
+        let UnifiedExecutionOutcome::Immediate(resp_cap) = out_cap else {
+            panic!("expected pre-commit Immediate 429 on SSE MODEL_CAPACITY_EXHAUSTED frame");
+        };
+        assert_eq!(resp_cap.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(eng_cap.health().active_leases, 0);
+        let (cd_cap, _, perm_cap, _) = eng_cap.node_health_snapshot("gemini_env:genv_cap");
+        assert_eq!(
+            cd_cap, 0,
+            "SSE 503 MODEL_CAPACITY_EXHAUSTED must not apply whole-node cooldown"
+        );
+        assert!(!perm_cap);
+        assert_eq!(
+            eng_cap.transient_ban_snapshot("gemini_env:genv_cap"),
+            (0, None, None),
+            "SSE 503 MODEL_CAPACITY_EXHAUSTED must not start a 30s transient ban"
+        );
 
         // D. Non-streaming `stream = false` SSE 403 TOS_VIOLATION -> `PermanentBan`
         let (eng_ban, _, _, _) = run_one_gemini_sse("genv_ban", addr_ban, false).await;
@@ -1249,6 +1277,8 @@ mod pre_first_frame_failure_exits {
         srv_to.abort();
         srv_kb.abort();
         srv_503.abort();
+        srv_503_unavail.abort();
+        srv_503_cap.abort();
         srv_ban.abort();
     }
 
@@ -1443,7 +1473,6 @@ mod pre_first_frame_failure_exits {
                 },
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }
         };
         let sid = Some("11111111-2222-4333-8444-555555555555");
@@ -1707,7 +1736,6 @@ mod pre_first_frame_failure_exits {
                     api_key: master_key.clone(),
                     client_ip: Some(CompactString::const_new("127.0.0.1")),
                     device_id: None,
-                    enabled_platforms: EnabledTargetPlatforms::all(),
                 })
                 .await
                 .unwrap();
@@ -1778,7 +1806,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key,
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -1830,7 +1857,6 @@ mod pre_first_frame_failure_exits {
             api_key: managed_all_key(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     }
 
@@ -2198,9 +2224,10 @@ mod pre_first_frame_failure_exits {
             let (engine, runner) = build_runner_with_log_sink(Arc::new(fleet), sink.clone());
             let outcome = runner.execute_unified(codex_request(true)).await.unwrap();
             let UnifiedExecutionOutcome::Immediate(resp) = outcome else {
-                panic!("expected persistent single-slot overload to terminate with 503");
+                panic!("expected persistent single-slot overload to terminate with 429");
             };
-            assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS);
+            assert!(String::from_utf8_lossy(&resp.body).contains("号池负载过高，稍后再试"));
             assert_eq!(hits.load(Ordering::SeqCst), 3);
             let rows = sink.attempts.lock().unwrap();
             assert_eq!(rows.len(), 3, "{rows:?}");
@@ -2609,7 +2636,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key,
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }),
         )
         .await
@@ -2847,7 +2873,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key.clone(),
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }),
         )
         .await
@@ -2897,7 +2922,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key,
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }),
         )
         .await
@@ -3108,7 +3132,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key,
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }),
         )
         .await
@@ -3384,7 +3407,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key.clone(),
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }),
         )
         .await
@@ -3432,7 +3454,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key.clone(),
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }),
         )
         .await
@@ -3467,7 +3488,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key,
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }),
         )
         .await
@@ -3724,7 +3744,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key.clone(),
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }),
         )
         .await
@@ -3780,7 +3799,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key.clone(),
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -3813,7 +3831,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key,
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -4035,7 +4052,6 @@ mod pre_first_frame_failure_exits {
                 api_key: master_key,
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             }),
         )
         .await
@@ -4220,7 +4236,6 @@ mod pre_first_frame_failure_exits {
                     api_key: key.clone(),
                     client_ip: Some(CompactString::const_new("127.0.0.1")),
                     device_id: None,
-                    enabled_platforms: EnabledTargetPlatforms::all(),
                 })
                 .await
                 .unwrap();
@@ -4259,7 +4274,6 @@ mod pre_first_frame_failure_exits {
                     api_key: key.clone(),
                     client_ip: Some(CompactString::const_new("127.0.0.1")),
                     device_id: None,
-                    enabled_platforms: EnabledTargetPlatforms::all(),
                 })
                 .await;
             assert!(
@@ -4291,7 +4305,6 @@ mod pre_first_frame_failure_exits {
                     api_key: key,
                     client_ip: Some(CompactString::const_new("127.0.0.1")),
                     device_id: None,
-                    enabled_platforms: EnabledTargetPlatforms::all(),
                 })
                 .await
                 .unwrap();
@@ -4400,7 +4413,6 @@ async fn codex_responses_blocks_disabled_image_generation_tool_model_and_inherit
             api_key: key.clone(),
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -4437,7 +4449,6 @@ async fn codex_responses_blocks_disabled_image_generation_tool_model_and_inherit
             api_key: key.clone(),
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -4499,7 +4510,6 @@ async fn codex_responses_blocks_disabled_image_generation_tool_model_and_inherit
             api_key: key.clone(),
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -4542,7 +4552,6 @@ async fn codex_responses_blocks_disabled_image_generation_tool_model_and_inherit
                 api_key: key.clone(),
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await;
         assert!(

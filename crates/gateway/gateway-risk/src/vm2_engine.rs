@@ -225,6 +225,55 @@ pub(crate) fn is_low_signal_text(text: &str) -> bool {
     vm2_review::refusal::is_low_signal_text(&vm2_jscompat::string::w(text))
 }
 
+/// Identify Claude Code non-human background prompts directly on a `serde_json::Value` body.
+/// Fast-rejects requests whose last user message cannot match before delegating to
+/// [`vm2_review::refusal::client_background_template_of`] for full attachment and regex checks.
+pub fn client_background_template_of_json(inbound: &JsonValue) -> Option<&'static str> {
+    let last = inbound.get("messages")?.as_array()?.last()?;
+    if last.get("role").and_then(JsonValue::as_str) != Some("user") {
+        return None;
+    }
+    let mut total = 0usize;
+    let mut candidate = false;
+    let check_prefix = |s: &str| {
+        let trimmed = s.trim_start();
+        trimmed.len() >= 18
+            && (trimmed
+                .get(..17)
+                .is_some_and(|h| h.eq_ignore_ascii_case("[suggestion mode:"))
+                || trimmed
+                    .get(..25)
+                    .is_some_and(|h| h.eq_ignore_ascii_case("describe your most recent"))
+                || trimmed
+                    .get(..21)
+                    .is_some_and(|h| h.eq_ignore_ascii_case("the user stepped away")))
+    };
+    match last.get("content") {
+        Some(JsonValue::String(s)) => {
+            total = s.len();
+            candidate = check_prefix(s);
+        }
+        Some(JsonValue::Array(blocks)) => {
+            for b in blocks {
+                if b.get("type").and_then(JsonValue::as_str) == Some("text")
+                    && let Some(s) = b.get("text").and_then(JsonValue::as_str)
+                {
+                    total = total.saturating_add(s.len());
+                    if !candidate && check_prefix(s) {
+                        candidate = true;
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    if !candidate || total == 0 || total > vm2_review::refusal::CLIENT_BACKGROUND_MAX_CHARS * 4 {
+        return None;
+    }
+    let js = to_js(inbound);
+    vm2_review::refusal::client_background_template_of(Some(&js), None)
+}
+
 // The JS guard inspects the last *distinct* ask. For plain text conversations
 // prove it is unique before skipping the full UTF-16 projection. Attachment,
 // mixed and ambiguous payloads still go through the original guard.
@@ -921,8 +970,48 @@ fn build_user_only_jev_document(
     vm2_review::document::jev_user_only_document(Some(inbound_js), Some(inbound_js))
 }
 
+// Share the existing review pool. Acquire before copying any body and keep
+// the permit inside the job so cancellation can't accumulate orphan copies.
+pub(crate) struct DuplicateCpu {
+    cpu: Arc<dyn CpuRunner>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl DuplicateCpu {
+    pub(crate) fn new(cpu: Arc<dyn CpuRunner>) -> Self {
+        Self {
+            cpu,
+            slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        }
+    }
+
+    pub(crate) async fn digest(&self, body: &JsonValue, fallback: &str) -> Option<String> {
+        use crate::traffic_guard::duplicate_digest;
+        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+            return duplicate_digest(Some(body), fallback);
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let owned = body.clone();
+        let text = fallback.to_owned();
+        self.cpu.run(Box::new(move || {
+            let _slot = slot;
+            if !tx.is_closed() {
+                let _ = tx.send(duplicate_digest(Some(&owned), &text));
+            }
+        }));
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::warn!("review worker dropped duplicate digest; recomputing inline");
+                duplicate_digest(Some(body), fallback)
+            }
+        }
+    }
+}
+
 /// Process-wide `vm2` risk/review/admission runtime embedded inside `UnifiedPreDispatchGate`.
 pub struct Vm2RiskEngine {
+    pub(crate) duplicate_cpu: DuplicateCpu,
     store: Vm2RiskStore,
     snapshot_store: Arc<dyn RiskDataStore>,
     index: Arc<RiskIndex>,
@@ -1021,11 +1110,12 @@ impl Vm2RiskEngine {
         let gate = Arc::new(Gate::new(
             judge,
             Arc::new(RiskBackend::new((*writer).clone())),
-            cpu,
+            cpu.clone(),
             jev_penalty,
         ));
 
         let engine = Arc::new(Self {
+            duplicate_cpu: DuplicateCpu::new(cpu),
             store: store.clone(),
             snapshot_store,
             index,
@@ -1440,31 +1530,6 @@ impl Vm2RiskEngine {
         outcome.disposition.and_then(|d| d.expires_at)
     }
 
-    /// Tier-1 `refusal_guard` check (`active_cooldown_block` + `RiskIndex` device bans + exact
-    /// & MinHash stored refusal guards). Must execute BEFORE Tier-2 hard rules.
-    #[allow(clippy::too_many_arguments)]
-    pub fn check_tier1_refusal_guard_decision(
-        &self,
-        request_id: &str,
-        protocol: &str,
-        model: &str,
-        headers: &BTreeMap<String, String>,
-        device_trusted: bool,
-        fallback_tail_text: &str,
-        is_auto_mode_classifier: bool,
-        body_ctx: Option<&PreDispatchBodyContext<'_>>,
-    ) -> Option<Decision> {
-        let review = PreparedReview::new(
-            protocol,
-            model,
-            headers,
-            device_trusted,
-            fallback_tail_text,
-            body_ctx,
-        );
-        self.check_prepared_refusal(request_id, is_auto_mode_classifier, &review)
-    }
-
     pub(crate) fn check_prepared_refusal(
         &self,
         request_id: &str,
@@ -1536,32 +1601,6 @@ impl Vm2RiskEngine {
         }
 
         None
-    }
-
-    /// Tier-1 `refusal_guard` block check returning `(http_status, code, message)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn check_tier1_refusal_guard(
-        &self,
-        request_id: &str,
-        protocol: &str,
-        model: &str,
-        headers: &BTreeMap<String, String>,
-        device_trusted: bool,
-        fallback_tail_text: &str,
-        is_auto_mode_classifier: bool,
-        body_ctx: Option<&PreDispatchBodyContext<'_>>,
-    ) -> Option<(u16, CompactString, String)> {
-        self.check_tier1_refusal_guard_decision(
-            request_id,
-            protocol,
-            model,
-            headers,
-            device_trusted,
-            fallback_tail_text,
-            is_auto_mode_classifier,
-            body_ctx,
-        )
-        .map(|d| Self::extract_block_parts(&d))
     }
 
     /// Run `vm2-gate::Gate::run` (S0–S10, V8 regex step budget → 529 `policy_judge_busy`,

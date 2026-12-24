@@ -4,8 +4,7 @@
 //! `Gemini`) across all 4 target node types (`ClaudeVm`, `CodexVm`, `GeminiEnv`, `ApiEndpoint`):
 //!
 //! 1. **Step 1**: `InboundParser::extract_facts` (zero full-history allocation, bounded 8KB tail)
-//!    -> Fail-Closed model/pool routing -> Platform cutover check (`FallbackToNode` when target
-//!    platform is not enabled in `KIN_RUST_DATAPLANE_PLATFORMS`) -> `PreDispatchGate` (with live
+//!    -> Fail-Closed model/pool routing -> `PreDispatchGate` (with live
 //!    `RemoteHttpJevClassifier`, zero slot hold) -> Token-counting endpoints short-circuit.
 //! 2. **Step 2 & Failover Loop**: `SchedulerEngine::acquire` / `switch` with RAII `LeaseGuard` ->
 //!    post-acquire `SlotContext` assembly (C1 `slot_switched` / `fixed_official` / `redaction` /
@@ -156,7 +155,7 @@ use crate::pricing::{
     UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush_for_request,
 };
 use crate::quota_headers::{
-    IMAGE_GENERATION_BLOCKED, apply_upstream_response_telemetry,
+    IMAGE_GENERATION_BLOCKED, apply_upstream_attempt_response_telemetry,
     classify_gemini_canonical_error_with_raw, classify_gemini_provider_response,
     classify_gemini_upstream_response, classify_upstream_http_response, is_codex_token_expired_401,
     parse_retry_after_sec, should_failover_header_or_body, to_scheduler_quota_headers,
@@ -273,9 +272,6 @@ use billing_and_logging::{
     observe_stream_events_for_log, record_usage_and_billing_standalone, target_channel_auth_method,
     target_channel_via,
 };
-#[cfg(test)]
-pub(crate) use failure_and_retry::CLIENT_POOL_RATE_LIMITED_MESSAGE;
-pub use failure_and_retry::summarize_schedule_error;
 use failure_and_retry::{
     ATTEMPT_ERROR_DETAIL_MAX_BYTES, AttemptCooldownScope, AttemptDiagnostics,
     Gemini429StopLossLogCtx, LastAttemptLogSnapshot, MAX_ERROR_SNIPPET_BYTES,
@@ -291,10 +287,14 @@ use failure_and_retry::{
     resolve_unified_pre_commit_failure, scheduler_attempt_timings, scheduler_wait_ms,
     selection_notes, should_repair_thinking_signature, truncate_utf8, with_no_retry_header,
 };
+pub use failure_and_retry::{
+    CLIENT_POOL_BUSY_MESSAGE, pool_busy_canonical, schedule_busy_retry_after,
+    summarize_schedule_error,
+};
 #[cfg(test)]
 use failure_and_retry::{
-    CLIENT_POOL_UNAVAILABLE_MESSAGE, emit_unified_pre_commit_attempt,
-    is_invalid_thinking_signature_400, resolve_unified_pre_commit_failure_inner,
+    emit_unified_pre_commit_attempt, is_invalid_thinking_signature_400,
+    resolve_unified_pre_commit_failure_inner,
 };
 use lifecycle::{
     ActiveLeaseHeartbeatGuard, CancelledUsageBilling, ClientCancelDropGuard, ClientCancelDropState,
@@ -304,13 +304,12 @@ use lifecycle::{
 pub(crate) use lifecycle::{KeepaliveTarget, StreamKeepalive};
 pub use lifecycle::{
     PreCommitKeepalivePlan, UnifiedIngress, effective_pre_commit_deadline_ms,
-    encode_pre_commit_stream_error, gemini_first_byte_budget_ms, keepalive_pre_commit_deadline_ms,
-    plan_pre_commit_keepalive,
+    encode_pre_commit_stream_error, keepalive_pre_commit_deadline_ms, plan_pre_commit_keepalive,
 };
 pub use pre_dispatch::selected_scope_account;
 pub use request_prep::{
-    EnabledTargetPlatforms, GeminiTransportOverride, UnifiedExecutionOutcome,
-    UnifiedRequestContext, apply_persona_hide_to_flat_usage, build_gemini_waf_config_from_routing,
+    GeminiTransportOverride, UnifiedExecutionOutcome, UnifiedRequestContext,
+    apply_persona_hide_to_flat_usage, build_gemini_waf_config_from_routing,
     build_redactor_from_routing, classify_model_family_and_virtual_pool,
     classify_model_family_for_request, extract_pinned_vm_id, is_count_tokens_enabled,
     is_panel_diagnostics_request, native_interactions_mask_enabled, request_vendor,
@@ -320,12 +319,13 @@ use request_prep::{
     apply_pool_prompt_policy_to_draft, build_health_probe_target, draft_has_video,
     eager_tool_streaming_enabled, effective_api_direct_cache_ttl, effective_target_model_family,
     estimate_anthropic_large_cold, estimate_value_tokens, extract_inbound_parent_session_id,
-    gemini_attempt_is_zero_mode, inbound_body_has_tools, pool_chain_supports_model_family,
-    populate_acp_extra_fields, proto_to_ir_cache_ttl, resolve_continuing_node_keys_for_family,
-    resolve_effective_prompt_mask_enabled, resolve_gemini_target_channel_plan,
-    resolve_pinned_node_key, resolve_proto_cache_ttl, resolve_risk_session_id,
-    resolve_slot_prompt_flags, resolve_target_channel, resolve_unified_scheduler_identity,
-    run_sanitizer_with_prefix_cache, third_party_request_has_zero_cache_signals,
+    gemini_attempt_is_zero_mode, inbound_body_has_tools, is_verified_client_background,
+    pool_chain_supports_model_family, populate_acp_extra_fields, proto_to_ir_cache_ttl,
+    resolve_continuing_node_keys_for_family, resolve_effective_prompt_mask_enabled,
+    resolve_gemini_target_channel_plan, resolve_pinned_node_key, resolve_proto_cache_ttl,
+    resolve_risk_session_id, resolve_slot_prompt_flags, resolve_target_channel,
+    resolve_unified_scheduler_identity, run_sanitizer_with_prefix_cache,
+    third_party_request_has_zero_cache_signals,
 };
 pub(crate) use request_prep::{
     codex_kernel_options_from_routing, collect_model_gated_nodes_for_request,
@@ -676,6 +676,11 @@ impl FailoverRunner {
             pre_dispatch::PreDispatchGateOutcome::ShortCircuit(outcome) => return Ok(outcome),
             pre_dispatch::PreDispatchGateOutcome::Continue(ready) => *ready,
         };
+        let exempt_refusal_writeback = is_auto_mode_classifier
+            || is_verified_client_background(
+                inbound_body_json,
+                facts.client_origin.is_verified_official_cc(),
+            );
         tracing::debug!(target: "gateway_dispatch::gated", request_id = %ctx.request_id);
 
         // Lives until this function returns; streaming tasks keep it through `inflight_token`.
@@ -821,6 +826,7 @@ impl FailoverRunner {
         let sched_model_owned = sched_model;
         let mut sched_model = sched_model_owned.as_ref();
         let mut shared_flat_opt: Option<Arc<NormalizedFlatRequest>> = None;
+        let mut shared_flat_direction: Option<&'static str> = None;
         let can_switch_next = |distinct_count: usize| -> bool {
             pinned_node_key.is_none()
                 && codex_slot_pin.is_none()
@@ -1247,12 +1253,6 @@ impl FailoverRunner {
                     )
                 };
             let mut target_channel = initial_target_channel;
-            // If the selected target channel belongs to a platform not enabled in
-            // `KIN_RUST_DATAPLANE_PLATFORMS` on the initial attempt, release lease and fall back to Node!
-            if attempt_idx == 1 && !ctx.enabled_platforms.allows_target_channel(target_channel) {
-                drop(active_lease);
-                return Ok(UnifiedExecutionOutcome::FallbackToNode);
-            }
             if ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesCompact
                 && target_channel != TargetChannel::GeminiCrag
             {
@@ -1626,6 +1626,25 @@ impl FailoverRunner {
 
             // Step 2: Parse & normalize once into `Arc<NormalizedFlatRequest>` (+ C4 async image materialization).
             tracing::debug!(target: "gateway_dispatch::slot_ready", request_id = %ctx.request_id);
+            let translation_scope = crate::prompt_translation::PromptTranslationScope {
+                claude_slot: matches!(
+                    target_channel,
+                    TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                ),
+                anthropic_inbound: inbound_proto == WireProtocol::Anthropic,
+                api_key_id: (!ctx.api_key.id.is_empty()).then_some(ctx.api_key.id.as_str()),
+                account_id: Some(node.node_id.as_str()),
+            };
+            // A failover may land on an account with another translation direction: the text
+            // written for the previous account must not reach it.
+            let direction = crate::prompt_translation::prompt_direction(
+                self.prompt_translator(),
+                translation_scope,
+            );
+            if direction != shared_flat_direction {
+                shared_flat_opt = None;
+                shared_flat_direction = direction;
+            }
             if shared_flat_opt.is_none() {
                 match self
                     .normalize_and_materialize_request(
@@ -1635,10 +1654,7 @@ impl FailoverRunner {
                         materialize_images_cfg,
                         deadline,
                         eff_deadline_ms,
-                        matches!(
-                            target_channel,
-                            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
-                        ),
+                        translation_scope,
                         &native_redactor,
                         redaction_enabled,
                     )
@@ -2877,12 +2893,13 @@ impl FailoverRunner {
                             Some(&err_text),
                         )
                     } else {
-                        let _ = apply_upstream_response_telemetry(
+                        let _ = apply_upstream_attempt_response_telemetry(
                             self.engine(),
                             node.node_key.clone(),
                             up_status,
                             &up_headers,
                             diagnostic_body,
+                            hop_started_ms,
                         );
                         None
                     };
@@ -3530,7 +3547,7 @@ impl FailoverRunner {
                         && !audio_unsupported
                         && !crag_local_validation
                         && !skip_gap_refusal
-                        && !is_auto_mode_classifier
+                        && !exempt_refusal_writeback
                         && let Some(risk_platform) = risk_platform
                     {
                         let risk_principal = RiskPrincipal::for_api_key(
@@ -3818,12 +3835,13 @@ impl FailoverRunner {
                         None,
                     )
                 } else {
-                    let _ = apply_upstream_response_telemetry(
+                    let _ = apply_upstream_attempt_response_telemetry(
                         self.engine(),
                         node.node_key.clone(),
                         up_status,
                         &up_headers,
                         None,
+                        hop_started_ms,
                     );
                     None
                 };
@@ -3988,7 +4006,7 @@ impl FailoverRunner {
                                             target_channel,
                                             is_official_aux,
                                             risk_platform: risk_platform
-                                                .filter(|_| !is_auto_mode_classifier),
+                                                .filter(|_| !exempt_refusal_writeback),
                                             attempt_outbound_epoch: attempt_outbound_epoch.as_str(),
                                             effective_pre_session_id: &effective_pre_session_id,
                                             effective_client_session_id:
@@ -4042,6 +4060,7 @@ impl FailoverRunner {
                                     self.engine(),
                                     &node.node_key,
                                     &pending,
+                                    Some(hop_started_ms),
                                 );
                                 let attempt_log = make_attempt_log(
                                     &diagnostics,
@@ -4198,7 +4217,7 @@ impl FailoverRunner {
                                         is_ephemeral_probe,
                                         is_gemini_compact,
                                         risk_platform: risk_platform
-                                            .filter(|_| !is_auto_mode_classifier),
+                                            .filter(|_| !exempt_refusal_writeback),
                                         session_id: &session_id,
                                         attempt_outbound_epoch: attempt_outbound_epoch.as_str(),
                                         effective_pre_session_id: &effective_pre_session_id,
@@ -4397,7 +4416,9 @@ impl FailoverRunner {
                                 target_channel,
                                 TargetChannel::GeminiCrag
                                     | TargetChannel::ApiDirect(WireProtocol::Gemini)
-                            ) {
+                            ) || (target_channel == TargetChannel::GoogleAiPlan
+                                && err.status == 503)
+                            {
                                 PendingAttemptFailure::from_gemini_canonical(
                                     err,
                                     quota_hdrs.clone(),
@@ -4427,6 +4448,7 @@ impl FailoverRunner {
                                 self.engine(),
                                 &node.node_key,
                                 &pending,
+                                Some(hop_started_ms),
                             );
                             let mut attempt_log = make_attempt_log(
                                 &diagnostics,
@@ -4801,6 +4823,7 @@ impl FailoverRunner {
                                 self.engine(),
                                 &node.node_key,
                                 &pending,
+                                Some(hop_started_ms),
                             );
                             let attempt_log = make_attempt_log(
                                 &diagnostics,
@@ -5115,7 +5138,7 @@ impl FailoverRunner {
                                 quota_hdrs,
                                 pending_read,
                                 raw_persona_hide,
-                                risk_platform: risk_platform.filter(|_| !is_auto_mode_classifier),
+                                risk_platform: risk_platform.filter(|_| !exempt_refusal_writeback),
                                 pre_dispatch,
                                 risk_principal,
                                 inbound_json,
@@ -5345,7 +5368,9 @@ impl FailoverRunner {
                                 target_channel,
                                 TargetChannel::GeminiCrag
                                     | TargetChannel::ApiDirect(WireProtocol::Gemini)
-                            ) {
+                            ) || (target_channel == TargetChannel::GoogleAiPlan
+                                && err.status == 503)
+                            {
                                 PendingAttemptFailure::from_gemini_canonical(
                                     err,
                                     quota_hdrs.clone(),
@@ -5375,6 +5400,7 @@ impl FailoverRunner {
                                 self.engine(),
                                 &node.node_key,
                                 &pending,
+                                Some(hop_started_ms),
                             );
                             let mut attempt_log = make_attempt_log(
                                 &diagnostics,
@@ -5713,7 +5739,7 @@ impl FailoverRunner {
                             history_complete: raw_previous.is_none(),
                             base_dirs,
                             base_tools,
-                            risk_platform: risk_platform.filter(|_| !is_auto_mode_classifier),
+                            risk_platform: risk_platform.filter(|_| !exempt_refusal_writeback),
                             pre_dispatch,
                             risk_principal,
                             inbound_json,

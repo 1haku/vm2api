@@ -87,6 +87,9 @@ pub struct ListInputs {
     /// [`AccountIndex`] over `account_snapshot.accounts`, built on the first lookup of a build so
     /// every slot's `find_account` is a hash probe instead of a scan of all accounts.
     pub account_index: std::sync::OnceLock<AccountIndex>,
+    /// [`ProxyIndex`] over `proxy_pool.proxies`, built on the first lookup of a build so every
+    /// slot's `merge_vm_proxy` is an O(1) hash probe instead of scanning 1000+ proxies twice.
+    pub proxy_index: std::sync::OnceLock<ProxyIndex>,
 }
 
 fn accounts(i: &ListInputs) -> &[Value] {
@@ -535,6 +538,70 @@ fn node_name_of(nodes: &[Value], id: &str) -> Value {
     }
 }
 
+/// First-seen positions of proxies by bound VM id and string proxy id, so [`merge_vm_proxy`]
+/// resolves each slot in O(1) instead of scanning every proxy and rebuilding `bound_vm_ids` per slot.
+#[derive(Clone, Debug, Default)]
+pub struct ProxyIndex {
+    len: usize,
+    by_vm: HashMap<String, usize>,
+    by_id: HashMap<String, usize>,
+}
+
+impl ProxyIndex {
+    pub fn new(proxies: &[Value]) -> Self {
+        let mut ix = Self {
+            len: proxies.len(),
+            by_vm: HashMap::with_capacity(proxies.len()),
+            by_id: HashMap::with_capacity(proxies.len()),
+        };
+        for (n, p) in proxies.iter().enumerate() {
+            for vid in bound_vm_ids(p) {
+                ix.by_vm.entry(vid).or_insert(n);
+            }
+            if let Some(Value::String(id)) = p.get("id") {
+                ix.by_id.entry(id.clone()).or_insert(n);
+            }
+        }
+        ix
+    }
+
+    pub fn find<'a>(
+        &self,
+        proxies: &'a [Value],
+        vid: &str,
+        id: Option<&Value>,
+    ) -> Option<&'a Value> {
+        if proxies.len() != self.len {
+            return find_proxy_linear(proxies, vid, id);
+        }
+        if !vid.is_empty()
+            && let Some(&n) = self.by_vm.get(vid)
+        {
+            return Some(&proxies[n]);
+        }
+        if truthy(id) {
+            if let Some(Value::String(s)) = id {
+                return self.by_id.get(s.as_str()).map(|&n| &proxies[n]);
+            }
+            return proxies.iter().find(|p| p.get("id") == id);
+        }
+        None
+    }
+}
+
+fn find_proxy_linear<'a>(proxies: &'a [Value], vid: &str, id: Option<&Value>) -> Option<&'a Value> {
+    proxies
+        .iter()
+        .find(|p| !vid.is_empty() && bound_vm_ids(p).contains(&vid.to_owned()))
+        .or_else(|| {
+            if truthy(id) {
+                proxies.iter().find(|p| p.get("id") == id)
+            } else {
+                None
+            }
+        })
+}
+
 /// `mergeVmProxy(v, poolSnap, { role, nodes })`.
 fn merge_vm_proxy(v: &Value, i: &ListInputs, role: &str) -> (Value, bool, bool) {
     let list = i
@@ -549,15 +616,9 @@ fn merge_vm_proxy(v: &Value, i: &ListInputs, role: &str) -> (Value, bool, bool) 
     let hit = if list.is_empty() {
         None
     } else {
-        list.iter()
-            .find(|p| !vid.is_empty() && bound_vm_ids(p).contains(&vid))
-            .or_else(|| {
-                if truthy(id) {
-                    list.iter().find(|p| p.get("id") == id)
-                } else {
-                    None
-                }
-            })
+        i.proxy_index
+            .get_or_init(|| ProxyIndex::new(list))
+            .find(list, &vid, id)
     };
     let base = v
         .get("proxy")
@@ -1781,10 +1842,27 @@ pub fn enrich_vm_with(
         q.get("last_probe").filter(|x| truthy(Some(x)))
     };
     let empty_obj = json!({});
+    let live_codex_reasons = at(live_node, "restrict_reasons")
+        .and_then(Value::as_array)
+        .filter(|_| is_codex);
+    let week_spent =
+        live_codex_reasons.is_some_and(|reasons| reasons.iter().any(|r| r == "quota_7d_exhausted"));
     let codex_eval_q = if is_codex {
+        // Only the scheduler knows whether fresh credits still cover a spent plan.
+        // Keep the actual meter reading for display when the gate has already lifted.
+        let weekly = match live_codex_reasons {
+            Some(_) if week_spent => json!(1.0),
+            Some(_) if number(Some(&u7)) >= 1.0 => Value::Null,
+            _ => u7.clone(),
+        };
+        let reset = live_reset_7d_ms
+            .map(num)
+            .or_else(|| coalesce(&[v.get("reset_7d"), at(codex_q, "reset_7d")]).cloned());
         json!({
             "utilization_5h": u5.clone(),
-            "utilization_7d": u7.clone(),
+            "utilization_7d": weekly,
+            "reset_7d": reset,
+            "status_7d": week_spent.then_some("rejected"),
         })
     } else {
         Value::Null
@@ -2059,8 +2137,11 @@ pub fn enrich_vm_with(
     let kernel_ready_slots = at(live_node, "kernel_ready_slots").and_then(Value::as_u64);
     let only_new_kernel_sessions =
         kernel_ready_slots == Some(0) && at(live_node, "kernel_busy") == Some(&Value::Bool(false));
-    let eff_restriction_until = match triad.get("restriction_until") {
-        Some(x) if !x.is_null() => x.clone(),
+    // The earliest retry of a concurrent short cooldown cannot restore a spent week.
+    let weekly_reset = live_reset_7d_ms.filter(|ms| week_spent && *ms > now);
+    let eff_restriction_until = match (weekly_reset, triad.get("restriction_until")) {
+        (Some(reset), _) => num(reset),
+        (_, Some(x)) if !x.is_null() => x.clone(),
         _ => {
             let n = number_or0(at(live_node, "restriction_until_ms"));
             if n > now { num(n) } else { Value::Null }
@@ -2760,6 +2841,7 @@ pub fn enrich_vm_with(
         Some("daily_session_limit" | "hourly_session_limit")
     );
     let restriction_text = match rr0.as_ref().and_then(Value::as_str) {
+        Some(_) if week_spent => json!("7 天额度已用尽"),
         Some("new_sessions_blocked") if triad_names_session_gate => triad_text(),
         Some(live_reason) => json!(restriction_text_for(live_reason)),
         None => triad_text(),
@@ -2771,7 +2853,9 @@ pub fn enrich_vm_with(
     .set("unavailable_text", or_null(&[two.get("unavailable_text")]))
     .set(
         "restriction_reason",
-        if kernel_limited {
+        if week_spent {
+            json!("quota_7d_exhausted")
+        } else if kernel_limited {
             or_null(&[rr0.as_ref(), triad.get("restriction_reason")])
         } else {
             or_null(&[triad.get("restriction_reason"), rr0.as_ref()])
@@ -2792,9 +2876,10 @@ pub fn enrich_vm_with(
         // A resident session can still reuse its own process in the latter case.
         "restriction_scope",
         {
-            if reasons
-                .iter()
-                .any(|r| r == "concurrency_full" || r == "rpm_full")
+            if week_spent
+                || reasons
+                    .iter()
+                    .any(|r| r == "concurrency_full" || r == "rpm_full")
                 || (kernel_limited && !only_new_kernel_sessions)
                 || triad.get("restriction_scope").and_then(Value::as_str) == Some("slot")
             {
@@ -3387,6 +3472,42 @@ mod codex_computer_profile_tests {
     }
 
     #[test]
+    fn codex_spent_week_uses_live_gate_and_reset_even_without_a_5h_window() {
+        let now = 1_800_000_000_000.0;
+        let reset = now + 86_400_000.0;
+        let vm = json!({
+            "id": "vm-c9", "platform": "openai", "codex": {}, "has_refresh": true,
+            "utilization_7d": 1.0, "reset_7d": reset,
+        });
+        let mut i = ListInputs::default();
+        i.live_nodes.insert(
+            "codex_vm:vm-c9".into(),
+            json!({
+                "availability_state": "available", "restricted": true,
+                "restrict_reasons": ["quota_gate_reached", "quota_7d_exhausted"],
+                "quota_util_7d_pct": 100, "quota_reset_7d_at_ms": reset,
+                "restriction_until_ms": now + 30_000.0,
+            }),
+        );
+        let out = enrich_vm(&vm, &i, "admin", now);
+        assert_eq!(out["availability"]["accept"], false);
+        assert_eq!(out["restriction_text"], "7 天额度已用尽");
+        assert_eq!(out["restriction_until"].as_f64(), Some(reset));
+
+        // A fresh credit balance can lift the live gate while stored utilization is still 100%.
+        i.live_nodes.insert(
+            "codex_vm:vm-c9".into(),
+            json!({
+                "availability_state": "available", "restricted": false, "restrict_reasons": [],
+                "quota_util_7d_pct": 100, "quota_reset_7d_at_ms": reset,
+            }),
+        );
+        let recovered = enrich_vm(&vm, &i, "admin", now);
+        assert_eq!(recovered["restricted"], false);
+        assert_eq!(recovered["availability"]["accept"], true);
+    }
+
+    #[test]
     fn vm_view_projects_health_verdict_mode_model_cooldowns_live_rpm_and_codex_sessions() {
         let now = 1_800_000_000_000.0;
         let mut i = ListInputs {
@@ -3626,5 +3747,53 @@ mod codex_computer_profile_tests {
         );
         assert!(i.account_index.get().is_some());
         assert_eq!(out["id"], "vm-2");
+    }
+
+    #[test]
+    fn proxy_index_matches_linear_lookup_for_bound_vm_and_proxy_id() {
+        let proxies = vec![
+            json!({ "id": "px-1", "bound_vm_id": "vm-1", "host": "1.1.1.1" }),
+            json!({ "id": "px-2", "bound_vm_ids": ["vm-2", "vm-3"], "host": "2.2.2.2" }),
+            json!({ "id": "px-2", "bound_vm_id": "vm-2", "host": "2.2.2.9" }),
+            json!({ "id": "px-free", "host": "3.3.3.3" }),
+            json!({ "id": 99, "host": "4.4.4.4" }),
+        ];
+        let ix = ProxyIndex::new(&proxies);
+        let cases: &[(&str, Option<Value>)] = &[
+            ("vm-1", None),
+            ("vm-2", Some(json!("px-free"))),
+            ("vm-3", None),
+            ("vm-unbound", Some(json!("px-free"))),
+            ("vm-dup-id", Some(json!("px-2"))),
+            ("vm-num-id", Some(json!(99))),
+            ("vm-miss", Some(json!("px-missing"))),
+            ("", Some(json!("px-1"))),
+            ("", None),
+        ];
+        for (vid, pid) in cases {
+            let scan = find_proxy_linear(&proxies, vid, pid.as_ref()).map(|p| p as *const Value);
+            let hit = ix
+                .find(&proxies, vid, pid.as_ref())
+                .map(|p| p as *const Value);
+            assert_eq!(hit, scan, "vid={vid:?} pid={pid:?}");
+        }
+        // Length mismatch falls back safely to linear lookup.
+        assert_eq!(
+            ix.find(&proxies[..2], "vm-2", None),
+            find_proxy_linear(&proxies[..2], "vm-2", None)
+        );
+        // Enriching a VM memoizes proxy_index on ListInputs.
+        let i = ListInputs {
+            proxy_pool: Some(json!({ "proxies": proxies })),
+            ..Default::default()
+        };
+        let out = enrich_vm(
+            &json!({ "id": "vm-3", "platform": "anthropic" }),
+            &i,
+            "admin",
+            0.0,
+        );
+        assert!(i.proxy_index.get().is_some());
+        assert_eq!(out["proxy"]["host"], "2.2.2.2");
     }
 }

@@ -87,7 +87,8 @@ node_preflight() {
   [ "$rc" = 0 ] || echo "Could not check the target image for old Node settings (exit $rc); continuing" >&2
 }
 
-# The .mjs helper of an image that predates the subcommands.
+# The .mjs helper of an image that predates the subcommands. Delete once switching to or from
+# v2.0.253 and older is no longer supported.
 ops_script() {
   for script in "/opt/vm2api/legacy/scripts/$1.mjs" "/opt/vm2api/scripts/$1.mjs"; do
     if docker exec "$CONTAINER" test -f "$script" >/dev/null 2>&1; then
@@ -516,7 +517,8 @@ except Exception as error:
     fi
     # Slot payloads through the new server (it alone holds the cluster links):
     # local slots take the new kernel/cli-node files, node slots move onto a
-    # rebuilt slot image, then every slot restarts kin-worker/kin-egress.
+    # rebuilt slot image, then exit helpers running an older program are
+    # rebuilt one at a time.
     # Older control-plane images may not carry the helper yet; retry on the
     # next image update instead of invalidating an otherwise verified upgrade.
     if ! FLEET_SERVICES=$(ops_command fleet-services); then

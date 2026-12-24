@@ -392,13 +392,6 @@ impl RuntimeViewStore {
         self.inner.poll_mtime_fallback();
     }
 
-    /// Manually upsert an `ApiEndpointRecord` into the in-memory view.
-    pub fn upsert_api_endpoint(&self, record: ApiEndpointRecord) {
-        self.inner
-            .api_endpoints
-            .insert(record.id.clone(), Arc::new(record));
-    }
-
     /// Load hydrated `api_endpoints` + `api_endpoint_keys` + `api_endpoint_models` asynchronously from DB.
     pub async fn refresh_api_endpoints_from_db(&self) -> Result<usize, StoreError> {
         let Some(ref db) = self.db else {
@@ -543,10 +536,6 @@ impl Drop for RuntimeViewStore {
 }
 
 impl RuntimeViewStore {
-    pub fn has_scope_accounts(&self) -> bool {
-        !self.inner.scope_accounts.load().is_empty()
-    }
-
     /// Publish the risk scope view of every slot account, keyed by node key.
     pub fn set_scope_accounts(&self, accounts: HashMap<String, Arc<serde_json::Value>>) {
         self.inner.scope_accounts.store(Arc::new(accounts));
@@ -2011,9 +2000,14 @@ async fn load_api_endpoints_pg(
     } else {
         "0"
     };
+    let mc_sel = if ep_cols.contains("max_concurrency") {
+        "max_concurrency"
+    } else {
+        "NULL::integer"
+    };
     let ep_sql = format!(
         "SELECT id, base_url, COALESCE(protocol, 'anthropic'), headers_json, body_policy,
-                COALESCE(disabled, 0), {prefix_sel}, {dc_sel}
+                COALESCE(disabled, 0), {prefix_sel}, {dc_sel}, {mc_sel}
          FROM api_endpoints
          ORDER BY priority DESC, created_at, id"
     );
@@ -2092,6 +2086,7 @@ async fn load_api_endpoints_pg(
         let disabled: i32 = r.get(5);
         let prefix: Option<String> = r.get(6);
         let disable_cooling: i32 = r.get(7);
+        let max_concurrency: Option<i32> = r.get(8);
         let headers: BTreeMap<String, String> = headers_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
@@ -2119,6 +2114,7 @@ async fn load_api_endpoints_pg(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
             model_aliases,
+            max_concurrency: max_concurrency.and_then(|n| u32::try_from(n).ok()),
         });
     }
     Ok(out)
