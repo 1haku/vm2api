@@ -1657,6 +1657,29 @@ mod tests {
             user_key.resolve_scheduler_owner_scope(false),
             (Some(CompactString::const_new("usr_customer_7")), true)
         );
+
+        // 6. Active subscription override sets tier_policy.owner_id = __platform__ and
+        // strict_tenant_only = false so shared slots match while owner_id stays intact for billing.
+        let mut sub_key = user_key.clone();
+        let map = sub_key
+            .tier_policy
+            .as_mut()
+            .and_then(|v| v.as_object_mut())
+            .expect("object tier_policy");
+        map.insert(
+            "owner_id".to_owned(),
+            serde_json::Value::String(PLATFORM_OWNER_SENTINEL.to_owned()),
+        );
+        map.insert(
+            "strict_tenant_only".to_owned(),
+            serde_json::Value::Bool(false),
+        );
+        assert_eq!(
+            sub_key.resolve_scheduler_owner_scope(false),
+            (Some(CompactString::const_new(PLATFORM_OWNER_SENTINEL)), false)
+        );
+        assert_eq!(sub_key.owner_id.as_deref(), Some("usr_customer_7"));
+        assert_eq!(sub_key.policy_str("permission_tier"), Some("platform"));
     }
 
     #[test]

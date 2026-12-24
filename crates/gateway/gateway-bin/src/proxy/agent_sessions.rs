@@ -117,7 +117,7 @@ async fn handle_agent_sessions_http_inner(
         );
     }
 
-    let api_key = match authenticate_and_check_quota(
+    let mut api_key = match authenticate_and_check_quota(
         &dp,
         state.rate_limiter.as_ref(),
         &parts.headers,
@@ -229,6 +229,87 @@ async fn handle_agent_sessions_http_inner(
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+
+    // Enforce custom RPM limits and subscription quota/concurrency before slot overlay/scheduling,
+    // and warm SubscriptionsScope synchronously so `scope_overlay()` sees the bound slots.
+    let sub_guard = if let Some(sub) = state.subscriptions.as_ref() {
+        let requested_out = body_json
+            .get("max_tokens")
+            .or_else(|| body_json.get("max_output_tokens"))
+            .or_else(|| body_json.get("max_completion_tokens"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(16_384);
+        let est_input_tok = (plain_bytes.len() as u64 / 4).max(1);
+        let est_cost = if !requested_model.is_empty() {
+            let pin = gateway_upstream::pricing::UnifiedPricingInput {
+                input_tokens: est_input_tok,
+                output_tokens: requested_out,
+                ..Default::default()
+            };
+            let breakdown = dp.price_catalog.calculate_cost(
+                &requested_model,
+                &pin,
+                1.0,
+                current_time_ms() as i64,
+            );
+            if breakdown.known {
+                breakdown.total_cost
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        match sub
+            .admit_request(
+                api_key.id.as_str(),
+                req_id.as_str(),
+                &requested_model,
+                false,
+                false,
+                est_cost,
+            )
+            .await
+        {
+            Ok(outcome) => {
+                if outcome.is_subscription {
+                    // Match shared slots (`vms.owner_user_id IS NULL`, mapped to `"__platform__"`
+                    // by `vm2-schedcfg`) while preserving `api_key.owner_id` for `usage_logs.user_id`.
+                    match api_key.tier_policy.as_mut() {
+                        Some(serde_json::Value::Object(map)) => {
+                            map.insert(
+                                "owner_id".to_owned(),
+                                serde_json::Value::String(
+                                    gateway_store::PLATFORM_OWNER_SENTINEL.to_owned(),
+                                ),
+                            );
+                            map.insert(
+                                "strict_tenant_only".to_owned(),
+                                serde_json::Value::Bool(false),
+                            );
+                        }
+                        _ => {
+                            api_key.tier_policy = Some(serde_json::json!({
+                                "owner_id": gateway_store::PLATFORM_OWNER_SENTINEL,
+                                "strict_tenant_only": false
+                            }));
+                        }
+                    }
+                }
+                outcome.guard
+            }
+            Err(err) => {
+                return localized_error_response(
+                    proto,
+                    err.status.as_u16(),
+                    err.code,
+                    err.message,
+                );
+            }
+        }
+    } else {
+        None
+    };
 
     // Filter eligible CRAG v2 slots (respecting api_key.allowed_vms when set).
     let overlay = dp
@@ -397,6 +478,7 @@ async fn handle_agent_sessions_http_inner(
     )> = None;
     let mut conc_permit_opt = Some(conc_permit);
     let mut inflight_opt = Some(inflight);
+    let mut sub_guard_opt = sub_guard;
 
     let agent_error_class_for_status = |st: u16| match st {
         429 => ErrorClass::RateLimit429,
@@ -1111,8 +1193,21 @@ async fn handle_agent_sessions_http_inner(
                 if let Ok(hv) = HeaderValue::from_str(&public_session_id) {
                     builder = builder.header("x-claude-code-session-id", hv);
                 }
+                let body_with_guard = if let Some(sg) = sub_guard_opt.take() {
+                    let data_stream = redaction.stream(stream_body).into_data_stream();
+                    Body::from_stream(futures_util::stream::unfold(
+                        (data_stream, sg),
+                        |(mut s, sg)| async move {
+                            futures_util::StreamExt::next(&mut s)
+                                .await
+                                .map(|item| (item, (s, sg)))
+                        },
+                    ))
+                } else {
+                    redaction.stream(stream_body)
+                };
                 return builder
-                    .body(redaction.stream(stream_body))
+                    .body(body_with_guard)
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
             Err(dispatch_err) => {
