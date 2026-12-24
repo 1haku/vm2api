@@ -506,7 +506,7 @@ async fn handle_gateway_request(
             .status(StatusCode::FOUND)
             .header(axum::http::header::LOCATION, "/console/#/login")
             .header(axum::http::header::CACHE_CONTROL, "no-store")
-            .body(Body::empty())
+            .body(axum::body::Body::empty())
             .unwrap_or_else(|_| StatusCode::FOUND.into_response());
     }
     if method == Method::GET && path == "/v1/meta" {
