@@ -35,8 +35,10 @@ import { Route as AuthenticatedProxiesRouteImport } from './routes/_authenticate
 import { Route as AuthenticatedRiskRouteImport } from './routes/_authenticated/risk'
 import { Route as AuthenticatedSpecsRouteImport } from './routes/_authenticated/specs'
 import { Route as AuthenticatedStatisticsRouteImport } from './routes/_authenticated/statistics'
+import { Route as AuthenticatedSubscriptionsRouteImport } from './routes/_authenticated/subscriptions'
 import { Route as AuthenticatedSystemRouteImport } from './routes/_authenticated/system'
 import { Route as AuthenticatedTodoRouteImport } from './routes/_authenticated/todo'
+import { Route as AuthenticatedUsageRecordsRouteImport } from './routes/_authenticated/usage-records'
 import { Route as AuthenticatedUsersRouteImport } from './routes/_authenticated/users'
 import { Route as AuthenticatedWrapRouteImport } from './routes/_authenticated/wrap'
 import { Route as AuthenticatedPoolsIndexRouteImport } from './routes/_authenticated/pools/index'
@@ -176,6 +178,12 @@ const AuthenticatedStatisticsRoute = AuthenticatedStatisticsRouteImport.update({
   path: '/statistics',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedSubscriptionsRoute =
+  AuthenticatedSubscriptionsRouteImport.update({
+    id: '/subscriptions',
+    path: '/subscriptions',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedSystemRoute = AuthenticatedSystemRouteImport.update({
   id: '/system',
   path: '/system',
@@ -186,6 +194,12 @@ const AuthenticatedTodoRoute = AuthenticatedTodoRouteImport.update({
   path: '/todo',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedUsageRecordsRoute =
+  AuthenticatedUsageRecordsRouteImport.update({
+    id: '/usage-records',
+    path: '/usage-records',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedUsersRoute = AuthenticatedUsersRouteImport.update({
   id: '/users',
   path: '/users',
@@ -256,8 +270,10 @@ export interface FileRoutesByFullPath {
   '/risk': typeof AuthenticatedRiskRoute
   '/specs': typeof AuthenticatedSpecsRoute
   '/statistics': typeof AuthenticatedStatisticsRoute
+  '/subscriptions': typeof AuthenticatedSubscriptionsRoute
   '/system': typeof AuthenticatedSystemRoute
   '/todo': typeof AuthenticatedTodoRoute
+  '/usage-records': typeof AuthenticatedUsageRecordsRoute
   '/users': typeof AuthenticatedUsersRoute
   '/wrap': typeof AuthenticatedWrapRoute
   '/pools/$poolId': typeof AuthenticatedPoolsPoolIdRoute
@@ -292,8 +308,10 @@ export interface FileRoutesByTo {
   '/risk': typeof AuthenticatedRiskRoute
   '/specs': typeof AuthenticatedSpecsRoute
   '/statistics': typeof AuthenticatedStatisticsRoute
+  '/subscriptions': typeof AuthenticatedSubscriptionsRoute
   '/system': typeof AuthenticatedSystemRoute
   '/todo': typeof AuthenticatedTodoRoute
+  '/usage-records': typeof AuthenticatedUsageRecordsRoute
   '/users': typeof AuthenticatedUsersRoute
   '/wrap': typeof AuthenticatedWrapRoute
   '/': typeof AuthenticatedIndexRoute
@@ -331,8 +349,10 @@ export interface FileRoutesById {
   '/_authenticated/risk': typeof AuthenticatedRiskRoute
   '/_authenticated/specs': typeof AuthenticatedSpecsRoute
   '/_authenticated/statistics': typeof AuthenticatedStatisticsRoute
+  '/_authenticated/subscriptions': typeof AuthenticatedSubscriptionsRoute
   '/_authenticated/system': typeof AuthenticatedSystemRoute
   '/_authenticated/todo': typeof AuthenticatedTodoRoute
+  '/_authenticated/usage-records': typeof AuthenticatedUsageRecordsRoute
   '/_authenticated/users': typeof AuthenticatedUsersRoute
   '/_authenticated/wrap': typeof AuthenticatedWrapRoute
   '/_authenticated/': typeof AuthenticatedIndexRoute
@@ -371,8 +391,10 @@ export interface FileRouteTypes {
     | '/risk'
     | '/specs'
     | '/statistics'
+    | '/subscriptions'
     | '/system'
     | '/todo'
+    | '/usage-records'
     | '/users'
     | '/wrap'
     | '/pools/$poolId'
@@ -407,8 +429,10 @@ export interface FileRouteTypes {
     | '/risk'
     | '/specs'
     | '/statistics'
+    | '/subscriptions'
     | '/system'
     | '/todo'
+    | '/usage-records'
     | '/users'
     | '/wrap'
     | '/'
@@ -445,8 +469,10 @@ export interface FileRouteTypes {
     | '/_authenticated/risk'
     | '/_authenticated/specs'
     | '/_authenticated/statistics'
+    | '/_authenticated/subscriptions'
     | '/_authenticated/system'
     | '/_authenticated/todo'
+    | '/_authenticated/usage-records'
     | '/_authenticated/users'
     | '/_authenticated/wrap'
     | '/_authenticated/'
@@ -650,6 +676,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedStatisticsRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/subscriptions': {
+      id: '/_authenticated/subscriptions'
+      path: '/subscriptions'
+      fullPath: '/subscriptions'
+      preLoaderRoute: typeof AuthenticatedSubscriptionsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/system': {
       id: '/_authenticated/system'
       path: '/system'
@@ -662,6 +695,13 @@ declare module '@tanstack/react-router' {
       path: '/todo'
       fullPath: '/todo'
       preLoaderRoute: typeof AuthenticatedTodoRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/usage-records': {
+      id: '/_authenticated/usage-records'
+      path: '/usage-records'
+      fullPath: '/usage-records'
+      preLoaderRoute: typeof AuthenticatedUsageRecordsRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/users': {
@@ -744,8 +784,10 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedRiskRoute: typeof AuthenticatedRiskRoute
   AuthenticatedSpecsRoute: typeof AuthenticatedSpecsRoute
   AuthenticatedStatisticsRoute: typeof AuthenticatedStatisticsRoute
+  AuthenticatedSubscriptionsRoute: typeof AuthenticatedSubscriptionsRoute
   AuthenticatedSystemRoute: typeof AuthenticatedSystemRoute
   AuthenticatedTodoRoute: typeof AuthenticatedTodoRoute
+  AuthenticatedUsageRecordsRoute: typeof AuthenticatedUsageRecordsRoute
   AuthenticatedUsersRoute: typeof AuthenticatedUsersRoute
   AuthenticatedWrapRoute: typeof AuthenticatedWrapRoute
   AuthenticatedIndexRoute: typeof AuthenticatedIndexRoute
@@ -778,8 +820,10 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedRiskRoute: AuthenticatedRiskRoute,
   AuthenticatedSpecsRoute: AuthenticatedSpecsRoute,
   AuthenticatedStatisticsRoute: AuthenticatedStatisticsRoute,
+  AuthenticatedSubscriptionsRoute: AuthenticatedSubscriptionsRoute,
   AuthenticatedSystemRoute: AuthenticatedSystemRoute,
   AuthenticatedTodoRoute: AuthenticatedTodoRoute,
+  AuthenticatedUsageRecordsRoute: AuthenticatedUsageRecordsRoute,
   AuthenticatedUsersRoute: AuthenticatedUsersRoute,
   AuthenticatedWrapRoute: AuthenticatedWrapRoute,
   AuthenticatedIndexRoute: AuthenticatedIndexRoute,

@@ -50,7 +50,7 @@ describe('sidebar permissions', () => {
     expect(homePathFor(['vm', 'keys'], true)).toBe('/todo')
     expect(homePathFor(['overview', 'logs'], true)).toBe('/overview')
     expect(homePathFor(['keys', 'logs'], true)).toBe('/logs')
-    expect(homePathFor([], true)).toBe('/welcome')
+    expect(homePathFor([], true)).toBe('/login')
   })
 
   it('shows nothing until /me arrives and nothing for an unknown role', () => {
