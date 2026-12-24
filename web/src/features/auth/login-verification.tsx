@@ -13,7 +13,9 @@ async function exchange(payload: object, signal: AbortSignal) {
   })
   const result = await response.json()
   if (!response.ok) throw new Error(result.error?.message || '验证服务暂不可用')
-  return result
+  return result && typeof result === 'object' && 'data' in result && result.data
+    ? result.data
+    : result
 }
 
 export function LoginVerification({
