@@ -377,7 +377,7 @@ async fn handle_images_inner(
         }
     }
 
-    let (api_key, rpm_reservation) = match authenticate_and_gate_quota_bounded(
+    let (mut api_key, rpm_reservation) = match authenticate_and_gate_quota_bounded(
         dp,
         &state.handover,
         state.rate_limiter.as_ref(),
@@ -408,7 +408,19 @@ async fn handle_images_inner(
             )
             .await
         {
-            Ok(g) => g,
+            Ok(outcome) => {
+                if outcome.is_subscription {
+                    match api_key.tier_policy.as_mut() {
+                        Some(serde_json::Value::Object(map)) => {
+                            map.insert("strict_tenant_only".to_owned(), serde_json::Value::Bool(false));
+                        }
+                        _ => {
+                            api_key.tier_policy = Some(serde_json::json!({ "strict_tenant_only": false }));
+                        }
+                    }
+                }
+                outcome.guard
+            }
             Err(err) => {
                 if let Some(reservation) = rpm_reservation {
                     rollback_rpm_bounded(

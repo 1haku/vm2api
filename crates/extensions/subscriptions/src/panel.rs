@@ -33,6 +33,12 @@ pub struct SubscriptionsExtension {
     pending: Arc<parking_lot::Mutex<HashMap<String, (String, f64)>>>,
 }
 
+/// Result of `SubscriptionsExtension::admit_request`.
+pub struct AdmitOutcome {
+    pub guard: Option<AdmissionGuard>,
+    pub is_subscription: bool,
+}
+
 /// RAII guard for an admitted subscription request reservation.
 /// If `settle_from_usage_log` has not claimed this `request_id` before drop,
 /// the guard asynchronously releases the reservation row in PostgreSQL.
@@ -97,9 +103,9 @@ impl SubscriptionsExtension {
         is_image: bool,
         is_count_tokens: bool,
         estimated_base_cost_usd: f64,
-    ) -> Result<Option<AdmissionGuard>, SubError> {
+    ) -> Result<AdmitOutcome, SubError> {
         let Some(meta) = self.repo.lookup_key_meta(key_id).await? else {
-            return Ok(None);
+            return Ok(AdmitOutcome { guard: None, is_subscription: false });
         };
         if is_image && meta.role != "admin" {
             let allowed = match meta.user_id.as_deref() {
@@ -120,7 +126,7 @@ impl SubscriptionsExtension {
         }
         if !meta.is_subscription {
             self.scope.put_key_slots(key_id, None);
-            return Ok(None);
+            return Ok(AdmitOutcome { guard: None, is_subscription: false });
         }
         if is_count_tokens {
             let slots = match meta.user_id.as_deref() {
@@ -128,7 +134,7 @@ impl SubscriptionsExtension {
                 None => Some(Vec::new()),
             };
             self.scope.put_key_slots(key_id, slots);
-            return Ok(None);
+            return Ok(AdmitOutcome { guard: None, is_subscription: true });
         }
         let res = self
             .repo
@@ -138,11 +144,14 @@ impl SubscriptionsExtension {
         self.pending
             .lock()
             .insert(request_id.to_string(), (res.subscription_id, res.rate_multiplier));
-        Ok(Some(AdmissionGuard {
-            request_id: request_id.to_string(),
-            repo: self.repo.clone(),
-            pending: Arc::clone(&self.pending),
-        }))
+        Ok(AdmitOutcome {
+            guard: Some(AdmissionGuard {
+                request_id: request_id.to_string(),
+                repo: self.repo.clone(),
+                pending: Arc::clone(&self.pending),
+            }),
+            is_subscription: true,
+        })
     }
 
     /// Claim and settle a completed subscription request from the `LogSink`.

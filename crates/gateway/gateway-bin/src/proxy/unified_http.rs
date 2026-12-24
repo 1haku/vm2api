@@ -514,7 +514,7 @@ async fn handle_unified_http_inner(
 
     tracing::debug!(target: "gateway_dispatch::auth_start", request_id = %req_id);
     let consume_rpm = !endpoint_kind.is_count_tokens();
-    let (api_key, rpm_reservation, ingress_permit) = match authenticate_and_gate_quota_inner(
+    let (mut api_key, rpm_reservation, ingress_permit) = match authenticate_and_gate_quota_inner(
         dp,
         state.rate_limiter.as_ref(),
         &parts.headers,
@@ -544,6 +544,97 @@ async fn handle_unified_http_inner(
     };
 
     tracing::debug!(target: "gateway_dispatch::admitted", request_id = %req_id);
+    // Enforce custom image permission, RPM limits, and subscription quota/concurrency before dispatch.
+    let sub_guard = if let Some(sub) = state.subscriptions.as_ref() {
+        let parsed_body = serde_json::from_slice::<serde_json::Value>(&plain_bytes).ok();
+        let req_model = parsed_body
+            .as_ref()
+            .and_then(|v| v.get("model"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let requested_out = parsed_body
+            .as_ref()
+            .and_then(|v| {
+                v.get("max_tokens")
+                    .or_else(|| v.get("max_output_tokens"))
+                    .or_else(|| v.get("max_completion_tokens"))
+            })
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(16_384);
+        let est_input_tok = (plain_bytes.len() as u64 / 4).max(1);
+        let est_cost = if !req_model.is_empty() && !endpoint_kind.is_count_tokens() {
+            let pin = gateway_upstream::pricing::UnifiedPricingInput {
+                input_tokens: est_input_tok,
+                output_tokens: requested_out,
+                ..Default::default()
+            };
+            let breakdown = dp.price_catalog.calculate_cost(
+                &req_model,
+                &pin,
+                1.0,
+                super::current_time_ms() as i64,
+            );
+            if breakdown.known {
+                breakdown.total_cost
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        match sub
+            .admit_request(
+                api_key.id.as_str(),
+                req_id.as_str(),
+                &req_model,
+                false,
+                endpoint_kind.is_count_tokens(),
+                est_cost,
+            )
+            .await
+        {
+            Ok(outcome) => {
+                if outcome.is_subscription {
+                    // Shared subscription slots have owner_user_id=NULL while the caller's
+                    // API key carries their user_id. Relax strict_tenant_only so the scheduler
+                    // allows the shared slot (still pinned by SubscriptionsScope) while keeping
+                    // api_key.owner_id intact for usage_logs.user_id.
+                    match api_key.tier_policy.as_mut() {
+                        Some(serde_json::Value::Object(map)) => {
+                            map.insert("strict_tenant_only".to_owned(), serde_json::Value::Bool(false));
+                        }
+                        _ => {
+                            api_key.tier_policy = Some(serde_json::json!({ "strict_tenant_only": false }));
+                        }
+                    }
+                }
+                outcome.guard
+            }
+            Err(err) => {
+                if let Some(reservation) = rpm_reservation {
+                    rollback_rpm_bounded(
+                        dp,
+                        &state.handover,
+                        api_key.id.as_str(),
+                        reservation,
+                        pre_auth_deadline,
+                    )
+                    .await;
+                }
+                return localized_error_response(
+                    proto,
+                    err.status.as_u16(),
+                    err.code,
+                    err.message,
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     let panel_diagnostics =
         gateway_upstream::is_panel_diagnostics_request(&api_key, &parts.headers);
     let mut ingress = gateway_upstream::UnifiedIngress::from(UnifiedRequestContext {
@@ -654,82 +745,6 @@ async fn handle_unified_http_inner(
                 );
             }
         }
-    };
-
-    // Enforce custom image permission, RPM limits, and subscription quota/concurrency before dispatch.
-    let sub_guard = if let Some(sub) = state.subscriptions.as_ref() {
-        let sub_key_id = api_key.id.clone();
-        let (req_model, requested_out) = if let Some(v) = ingress.raw_json() {
-            let model = v
-                .get("model")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .unwrap_or("")
-                .to_owned();
-            let out = v
-                .get("max_tokens")
-                .or_else(|| v.get("max_output_tokens"))
-                .or_else(|| v.get("max_completion_tokens"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(16_384);
-            (model, out)
-        } else {
-            (String::new(), 16_384)
-        };
-        let est_input_tok = (plain_bytes.len() as u64 / 4).max(1);
-        let est_cost = if !req_model.is_empty() && !endpoint_kind.is_count_tokens() {
-            let pin = gateway_upstream::pricing::UnifiedPricingInput {
-                input_tokens: est_input_tok,
-                output_tokens: requested_out,
-                ..Default::default()
-            };
-            let breakdown = dp.price_catalog.calculate_cost(
-                &req_model,
-                &pin,
-                1.0,
-                super::current_time_ms() as i64,
-            );
-            if breakdown.known {
-                breakdown.total_cost
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
-        match sub
-            .admit_request(
-                sub_key_id.as_str(),
-                req_id.as_str(),
-                &req_model,
-                false,
-                endpoint_kind.is_count_tokens(),
-                est_cost,
-            )
-            .await
-        {
-            Ok(guard) => guard,
-            Err(err) => {
-                if let Some(reservation) = rpm_reservation {
-                    rollback_rpm_bounded(
-                        dp,
-                        &state.handover,
-                        sub_key_id.as_str(),
-                        reservation,
-                        req_deadline,
-                    )
-                    .await;
-                }
-                return localized_error_response(
-                    proto,
-                    err.status.as_u16(),
-                    err.code,
-                    err.message,
-                );
-            }
-        }
-    } else {
-        None
     };
 
     tracing::debug!(target: "gateway_dispatch::conc_end", request_id = %req_id);
