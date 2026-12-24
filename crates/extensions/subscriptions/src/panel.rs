@@ -473,6 +473,17 @@ impl PanelExtension for SubscriptionsExtension {
         meta: &RequestMeta,
         request: &mut Request,
     ) -> Option<Response> {
+        if meta.method == "GET" && meta.path == "/api/panel/login-config" {
+            return Some(ok(self.captcha.public_config()));
+        }
+        if meta.method == "POST" && meta.path == "/api/panel/login/challenge" {
+            let body_bytes = match axum::body::to_bytes(std::mem::replace(request.body_mut(), Body::empty()), 64 * 1024).await {
+                Ok(b) => b,
+                Err(_) => return Some(SubError::bad("请求体无效或过大").into_response()),
+            };
+            let parsed: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+            return Some(self.captcha.challenge(meta.remote_addr.as_deref(), &parsed).await);
+        }
         if meta.method == "POST" && meta.path == "/api/panel/login" {
             let body_bytes = match axum::body::to_bytes(std::mem::replace(request.body_mut(), Body::empty()), 64 * 1024).await {
                 Ok(b) => b,
