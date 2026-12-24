@@ -13,7 +13,7 @@ vi.mock('sonner', () => ({ toast: { error: toastError } }))
 const TENANT: MeResponse = {
   user: 'tenant',
   role: 'user',
-  views: ['vm', 'proxies', 'keys', 'billing', 'logs', 'statistics'],
+  views: ['subscriptions', 'usage-records', 'keys', 'statistics'],
 }
 const SUPER: MeResponse = {
   user: 'ops',
@@ -72,16 +72,14 @@ function meResponse(status: number, body: unknown) {
 describe('panel route guard', () => {
   it('lets a role into its pages and their sub-routes', async () => {
     const queryClient = client(TENANT)
-    await expect(guard(queryClient, '/vm')).resolves.toEqual(TENANT)
-    await expect(guard(queryClient, '/vm/vm-01?tab=usage')).resolves.toEqual(
-      TENANT
-    )
+    await expect(guard(queryClient, '/subscriptions')).resolves.toEqual(TENANT)
+    await expect(guard(queryClient, '/keys')).resolves.toEqual(TENANT)
     expect(toastError).not.toHaveBeenCalled()
   })
 
   it('sends a blocked page to the role home with one warning', async () => {
     const options = await redirectOf(guard(client(TENANT), '/users'))
-    expect(options).toMatchObject({ to: '/vm', replace: true })
+    expect(options).toMatchObject({ to: '/subscriptions', replace: true })
     expect(toastError).toHaveBeenCalledTimes(1)
     expect(toastError).toHaveBeenCalledWith('无权访问该页面', {
       id: 'panel-route-forbidden',
@@ -95,13 +93,13 @@ describe('panel route guard', () => {
 
   it('stays quiet while preloading a link', async () => {
     const options = await redirectOf(guard(client(TENANT), '/wrap', true))
-    expect(options).toMatchObject({ to: '/vm' })
+    expect(options).toMatchObject({ to: '/subscriptions' })
     expect(toastError).not.toHaveBeenCalled()
   })
 
   it('moves roles without 总览 from the console entry without a warning', async () => {
     const options = await redirectOf(guard(client(TENANT), '/overview'))
-    expect(options).toMatchObject({ to: '/vm' })
+    expect(options).toMatchObject({ to: '/subscriptions' })
     expect(toastError).not.toHaveBeenCalled()
     await expect(guard(client(SUPER), '/overview')).resolves.toEqual(SUPER)
   })
@@ -125,7 +123,7 @@ describe('panel route guard', () => {
 
     answer(meResponse(200, TENANT))
     await expect(pending).resolves.toEqual(FETCHED_TENANT)
-    await expect(guard(queryClient, '/proxies')).resolves.toEqual(
+    await expect(guard(queryClient, '/usage-records')).resolves.toEqual(
       FETCHED_TENANT
     )
     expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -169,7 +167,9 @@ describe('panel route guard', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     const queryClient = client()
-    await expect(guard(queryClient, '/vm')).resolves.toEqual(FETCHED_TENANT)
+    await expect(guard(queryClient, '/subscriptions')).resolves.toEqual(
+      FETCHED_TENANT
+    )
     await expect(guard(queryClient, '/keys')).resolves.toEqual(FETCHED_TENANT)
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
@@ -358,8 +358,14 @@ describe('panel route guard', () => {
 })
 
 describe('panel route guard fails closed', () => {
-  it('adds lifecycles for roles with vm when /me is fetched', () => {
-    expect(FETCHED_TENANT.views).toContain('lifecycles')
+  it('pins user views and adds lifecycles for super/admin with vm when /me is fetched', () => {
+    expect(FETCHED_TENANT.views).toEqual([
+      'subscriptions',
+      'usage-records',
+      'keys',
+      'statistics',
+    ])
+    expect(FETCHED_SUPER.views).toContain('lifecycles')
     expect(normalizeMe({ user: 'a', role: 'admin' })).toEqual({
       user: 'a',
       role: 'admin',
@@ -387,7 +393,7 @@ describe('panel route guard fails closed', () => {
 
   it('compares case-folded paths so /USERS cannot bypass the table', async () => {
     const options = await redirectOf(guard(client(TENANT), '/USERS'))
-    expect(options).toMatchObject({ to: '/vm', replace: true })
+    expect(options).toMatchObject({ to: '/subscriptions', replace: true })
   })
 
   it('does not warn on a case-variant console entry', async () => {

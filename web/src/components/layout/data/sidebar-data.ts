@@ -120,9 +120,9 @@ export function visibleNavGroups(
   return navGroupsFor(normalizeMeViews(me.role, me.views))
 }
 
-/** Landing page for a role: 总览, else 虚拟机, else its first sidebar page. */
+/** Landing page for a role: 总览, else 我的订阅, else 虚拟机, else its first sidebar page. */
 export function homePathFor(views?: readonly string[] | null): string {
-  const preferred = ['/overview', '/vm'].find((path) =>
+  const preferred = ['/overview', '/subscriptions', '/vm'].find((path) =>
     canOpenPath(views, path)
   )
   if (preferred) return preferred

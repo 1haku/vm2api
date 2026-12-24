@@ -242,11 +242,17 @@ describe('canonical paths and view ids', () => {
 })
 
 describe('normalizeMeViews', () => {
-  it('keeps a server without role tables unrestricted for core roles', () => {
-    for (const role of ['admin', 'super', 'user']) {
+  it('keeps a server without role tables unrestricted for admin/super and pins user views', () => {
+    for (const role of ['admin', 'super']) {
       expect(normalizeMeViews(role, undefined)).toBeUndefined()
       expect(normalizeMeViews(role, null)).toBeUndefined()
     }
+    expect(normalizeMeViews('user', undefined)).toEqual([
+      'subscriptions',
+      'usage-records',
+      'keys',
+      'statistics',
+    ])
   })
 
   it('fails closed for missing or unknown roles whatever views arrive', () => {
@@ -261,11 +267,12 @@ describe('normalizeMeViews', () => {
     expect(normalizeMeViews('admin', [1, '', null])).toEqual([])
   })
 
-  it('canonicalises, dedupes, and lets lifecycles follow vm', () => {
+  it('canonicalises, dedupes, pins user views, and lets lifecycles follow vm', () => {
     expect(normalizeMeViews('user', ['/vm', 'vm', 'keys'])).toEqual([
-      'vm',
+      'subscriptions',
+      'usage-records',
       'keys',
-      'lifecycles',
+      'statistics',
     ])
     expect(normalizeMeViews('super', ['logs'])).toEqual(['logs'])
     expect(normalizeMeViews('admin', ['vm', 'lifecycles'])).toEqual([

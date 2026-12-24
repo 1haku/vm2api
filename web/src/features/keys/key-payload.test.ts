@@ -220,7 +220,7 @@ describe('API key payload', () => {
     expect(() => keyPayload(empty, admin)).toThrow('平台或分组池')
   })
 
-  it('never sends admin-only fields for a normal user', () => {
+  it('never sends admin-only fields for a normal user (except subscription group_id)', () => {
     const body = keyPayload(
       {
         ...keyDraftOf(),
@@ -230,11 +230,11 @@ describe('API key payload', () => {
       },
       { isAdmin: false }
     )
+    expect(body).toHaveProperty('group_id', 2)
     for (const field of [
       'allowed_pool_ids',
       'default_pool_id',
       'owner_id',
-      'group_id',
       'device_id_trust',
     ])
       expect(body).not.toHaveProperty(field)
