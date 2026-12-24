@@ -123,31 +123,48 @@ impl GatewayRuntimeMeta {
 }
 
 /// Wraps a `LogSink` so completed requests settle their subscription ledger rows.
+/// Uses `OnceLock` so `FailoverRunner` and `GatewayDataPlane` share the exact same
+/// sink instance before the control plane finishes mounting `SubscriptionsExtension`.
 pub struct SubscriptionSettlingLogSink {
     inner: Arc<dyn LogSink>,
-    subscriptions: Arc<vm2_ext_subscriptions::SubscriptionsExtension>,
+    subscriptions: std::sync::OnceLock<Arc<vm2_ext_subscriptions::SubscriptionsExtension>>,
 }
 
 impl SubscriptionSettlingLogSink {
+    pub fn new_unbound(inner: Arc<dyn LogSink>) -> Self {
+        Self {
+            inner,
+            subscriptions: std::sync::OnceLock::new(),
+        }
+    }
+
     pub fn new(
         inner: Arc<dyn LogSink>,
         subscriptions: Arc<vm2_ext_subscriptions::SubscriptionsExtension>,
     ) -> Self {
+        let lock = std::sync::OnceLock::new();
+        let _ = lock.set(subscriptions);
         Self {
             inner,
-            subscriptions,
+            subscriptions: lock,
         }
+    }
+
+    pub fn bind(&self, subscriptions: Arc<vm2_ext_subscriptions::SubscriptionsExtension>) {
+        let _ = self.subscriptions.set(subscriptions);
     }
 }
 
 #[async_trait::async_trait]
 impl LogSink for SubscriptionSettlingLogSink {
     fn enqueue_usage(&self, row: gateway_store::UsageLogRow) {
-        self.subscriptions.settle_from_usage_log(
-            &row.request_id,
-            row.total_cost.unwrap_or(0.0),
-            row.actual_cost,
-        );
+        if let Some(sub) = self.subscriptions.get() {
+            sub.settle_from_usage_log(
+                &row.request_id,
+                row.total_cost.unwrap_or(0.0),
+                row.actual_cost,
+            );
+        }
         self.inner.enqueue_usage(row);
     }
     fn record_live_recent(&self, row: &gateway_store::UsageLogRow, completed_at_ms: u64) {

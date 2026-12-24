@@ -3725,6 +3725,7 @@ pub struct WiredGatewayRuntime {
     codex_runtime_list_cache_invalidator: Arc<OnceLock<CodexRuntimeListCacheInvalidator>>,
     codex_degraded_monitor:
         Arc<OnceLock<Arc<vm2_monitors::openai_degraded::OpenAiDegradedMonitor>>>,
+    subscription_log_sink: Arc<crate::proxy::SubscriptionSettlingLogSink>,
     shutdown_tx: watch::Sender<bool>,
     bg_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
     task_names: Vec<&'static str>,
@@ -3916,11 +3917,16 @@ impl WiredGatewayRuntime {
         // Off until the panel settings say otherwise; the control plane loads them later.
         let translation = crate::cp_wire::plugins::new_translation_engine();
 
+        let subscription_log_sink = Arc::new(crate::proxy::SubscriptionSettlingLogSink::new_unbound(
+            store.logs.clone(),
+        ));
+        let settling_log_sink: Arc<dyn gateway_store::LogSink> =
+            Arc::clone(&subscription_log_sink) as Arc<dyn gateway_store::LogSink>;
         let mut failover_builder = FailoverRunner::new(
             Arc::clone(&engine),
             store.auth.clone(),
             store.runtime_view.clone(),
-            store.logs.clone(),
+            Arc::clone(&settling_log_sink),
             Arc::clone(&pre_dispatch),
             Arc::clone(&crag_client),
             api_direct_client,
@@ -3953,7 +3959,7 @@ impl WiredGatewayRuntime {
             fleet_store: store.runtime_view.clone(),
             pre_dispatch,
             failover,
-            log_sink: store.logs.clone(),
+            log_sink: settling_log_sink,
             agent_sessions: Arc::clone(&agent_sessions),
             price_catalog: Arc::clone(&price_catalog),
             direct_dialer: Arc::clone(&direct_dialer),
@@ -4482,6 +4488,7 @@ impl WiredGatewayRuntime {
             anthropic_quota_sink,
             codex_runtime_list_cache_invalidator,
             codex_degraded_monitor,
+            subscription_log_sink,
             shutdown_tx,
             bg_tasks,
             task_names,
@@ -4559,6 +4566,15 @@ impl WiredGatewayRuntime {
         if let Some(ref controller) = self.rust_topology_controller {
             controller.attach_live_sources(live);
         }
+    }
+
+    /// Bind the subscriptions extension to the shared `SubscriptionSettlingLogSink` used by both
+    /// `FailoverRunner` and `GatewayDataPlane` so every completed request settles its ledger row.
+    pub fn attach_subscriptions(
+        &self,
+        sub: Arc<vm2_ext_subscriptions::SubscriptionsExtension>,
+    ) {
+        self.subscription_log_sink.bind(sub);
     }
 
     /// Borrow the process-wide `Vm2RiskEngine` (shared 16-lane `RiskWriter` + `RiskIndex`).

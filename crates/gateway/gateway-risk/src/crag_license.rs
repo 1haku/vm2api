@@ -1691,12 +1691,22 @@ fn load_verified_device(
     Ok(device)
 }
 
-fn target_arch() -> &'static str {
-    if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "amd64"
+fn target_arch_for(override_env: Option<&str>, is_aarch64: bool) -> &'static str {
+    if let Some(raw) = override_env {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "amd64" | "x86_64" | "x64" => return "amd64",
+            "arm64" | "aarch64" => return "arm64",
+            _ => {}
+        }
     }
+    if is_aarch64 { "arm64" } else { "amd64" }
+}
+
+fn target_arch() -> &'static str {
+    target_arch_for(
+        std::env::var("KIN_CRAG_ARCH").ok().as_deref(),
+        cfg!(target_arch = "aarch64"),
+    )
 }
 
 fn installed_crag_v2_root(project_root: &Path, vm_id: &str) -> Option<PathBuf> {
@@ -2949,5 +2959,16 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn target_arch_honors_kin_crag_arch_override() {
+        assert_eq!(target_arch_for(Some("amd64"), true), "amd64");
+        assert_eq!(target_arch_for(Some("x86_64"), true), "amd64");
+        assert_eq!(target_arch_for(Some("arm64"), false), "arm64");
+        assert_eq!(target_arch_for(Some("aarch64"), false), "arm64");
+        assert_eq!(target_arch_for(Some("invalid"), true), "arm64");
+        assert_eq!(target_arch_for(None, true), "arm64");
+        assert_eq!(target_arch_for(None, false), "amd64");
     }
 }
