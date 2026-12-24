@@ -597,16 +597,28 @@ async fn handle_unified_http_inner(
         {
             Ok(outcome) => {
                 if outcome.is_subscription {
-                    // Shared subscription slots have owner_user_id=NULL while the caller's
-                    // API key carries their user_id. Relax strict_tenant_only so the scheduler
-                    // allows the shared slot (still pinned by SubscriptionsScope) while keeping
-                    // api_key.owner_id intact for usage_logs.user_id.
+                    // `vm2-schedcfg` assigns `owner_id = "__platform__"` (not `None`) to shared
+                    // slots whose `vms.owner_user_id` is NULL. Setting `tier_policy.owner_id =
+                    // "__platform__"` matches those shared slots (which remain strictly pinned by
+                    // `SubscriptionsScope`) while preserving `api_key.owner_id` for `usage_logs.user_id`.
                     match api_key.tier_policy.as_mut() {
                         Some(serde_json::Value::Object(map)) => {
-                            map.insert("strict_tenant_only".to_owned(), serde_json::Value::Bool(false));
+                            map.insert(
+                                "owner_id".to_owned(),
+                                serde_json::Value::String(
+                                    gateway_store::PLATFORM_OWNER_SENTINEL.to_owned(),
+                                ),
+                            );
+                            map.insert(
+                                "strict_tenant_only".to_owned(),
+                                serde_json::Value::Bool(false),
+                            );
                         }
                         _ => {
-                            api_key.tier_policy = Some(serde_json::json!({ "strict_tenant_only": false }));
+                            api_key.tier_policy = Some(serde_json::json!({
+                                "owner_id": gateway_store::PLATFORM_OWNER_SENTINEL,
+                                "strict_tenant_only": false
+                            }));
                         }
                     }
                 }

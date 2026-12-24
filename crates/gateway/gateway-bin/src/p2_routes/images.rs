@@ -412,10 +412,22 @@ async fn handle_images_inner(
                 if outcome.is_subscription {
                     match api_key.tier_policy.as_mut() {
                         Some(serde_json::Value::Object(map)) => {
-                            map.insert("strict_tenant_only".to_owned(), serde_json::Value::Bool(false));
+                            map.insert(
+                                "owner_id".to_owned(),
+                                serde_json::Value::String(
+                                    gateway_store::PLATFORM_OWNER_SENTINEL.to_owned(),
+                                ),
+                            );
+                            map.insert(
+                                "strict_tenant_only".to_owned(),
+                                serde_json::Value::Bool(false),
+                            );
                         }
                         _ => {
-                            api_key.tier_policy = Some(serde_json::json!({ "strict_tenant_only": false }));
+                            api_key.tier_policy = Some(serde_json::json!({
+                                "owner_id": gateway_store::PLATFORM_OWNER_SENTINEL,
+                                "strict_tenant_only": false
+                            }));
                         }
                     }
                 }
