@@ -695,6 +695,10 @@ fn store_err(e: vm2_store::StoreError) -> KeyError {
                 | "image_config_conflict"),
             message,
         } => KeyError::new(code, message).with_status(409),
+        vm2_store::StoreError::Rejected {
+            code: "subscription_forbidden",
+            message,
+        } => KeyError::new("subscription_forbidden", message).with_status(403),
         vm2_store::StoreError::Rejected { code, message } => KeyError::new(code, message),
         other => {
             let code = other.sqlstate().map(str::to_owned);
@@ -813,7 +817,12 @@ fn json_text(v: &[String]) -> String {
 }
 
 /// `normalizePanelApiKeyInput(body, req)`.
-fn normalize_panel_api_key_input(body: &Value, auth: &AuthContext, admin: bool) -> Value {
+fn normalize_panel_api_key_input(
+    body: &Value,
+    auth: &AuthContext,
+    admin: bool,
+    allow_group_id: bool,
+) -> Value {
     let mut n = body.as_object().cloned().unwrap_or_default();
     let user_id = if is_master_req(auth) {
         Value::Null
@@ -833,6 +842,9 @@ fn normalize_panel_api_key_input(body: &Value, auth: &AuthContext, admin: bool) 
             "allowed_endpoints",
             "allowed_gemini_envs",
         ] {
+            if k == "group_id" && allow_group_id {
+                continue;
+            }
             n.remove(k);
         }
     }
@@ -1604,7 +1616,7 @@ async fn create_key(
     if !admin && (cat == "api" || cat == "all") {
         return forbidden("key_category_forbidden", "只有管理员可以创建 API 直连密钥");
     }
-    let input = normalize_panel_api_key_input(&body, &auth, admin);
+    let input = normalize_panel_api_key_input(&body, &auth, admin, state.extension.is_some());
     if is_nullish(get(&input, "user_id")) && !is_master_req(&auth) {
         return forbidden("key_owner_required", "API key owner is required");
     }
@@ -2194,7 +2206,17 @@ async fn update_key(
     if !admin && (cat == "api" || cat == "all") {
         return forbidden("key_category_forbidden", "只有管理员可以创建 API 直连密钥");
     }
-    match update_inner(data, &auth, admin, &id, &current, &body, bound.as_deref()).await {
+    match update_inner(
+        data,
+        &auth,
+        admin,
+        state.extension.is_some(),
+        &id,
+        &current,
+        &body,
+        bound.as_deref(),
+    )
+    .await {
         Ok(r) => r,
         Err(e) => key_failure(e, None),
     }
@@ -2204,6 +2226,7 @@ async fn update_inner(
     data: &PanelData,
     auth: &AuthContext,
     admin: bool,
+    allow_group_id: bool,
     id: &str,
     current: &Value,
     body: &Value,
@@ -2266,7 +2289,7 @@ async fn update_inner(
     } else {
         None
     };
-    let mut input = normalize_panel_api_key_input(body, auth, admin);
+    let mut input = normalize_panel_api_key_input(body, auth, admin, allow_group_id);
     if resource_edit {
         input["user_id"] = current["user_id"].clone();
     }
@@ -3894,5 +3917,36 @@ mod p0_keys_cache_tests {
                 .batch_execute(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
                 .await;
         }
+    }
+
+    #[test]
+    fn non_admin_group_id_kept_only_when_extension_hook_present() {
+        let auth = session_auth("alice", "user", "u_alice");
+        let body = json!({
+            "name": "my-sub-key",
+            "group_id": 6,
+            "vm_pool_id": "pool_evil",
+            "permission_tier": "platform",
+            "owner_id": "u_other",
+            "api_endpoint_id": "ep_evil",
+        });
+        let stripped = normalize_panel_api_key_input(&body, &auth, false, false);
+        assert!(stripped.get("group_id").is_none());
+        assert!(stripped.get("vm_pool_id").is_none());
+        assert!(stripped.get("owner_id").is_none());
+
+        let kept = normalize_panel_api_key_input(&body, &auth, false, true);
+        assert_eq!(kept.get("group_id"), Some(&json!(6)));
+        assert!(kept.get("vm_pool_id").is_none());
+        assert!(kept.get("permission_tier").is_none());
+        assert!(kept.get("owner_id").is_none());
+        assert!(kept.get("api_endpoint_id").is_none());
+
+        let err = store_err(vm2_store::StoreError::Rejected {
+            code: "subscription_forbidden",
+            message: "denied".to_string(),
+        });
+        assert_eq!(err.code.as_deref(), Some("subscription_forbidden"));
+        assert_eq!(err.status, Some(403));
     }
 }

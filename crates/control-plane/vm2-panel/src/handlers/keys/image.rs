@@ -411,7 +411,7 @@ pub(super) async fn save(
         if body.get("status").is_some_and(|s| s != "active") {
             return Err(invalid_scope());
         }
-        let mut input = normalize_panel_api_key_input(&body, auth, true);
+        let mut input = normalize_panel_api_key_input(&body, auth, true, true);
         if input["user_id"].is_null() && !is_master_req(auth) {
             return Err(invalid_scope());
         }

@@ -554,6 +554,12 @@ async fn handle_unified_http_inner(
             .map(str::trim)
             .unwrap_or("")
             .to_owned();
+        let is_image_bridge = matches!(
+            endpoint_kind,
+            InboundEndpointKind::OpenAiChatCompletions | InboundEndpointKind::OpenAiResponsesHttp
+        ) && api_key.effective_category() != "api"
+            && !req_model.is_empty()
+            && crate::cp_routes::codex_catalog::canonical_image_tool_model(&req_model).is_some();
         let requested_out = parsed_body
             .as_ref()
             .and_then(|v| {
@@ -589,7 +595,7 @@ async fn handle_unified_http_inner(
                 api_key.id.as_str(),
                 req_id.as_str(),
                 &req_model,
-                false,
+                is_image_bridge,
                 endpoint_kind.is_count_tokens(),
                 est_cost,
             )
@@ -782,6 +788,7 @@ async fn handle_unified_http_inner(
                 let api_key = ingress.into_context().api_key;
                 let inflight_owned =
                     Arc::try_unwrap(inflight).unwrap_or_else(|_| state.handover.track_request());
+                let _sub_guard = sub_guard;
                 return crate::p2_routes::handle_image_model_bridge(
                     dp,
                     proto,

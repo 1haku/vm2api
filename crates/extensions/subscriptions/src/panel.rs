@@ -18,11 +18,12 @@ use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
 use vm2_panel::{
     acl::{AclDecision, PanelRole},
     auth::AuthContext,
-    ext::{PanelExtension, RoleSpec, SlotHost},
-    handlers::RequestMeta,
+    ext::{KeyWriteContext, PanelExtension, RoleSpec, SlotHost},
+    handlers::{RequestMeta, keyscope::KeyError},
     routes::spec::Method,
     state::PanelState,
 };
+use vm2_store::repos::api_keys::{ApiKeyRecord, KeyHookFuture, KeyMutation, KeyWriteHook};
 
 #[derive(Clone)]
 pub struct SubscriptionsExtension {
@@ -416,6 +417,69 @@ async fn usage_records_handler(
     resp(ext.repo.usage_records(&params, auth.user_id.as_deref(), is_admin(&auth)).await)
 }
 
+/// Enforces subscription entitlement when non-admin users explicitly bind an API key to a
+/// `group_id`, and invalidates `SubscriptionsScope` immediately after any key mutation commits.
+struct SubscriptionKeyWriteHook {
+    user_id: Option<String>,
+    is_admin: bool,
+    existing_group_id: Option<i64>,
+    requested_group_id: Option<i64>,
+    scope: SubscriptionsScope,
+}
+
+impl KeyWriteHook for SubscriptionKeyWriteHook {
+    fn before_in_tx<'a>(
+        &'a self,
+        tx: &'a tokio_postgres::Transaction<'_>,
+        op: KeyMutation,
+        key: &'a ApiKeyRecord,
+    ) -> KeyHookFuture<'a> {
+        Box::pin(async move {
+            if self.is_admin || op == KeyMutation::Delete {
+                return Ok(());
+            }
+            let Some(gid) = key.group_id else {
+                return Ok(());
+            };
+            if op == KeyMutation::Update && self.existing_group_id == Some(gid) {
+                return Ok(());
+            }
+            if op == KeyMutation::Create && self.requested_group_id.is_none() {
+                return Ok(());
+            }
+            let Some(uid) = self.user_id.as_deref() else {
+                return Err(vm2_store::error::StoreError::Rejected {
+                    code: "subscription_forbidden",
+                    message: "当前账号未分配该订阅方案".to_string(),
+                });
+            };
+            let now_iso = crate::window::iso_from_ms(crate::window::now_ms());
+            let entitled = tx
+                .query_opt(
+                    "SELECT 1 FROM custom_user_subscriptions s \
+                     JOIN groups g ON g.id=s.group_id \
+                     WHERE s.user_id=$1 AND s.group_id=$2 \
+                       AND s.status='active' AND g.status='active' AND g.deleted_at IS NULL \
+                       AND s.starts_at <= $3 AND s.expires_at > $3",
+                    &[&uid, &gid, &now_iso],
+                )
+                .await?
+                .is_some();
+            if !entitled {
+                return Err(vm2_store::error::StoreError::Rejected {
+                    code: "subscription_forbidden",
+                    message: "当前账号未分配该订阅方案或订阅已失效".to_string(),
+                });
+            }
+            Ok(())
+        })
+    }
+
+    fn after_commit(&self, _id: &str, _op: KeyMutation) {
+        self.scope.invalidate_all();
+    }
+}
+
 #[async_trait::async_trait]
 impl PanelExtension for SubscriptionsExtension {
     fn register_jobs(&self, jobs: &Arc<JobRunner>) {
@@ -545,6 +609,28 @@ impl PanelExtension for SubscriptionsExtension {
             }
         }
         Ok(())
+    }
+
+    fn prepare_key(
+        &self,
+        ctx: KeyWriteContext<'_>,
+        body: &mut Value,
+    ) -> Result<Option<Arc<dyn KeyWriteHook>>, KeyError> {
+        let existing_group_id = ctx
+            .existing
+            .and_then(|v| v.get("group_id"))
+            .and_then(Value::as_i64);
+        let requested_group_id = body.get("group_id").and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        });
+        Ok(Some(Arc::new(SubscriptionKeyWriteHook {
+            user_id: ctx.auth.user_id.clone(),
+            is_admin: is_admin(ctx.auth),
+            existing_group_id,
+            requested_group_id,
+            scope: self.scope.clone(),
+        })))
     }
 
     fn routes(&self) -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {

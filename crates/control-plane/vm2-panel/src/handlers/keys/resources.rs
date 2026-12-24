@@ -503,7 +503,7 @@ async fn preview_inner(
     let ids = list(&body["allowed_pool_ids"])?;
     let mut raw = current.clone();
     if current.is_null() {
-        raw = json!({"user_id": normalize_panel_api_key_input(&body, auth, admin)["user_id"]});
+        raw = json!({"user_id": normalize_panel_api_key_input(&body, auth, admin, false)["user_id"]});
     }
     for field in [
         "access_mode",
