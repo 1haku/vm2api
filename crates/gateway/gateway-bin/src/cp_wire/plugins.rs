@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gateway_translation::{
     cancel::Cancel,
     config::PLUGIN_ID as TRANSLATION_PLUGIN_ID,
-    engine::{Engine, OutboundFilter, Request},
+    engine::{Engine, OutboundFilter, OwnedFilter, Request},
     plugin::{
         Plugin as TranslationPlugin, PluginError as TranslationError, Stored,
         World as TranslationWorld,
@@ -85,6 +85,12 @@ fn schedule_level_of(v: &Value) -> Option<u8> {
         .map(|n| n as u8)
 }
 
+/// GPT slots, except those signed in with ChatGPT: their token is not valid for the Codex backend
+/// the audio probe talks to.
+fn is_audio_probe_slot(vm: &Value) -> bool {
+    vm2_schedcfg::codex::is_codex_vm(vm) && !vm.pointer("/codex/siwc").is_some_and(Value::is_object)
+}
+
 fn probe_binding(vm: &Value) -> Option<(String, Option<u64>)> {
     if !vm2_schedcfg::codex::is_codex_vm(vm) {
         return None;
@@ -130,7 +136,7 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
             let mut out = Vec::new();
             for rec in records {
                 let val = to_serde(&JsValue::Object(rec));
-                if !vm2_schedcfg::codex::is_codex_vm(&val) {
+                if !is_audio_probe_slot(&val) {
                     continue;
                 }
                 let Some(id) = str_field(&val, "id") else {
@@ -695,6 +701,36 @@ impl gateway_translation::memory::SentStore for GatewaySentStore {
 /// The `claude-translation` engine as Step 2 of the data plane sees it.
 pub struct GatewayPromptTranslator(pub Arc<Engine>);
 
+/// The engine's reply handle as the gateway's response path sees it: the segment shape
+/// (annotation + translation) stays in the plugin crate, the injection points stay in the
+/// gateway, and this newtype is the only seam between them (the orphan rule makes a direct
+/// impl impossible: the trait and the type live in different crates than this one).
+pub struct GatewayReplyInjection(pub std::sync::Arc<gateway_translation::engine::ReplyHandle>);
+
+#[async_trait::async_trait]
+impl gateway_upstream::prompt_translation::ReplyInjection for GatewayReplyInjection {
+    fn final_only(&self) -> bool {
+        self.0.final_only()
+    }
+
+    fn echo(&self) -> String {
+        self.0.echo().to_owned()
+    }
+
+    async fn translate(&self, text: &str, cancelled: bool) -> String {
+        if cancelled {
+            return String::new();
+        }
+        // The handle bounds itself: its own timeout, its per-request attempt budget, and a
+        // passthrough (empty) on failure — the gateway's answer never waits on the provider.
+        let cancel = gateway_translation::cancel::Cancel::new();
+        self.0.translate_block(text, &cancel).await
+    }
+
+    fn segment(&self, shown: &str, translated: &str) -> String {
+        self.0.segment(shown, translated)
+    }
+}
 #[async_trait::async_trait]
 impl PromptTranslator for GatewayPromptTranslator {
     fn enabled(&self) -> bool {
@@ -717,6 +753,7 @@ impl PromptTranslator for GatewayPromptTranslator {
         scope: PromptTranslationScope<'_>,
         budget: PromptTranslationBudget,
         redaction: RedactionFilter<'_>,
+        reply_filter: Option<OwnedFilter>,
     ) -> PromptTranslation {
         // Nothing around Step 2 enforces the request's deadline, so the engine is given it and
         // stops there by itself; the token covers a cancellation of this future only.
@@ -743,6 +780,7 @@ impl PromptTranslator for GatewayPromptTranslator {
                     api_key_id: scope.api_key_id,
                     account_id: scope.account_id,
                     outbound_filter,
+                    reply_filter,
                 },
             )
             .await;
@@ -752,7 +790,15 @@ impl PromptTranslator for GatewayPromptTranslator {
                     status = outcome.meta.as_ref().map(|meta| meta.status),
                     "[plugin:claude-translation] prompt"
                 );
-                if outcome.changed {
+                // 工具回合可能只需翻译最终答复，是否保留句柄由引擎决定。
+                if let Some(reply) = outcome.reply {
+                    let translator = Arc::new(GatewayReplyInjection(reply));
+                    if outcome.changed {
+                        PromptTranslation::ChangedWithReply { translator }
+                    } else {
+                        PromptTranslation::ReplyOnly { translator }
+                    }
+                } else if outcome.changed {
                     PromptTranslation::Changed
                 } else {
                     PromptTranslation::Untouched
@@ -1124,6 +1170,16 @@ mod slot_identity_tests {
     use super::*;
 
     #[test]
+    fn the_audio_probe_skips_slots_signed_in_with_chatgpt() {
+        let gpt = json!({"id": "vm-c-01", "platform": "openai", "status": "running", "codex": {}});
+        assert!(is_audio_probe_slot(&gpt));
+        let mut siwc = gpt.clone();
+        siwc["codex"]["siwc"] = json!({"subject": "user-1"});
+        assert!(!is_audio_probe_slot(&siwc));
+        assert!(!is_audio_probe_slot(&json!({"id": "vm-01"})));
+    }
+
+    #[test]
     fn probes_follow_account_and_credential_version() {
         let vm = |id: &str, version: u64| {
             json!({
@@ -1247,7 +1303,7 @@ mod translation_tests {
         let mut items = [gateway_ir::FlatItem::user_text(0, "继续")];
         let began = tokio::time::Instant::now();
         let outcome = stalled(config.clone(), "fixture-key")
-            .translate(&mut items, scope, budget, None)
+            .translate(&mut items, scope, budget, None, None)
             .await;
         assert_eq!(outcome, PromptTranslation::Untouched);
         assert_eq!(text_of(&items[0]), "继续");
@@ -1263,7 +1319,7 @@ mod translation_tests {
             ..config
         };
         let outcome = stalled(strict, "fixture-key")
-            .translate(&mut items, scope, budget, None)
+            .translate(&mut items, scope, budget, None, None)
             .await;
         assert_eq!(
             outcome,
@@ -1272,6 +1328,70 @@ mod translation_tests {
                 reason: "translation_timeout",
             }
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_result_keeps_only_the_reply_when_reply_translation_is_enabled() {
+        use gateway_ir::{CacheTtl, FlatBlock, FlatItem};
+
+        let original = [
+            FlatItem::user_text(0, "查一下结果"),
+            FlatItem {
+                block: FlatBlock::ToolCall {
+                    call_id: "q".into(),
+                    name: "lookup".into(),
+                    args_json: "{}".into(),
+                    signature: None,
+                },
+                ..FlatItem::assistant_text(1, "")
+            },
+            FlatItem {
+                block: FlatBlock::ToolResult {
+                    call_id: "q".into(),
+                    tool_name: None,
+                    output_text: "done".into(),
+                    attachments: Vec::new(),
+                    is_error: false,
+                    loaded_tools: Vec::new(),
+                },
+                cache_ttl: Some(CacheTtl::FiveMin),
+                ..FlatItem::user_text(2, "")
+            },
+        ];
+        let scope = PromptTranslationScope {
+            claude_slot: true,
+            anthropic_inbound: true,
+            api_key_id: Some("key-1"),
+            account_id: Some("slot-1"),
+        };
+        let budget = PromptTranslationBudget {
+            deadline: Instant::now() + Duration::from_secs(5),
+            total_ms: 5_000,
+        };
+        for translate_replies in [true, false] {
+            let config = TranslationConfig {
+                enabled: true,
+                translate_replies,
+                final_only: true,
+                ..TranslationConfig::default()
+            };
+            let plugin = stalled(config, "fixture-key");
+            let mut items = original.clone();
+            let outcome = plugin
+                .translate(&mut items, scope, budget, None, None)
+                .await;
+            assert_eq!(plugin.0.stats()["tool_result"], 1);
+            assert_eq!(items, original);
+            if translate_replies {
+                let PromptTranslation::ReplyOnly { translator } = outcome else {
+                    panic!("工具回合应保留回复翻译句柄");
+                };
+                assert!(translator.final_only());
+                assert!(translator.echo().is_empty());
+            } else {
+                assert_eq!(outcome, PromptTranslation::Untouched);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1293,7 +1413,9 @@ mod translation_tests {
         let translator = GatewayPromptTranslator(engine);
         assert!(!translator.enabled());
         let mut items = [gateway_ir::FlatItem::user_text(0, "继续")];
-        let outcome = translator.translate(&mut items, scope, budget, None).await;
+        let outcome = translator
+            .translate(&mut items, scope, budget, None, None)
+            .await;
         assert_eq!(outcome, PromptTranslation::Untouched);
         assert_eq!(text_of(&items[0]), "继续");
     }

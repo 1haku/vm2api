@@ -301,16 +301,15 @@ function SlotRow({
             variant='outline'
             className={btn}
             data-slot-action='probe'
-            disabled={p.isBusy}
+            disabled={p.isBusy || !p.enabled}
             loading={p.probingVmId === id}
+            title={p.enabled ? undefined : '插件已停用，请先启用后再执行探测'}
             onClick={() => p.onProbe(id)}
           >
             <Play className='size-3' />
             {slotGroup(slot) === 'normal' ? '手动测试' : '立即测试'}
           </Button>
-          {slot.restricted ||
-          slot.status === 'degraded' ||
-          slot.consecutive_degraded > 0 ? (
+          {slot.restricted || slot.status === 'degraded' ? (
             <Button
               size='sm'
               variant='ghost'

@@ -1760,8 +1760,8 @@ pub(super) async fn execute_unified_cross_account_switch_and_turn_n_plus_1_purif
             log[2].1
         );
         assert!(
-            !log[2].1.contains("sig_ant_e2e_owner_b_999988887777"),
-            "Anthropic default policy must also strip ant-b's own verified signature: {}",
+            log[2].1.contains("sig_ant_e2e_owner_b_999988887777"),
+            "Anthropic default policy (inbound=true, on_switch=false) must preserve ant-b's own verified signature on post-switch Turn 3 while stripping residual unknown signatures: {}",
             log[2].1
         );
     }
@@ -4440,7 +4440,7 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
     hdrs.insert("originator", "codex-tui".parse().unwrap());
     hdrs.insert(
         http::header::USER_AGENT,
-        "codex-tui/0.177.4 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.177.4)"
+        "codex-tui/0.180.0 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.180.0)"
             .parse()
             .unwrap(),
     );
@@ -4578,7 +4578,7 @@ pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
     );
     assert_eq!(
         sent_hdrs.get("version").map(String::as_str),
-        Some("0.177.4")
+        Some("0.180.0")
     );
     let tm_hdr = sent_hdrs.get("x-codex-turn-metadata").unwrap();
     assert!(tm_hdr.is_ascii());

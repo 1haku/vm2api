@@ -910,10 +910,9 @@ impl FailoverRunner {
                     resp.status,
                     resp.headers,
                     UnifiedRawStream::CodexOrGemini(resp.body),
-                    AnyUpstreamDecoder::Responses(
-                        ResponsesUpstreamEventDecoder::default()
-                            .with_account_id(slot_ctx.account_id.clone()),
-                    ),
+                    AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::for_codex(
+                        slot_ctx.account_id.clone(),
+                    )),
                     attempt_meta,
                 ))
             }
@@ -1147,8 +1146,13 @@ impl FailoverRunner {
                         &outbound,
                         Some(&gap_cfg),
                         None,
-                        Some(Duration::from_millis(gap_cfg.header_timeout_ms).min(fb_timeout)),
-                        Some(Duration::from_millis(gap_cfg.stream_idle_timeout_ms)),
+                        Some(
+                            Duration::from_millis(gap_cfg.effective_header_timeout_ms(routing_raw))
+                                .min(fb_timeout),
+                        ),
+                        Some(Duration::from_millis(
+                            gap_cfg.effective_stream_idle_timeout_ms(routing_raw),
+                        )),
                     )
                     .await?;
                 let dec = GoogleInteractionsUpstreamEventDecoder::new(upstream_model.clone())

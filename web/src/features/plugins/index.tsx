@@ -155,7 +155,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
     onSuccess: (updated) => {
       qc.setQueryData(['panel', 'plugins', plugin.id, 50], updated)
       invalidateAll()
-      toast.success(updated.enabled ? '定时检测已启用' : '定时检测已停用')
+      toast.success(updated.enabled ? '插件已启用' : '插件已停用')
     },
     onError: (err: Error) => {
       toast.error(err.message || '切换插件状态失败')
@@ -205,7 +205,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
         return
       }
       toast.success(
-        `探测完成：共 ${r.total}，正常 ${r.normal_count}，降级 ${r.degraded_count}，错误 ${r.error_count}${r.switched_count > 0 ? `，切代理 ${r.switched_count}` : ''}`
+        `探测完成：共 ${r.total}，正常 ${r.normal_count}，降智信号 ${r.degraded_count}，错误 ${r.error_count}${r.switched_count > 0 ? `，切代理 ${r.switched_count}` : ''}`
       )
     },
     onError: (err: Error) => {
@@ -266,10 +266,10 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
     }
     if (
       !Number.isInteger(degraded_threshold) ||
-      degraded_threshold < 1 ||
+      degraded_threshold < 3 ||
       degraded_threshold > 20
     ) {
-      toast.error('降智信号阈值必须为 1 到 20 之间的整数')
+      toast.error('降智信号阈值必须为 3 到 20 之间的整数')
       return
     }
     if (
@@ -329,7 +329,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
               <Badge variant='secondary' className='font-mono text-[11px]'>
                 v{plugin.version}
               </Badge>
-              {plugin.config.passive_detect_enabled ? (
+              {plugin.enabled && plugin.config.passive_detect_enabled ? (
                 <Badge className='bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'>
                   实时被动检测已开
                 </Badge>
@@ -349,7 +349,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                 htmlFor='plugin-enabled-switch'
                 className='cursor-pointer text-xs text-muted-foreground'
               >
-                {plugin.enabled ? '定时检测已启用' : '定时检测已停用'}
+                {plugin.enabled ? '插件已启用' : '插件已停用'}
               </Label>
               <Switch
                 id='plugin-enabled-switch'
@@ -361,9 +361,13 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
             <Button
               size='sm'
               onClick={() => runMutation.mutate(undefined)}
-              disabled={isBusy}
+              disabled={isBusy || !plugin.enabled}
               loading={probingVmId === '__all__'}
-              title='测试降级、受限和未探测的运行中槽位；正常槽位请单独测试'
+              title={
+                plugin.enabled
+                  ? '测试降级、受限和未探测的运行中槽位；正常槽位请单独测试'
+                  : '插件已停用，请先启用后再执行探测'
+              }
             >
               <Play className='size-3.5' />
               手动批量测试
@@ -612,8 +616,8 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                   OpenAI / Codex 槽位状态
                 </CardTitle>
                 <CardDescription className='text-xs leading-5'>
-                  连续 {threshold}{' '}
-                  次降智信号（业务响应异常、音频听错或答题答错）就受限：常规密钥暂停调度，生图密钥仍可用。同一轮通过音频和答题后自动恢复，权重不变。
+                  业务响应、音频和答题共用计数，连续命中 {threshold}{' '}
+                  次降智信号才判为降级。降级或受限账号须在同一轮通过音频和答题才能自动恢复。
                 </CardDescription>
               </div>
               {plugin.slots.length > 0 ? (
@@ -859,8 +863,8 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                     </Label>
                     <p className='text-xs text-muted-foreground'>
                       从上游 Codex 响应头 x-codex-safety-buffering-enabled 与
-                      response.top_p 实时识别降级；sol 仅判响应头、luna
-                      直调不误判。被动正常会清零连续计数，降级或受限账号仍需双测恢复。
+                      response.top_p
+                      识别降智信号（仅在插件启用时生效；停用插件后不会标记降级或限制调度）。被动检测正常时清零连续计数，降级或受限账号仍需双测恢复。
                     </p>
                   </div>
                   <Switch
@@ -888,7 +892,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                       id='cfg-threshold'
                       type='number'
                       inputMode='numeric'
-                      min={1}
+                      min={3}
                       max={20}
                       value={draft.degraded_threshold}
                       onChange={(e) =>
@@ -899,8 +903,8 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                       }
                     />
                     <p className='text-[11px] text-muted-foreground'>
-                      默认
-                      3：连续达到该次数后执行下列动作；中间出现一次正常即清零
+                      3 到 20 次，默认 3
+                      次。连续命中达到阈值才判为降级，中途正常一次即清零。
                     </p>
                   </div>
                 </div>
@@ -998,7 +1002,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                         <TableHead>目标</TableHead>
                         <TableHead>总计</TableHead>
                         <TableHead>正常</TableHead>
-                        <TableHead>降级</TableHead>
+                        <TableHead>降智信号</TableHead>
                         <TableHead>瞬时错误</TableHead>
                         <TableHead>探测详情</TableHead>
                         <TableHead>切代理</TableHead>
@@ -1040,7 +1044,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                             {run.normal_count}
                           </TableCell>
                           <TableCell
-                            data-label='降级'
+                            data-label='降智信号'
                             className='font-mono text-xs text-[color:var(--status-bad)] tabular-nums'
                           >
                             {run.degraded_count}

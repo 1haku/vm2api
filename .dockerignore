@@ -15,12 +15,11 @@ data
 **/*.dek
 docs/images
 test
-scripts/ci
+tools
 patches
 .local
 local-src
 skills
-worker/bin
 target
 *.md
 !README.md

@@ -165,8 +165,16 @@ pub fn schedule_busy_retry_after(sched_err: &scheduler_proto::ScheduleError) -> 
 /// respond") judges the prompt, not the account. It keeps its request-level handling even when
 /// it arrives with a 403 that the status-only classifier files under `AuthError`.
 pub(super) fn is_explicit_policy_refusal(canonical: &CanonicalStreamError) -> bool {
+    if canonical.code.as_str() == "refusal_guard" {
+        return true;
+    }
+    let check_status = if canonical.status == 403 {
+        400
+    } else {
+        canonical.status
+    };
     gateway_risk::pre_dispatch::classify_upstream_400_error(
-        canonical.status,
+        check_status,
         Some(canonical.code.as_str()),
         canonical.message.as_str(),
         None,
@@ -2245,6 +2253,22 @@ pub(super) fn gemini_429_flavour_details_json(
     Some(Value::Object(map).to_string())
 }
 
+pub(super) fn merge_gemini_lineage_telemetry_for_error(
+    attempt_details: &serde_json::Map<String, Value>,
+    existing_json: Option<String>,
+) -> Option<String> {
+    let Some(tel) = attempt_details.get("gemini_lineage_telemetry") else {
+        return existing_json;
+    };
+    let mut map = existing_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    map.insert("gemini_lineage_telemetry".to_owned(), tel.clone());
+    serde_json::to_string(&Value::Object(map)).ok()
+}
+
 pub(super) fn extract_readable_upstream_error(
     raw: &str,
     status: StatusCode,
@@ -2307,10 +2331,12 @@ pub(super) fn is_advisor_tool_result_unprocessable_400(
 }
 
 pub(super) fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &str) -> bool {
+    // Anthropic backticks `signature` and `thinking`. A thinking block bound to a different
+    // conversation opens with the same sentence and is not this fault.
+    let lower = body_text.to_ascii_lowercase().replace('`', "");
     status == StatusCode::BAD_REQUEST
-        && body_text
-            .to_ascii_lowercase()
-            .contains("invalid signature in thinking")
+        && lower.contains("invalid signature in thinking")
+        && !lower.contains("bound to a different conversation")
 }
 
 #[cfg(test)]

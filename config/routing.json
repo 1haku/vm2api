@@ -106,8 +106,7 @@
     },
     "convert": {
       "chat_to_codex": true,
-      "completions_to_codex": true,
-      "anthropic_to_codex": false
+      "completions_to_codex": true
     },
     "clients": {
       "official_codex": "allow",
@@ -209,7 +208,8 @@
     "cache_ttl": "1h",
     "crag_strict_passthrough": false,
     "preserve_pruned_tool_results": false,
-    "preserve_thinking_signatures": false,
+    "preserve_thinking_signatures": true,
+    "preserve_thinking_signatures_on_switch": false,
     "tool_result_prune_cache_mib": 32,
     "materialize_remote_images": true,
     "min_max_tokens": { "enabled": true, "value": 128, "mode": "floor" }
