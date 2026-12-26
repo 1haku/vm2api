@@ -240,7 +240,7 @@ use gateway_risk::{
     is_session_block_refusal_message,
 };
 use gateway_sanitize::PlatformPreSanitizer;
-use gateway_sanitize::anthropic::{AnthropicSanitizerConfig, ConfiguredAnthropicPreSanitizer};
+use gateway_sanitize::anthropic::AnthropicSanitizerConfig;
 use gateway_sanitize::codex::CodexPreSanitizer;
 use gateway_sanitize::gemini_waf::{GeminiWafConfig, GeminiWafPreSanitizer};
 use gateway_sanitize::redactor::{NativeRedactor, RedactorConfig, SseRedactionRestorer};
@@ -720,9 +720,6 @@ impl FailoverRunner {
         let pre_dispatch::UnifiedLoopPolicy {
             redaction_enabled,
             native_redactor,
-            mut anthropic_sanitizer_cfg,
-            preserve_thinking_signatures,
-            preserve_thinking_signatures_on_switch,
             gemini_waf_cfg,
             official_cc_passthrough_enabled,
             global_persona_preset,
@@ -1904,10 +1901,32 @@ impl FailoverRunner {
                     self.sticky_rejected_betas_for(account_id.as_str());
                 slot_ctx.needs_signature_strip = session_purified || thinking_sig_retried;
                 slot_ctx.needs_advisor_strip = advisor_result_retried;
-                anthropic_sanitizer_cfg.preserve_thinking_signatures =
-                    preserve_thinking_signatures && !thinking_sig_retried;
-                anthropic_sanitizer_cfg.preserve_thinking_signatures_on_switch =
-                    preserve_thinking_signatures_on_switch && !thinking_sig_retried;
+                let is_anthropic_target = matches!(
+                    target_channel,
+                    TargetChannel::CcNativeCrag
+                        | TargetChannel::CcNativeShm
+                        | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+                );
+                let cached_anthropic_sanitizer_cfg =
+                    is_anthropic_target.then(|| self.anthropic_sanitizer_config(&routing_snap));
+                static DEFAULT_ANTHROPIC_SANITIZER_CFG: std::sync::LazyLock<
+                    AnthropicSanitizerConfig,
+                > = std::sync::LazyLock::new(AnthropicSanitizerConfig::default);
+                let attempt_anthropic_sanitizer_cfg: std::borrow::Cow<
+                    '_,
+                    AnthropicSanitizerConfig,
+                > = match cached_anthropic_sanitizer_cfg.as_deref() {
+                    Some(cfg) if thinking_sig_retried => {
+                        let mut stripped = cfg.clone();
+                        stripped.preserve_thinking_signatures = false;
+                        stripped.preserve_thinking_signatures_on_switch = false;
+                        stripped.thinking_signature_pool =
+                            gateway_sanitize::anthropic::AnthropicThinkingSignaturePool::default();
+                        std::borrow::Cow::Owned(stripped)
+                    }
+                    Some(cfg) => std::borrow::Cow::Borrowed(cfg),
+                    None => std::borrow::Cow::Borrowed(&*DEFAULT_ANTHROPIC_SANITIZER_CFG),
+                };
                 let make_pre_dispatch_log_snap =
                     |slot_ctx: &SlotContext, upstream_status: Option<i32>| LastAttemptLogSnapshot {
                         upstream_error_message: None,
@@ -2097,7 +2116,7 @@ impl FailoverRunner {
                             has_trailing_tool_results,
                             turn_binding_is_api_key: turn_binding
                                 .is_some_and(|entry| entry.api_key),
-                            anthropic_sanitizer_cfg: &anthropic_sanitizer_cfg,
+                            anthropic_sanitizer_cfg: attempt_anthropic_sanitizer_cfg.as_ref(),
                             gemini_waf_cfg: &gemini_waf_cfg,
                             native_redactor: &native_redactor,
                         },
@@ -2807,7 +2826,8 @@ impl FailoverRunner {
                                 .get("response")
                                 .and_then(|r| r.get("top_p"))
                                 .is_some_and(|v| !v.is_null());
-                        let is_audio_probe = crate::codex_degraded::is_openai_degraded_audio_probe(
+                        let is_audio_probe = crate::codex_degraded::is_internal_probe(
+                            &ctx.api_key,
                             &ctx.headers,
                             facts.session_key.as_deref(),
                         );
@@ -2940,8 +2960,16 @@ impl FailoverRunner {
                     let mut cc_error = None;
                     let mut audio_failover = None;
                     let mut crag_local_validation = false;
+                    let mut local_cooldown_sec = None;
                     if let Ok(body) = serde_json::from_slice::<Value>(&err_bytes) {
                         diagnostics.observe_body(&body);
+                        if matches!(
+                            target_channel,
+                            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                        ) && up_status == StatusCode::TOO_MANY_REQUESTS
+                        {
+                            local_cooldown_sec = failure_and_retry::crag_local_cooldown_sec(&body);
+                        }
                         crag_local_validation = crag_messages_400
                             && failure_and_retry::is_crag_local_validation(&up_headers, &body);
                         if input_audio
@@ -3840,6 +3868,12 @@ impl FailoverRunner {
                             Some(class.reason.clone())
                         } else if audio_unsupported {
                             Some(CODEX_AUDIO_UNSUPPORTED_SIGNATURE.into())
+                        } else if local_cooldown_sec.is_some() {
+                            Some(scheduler_core::health::KERNEL_LOCAL_COOLDOWN_SIGNATURE.into())
+                        } else if class.reason.as_str()
+                            == scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE
+                        {
+                            Some(scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE.into())
                         } else {
                             account_model_unsupported.then(|| {
                                 scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE.into()
@@ -3847,7 +3881,7 @@ impl FailoverRunner {
                         },
                         canonical: canonical.clone(),
                         error_class: failure_error_class,
-                        retry_after_sec: class.retry_after_sec,
+                        retry_after_sec: local_cooldown_sec.or(class.retry_after_sec),
                         quota_headers: non_2xx_quota_headers,
                         cooldown_scope: gap_cooldown_scope
                             .or_else(|| fable_cooldown_scope(class.reason.as_str())),

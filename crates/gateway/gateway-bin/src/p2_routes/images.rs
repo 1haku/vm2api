@@ -31,6 +31,7 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use compact_str::CompactString;
 use gateway_ir::WireProtocol;
+use gateway_platform::codex_oauth::CodexKeyScope;
 use gateway_sanitize::redactor::NativeRedactor;
 use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
 use gateway_upstream::LeaseGuard;
@@ -1293,6 +1294,7 @@ async fn execute_images_authorized(
                 usage_json: usage_val.as_ref(),
                 is_images: true,
                 codex_images: None,
+                media: None,
                 inbound_val: Some(&body),
                 outbound_val: None,
                 response_val: Some(&payload),
@@ -1505,6 +1507,9 @@ async fn execute_images_authorized(
             Ok(v) => v,
             Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
         };
+    if let Some(scope) = CodexKeyScope::from_routing(&routing.raw, api_key.id.as_str()) {
+        scope.body(&mut outbound);
+    }
     let op = if kind == "edits" {
         "images_edit"
     } else {
@@ -1670,6 +1675,7 @@ async fn execute_images_authorized(
                     usage_json: evidence.usage.as_ref(),
                     is_images: true,
                     codex_images: success.then_some(evidence.completed),
+                    media: None,
                     inbound_val: Some(&inbound_bg),
                     outbound_val: Some(&outbound_bg),
                     response_val: None,
@@ -1787,6 +1793,7 @@ async fn execute_images_authorized(
             usage_json: usage_val.as_ref(),
             is_images: true,
             codex_images: status.is_success().then_some(images),
+            media: None,
             inbound_val: Some(&body),
             outbound_val: Some(&outbound),
             response_val: events.is_none().then_some(&payload),
