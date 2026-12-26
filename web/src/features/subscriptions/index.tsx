@@ -220,7 +220,9 @@ export function SubscriptionsPage() {
     },
     onError: (e: Error) => toast.error(e.message),
   })
-  const items = subs.data?.items || []
+  const items = (subs.data?.items || []).filter(
+    (s) => s.plan_status !== 'deleted'
+  )
   const visible = items.filter(
     (s) =>
       (!search ||
